@@ -58,6 +58,8 @@ Run them all with one command after `build.cmd`:
 cmd /c HSF\tools\test.cmd
 ```
 
+The Streamline tests (`sl_game_test`, `sl_bring_test`) load Streamline from `HSF\build\dlssg_prod`. Copy `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlssg.dll` there from the SDK's `bin\x64` (not `development`). Without them those two report FAIL with "no Streamline in ...". Deleting `HSF\build` for a clean build removes the folder too. `sl_bring_test` opens a window that must keep the focus, so leave the PC alone while it runs.
+
 It prints one PASS or FAIL line per test and a total, and exits 0 only when all passed. `test.cmd x64` or `x86` runs one build; `nohelper` skips `helper_exit_test.ps1`. Each test's full output goes to `build\testlogs\<arch>_<test>.txt`. It runs `guard.ps1` first.
 
 The single tests:

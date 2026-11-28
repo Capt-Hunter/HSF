@@ -12,6 +12,8 @@
 
 #include "../src/ngx_input.h"
 
+#pragma comment(lib, "advapi32.lib")  // RegGetValueW
+
 using Microsoft::WRL::ComPtr;
 
 namespace {
@@ -147,8 +149,16 @@ int main() {
   GetSystemDirectoryW(system, MAX_PATH);
   HMODULE ngx = LoadLibraryW(L"_nvngx.dll");
   if (ngx == nullptr) {
+    // Where the driver says its NGX core is, as NGX itself finds it. The driver's folder name changes between drivers (nv_dispi.inf on older
+    // ones, nvaei.inf on 621), so the folder search below is only the fallback.
+    wchar_t folder[MAX_PATH] = L"";
+    DWORD size = sizeof(folder);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath", RRF_RT_REG_SZ, nullptr, folder, &size) == ERROR_SUCCESS)
+      ngx = LoadLibraryW((std::wstring(folder) + L"\\_nvngx.dll").c_str());
+  }
+  if (ngx == nullptr) {
     WIN32_FIND_DATAW found;
-    const std::wstring store = std::wstring(system) + L"\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_*";
+    const std::wstring store = std::wstring(system) + L"\\DriverStore\\FileRepository\\nv*.inf_amd64_*";
     const HANDLE search = FindFirstFileW(store.c_str(), &found);
     if (search != INVALID_HANDLE_VALUE) {
       do {
