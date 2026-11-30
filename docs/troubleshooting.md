@@ -35,6 +35,7 @@ Start with the menu's status box. It names the route and gives the reason under 
 | Jusant (or similar) crashes when Streamline starts | Streamline's own logging | Keep `SlLog=0` (the default). |
 | Vulkan game: no HSF tab | A `dxgi.dll` copy of ReShade in the game folder keeps ReShade's Vulkan layer out | Remove that `dxgi.dll` (keep a copy), and use ReShade's Vulkan layer. |
 | Vulkan game: higher latency with RTSS | RTSS keeps HSF's `vkCreateDevice` hook out, so frames wait for their copies on the CPU | Expected. Closing RTSS gives the GPU route. |
+| Vulkan game with a RenoDX HDR mod crashes a few seconds after start, right after "DLSS-G presenter started for Vulkan" (RDR2) | HSF's own barriers went through ReShade's Vulkan layer, and RenoDX's handlers crashed on HSF's images (HSF 0.10 and older) | Update HSF. |
 | Vulkan game crashes at random with RTSS and Discord | Discord's capture hook for Clips and RTSS clash | Turn off Discord's Clips (Settings > Clips). |
 | D3D12 game with a RenoDX HDR mod: jumbled or old frames, ReShade's overlay gone (Scorn, BLACKTAIL) | DLSS-G's own calls went through ReShade's device (HSF 0.9.8 and older) | Update HSF. |
 | D3D12 game crashes when RTSS is running (ReShade 6.8.0) | A ReShade 6.8.0 bug when RTSS makes a D3D11 device | Update HSF: it works around the bug. |
@@ -106,6 +107,7 @@ These cost real time. Check them before going down the same road again.
 - **HDR is the game's colour space, not just its format.** An R10G10B10A2 frame can be HDR10 or SDR. Read the colour space RenoDX, ReShade and Special K write on the swap chain, and copy it to the helper's swap chain. Take HDR code from RenoDX first.
 - **A packaged (Game Pass) process searches its own folder for DLLs before System32**, even with `LOAD_LIBRARY_SEARCH_SYSTEM32`. The helper loads `dxgi`, `d3d12` and `d3d11` by full path, or ReShade loads into it.
 - **ReShade does not turn on external semaphores on Vulkan.** HSF hooks `vkCreateDevice` itself; RTSS's hooks crash with that hook in, so it stays out while RTSS is in the process.
+- **An add-on's own Vulkan calls are the game's to other add-ons.** A barrier or copy recorded with a function from `vkGetDeviceProcAddr` goes down the layer chain, so ReShade raises its events and every add-on sees HSF's images. RenoDX crashed RDR2 on HSF's first barrier. Record HSF's work through ReShade's `command_list` instead: it goes straight to the driver.
 - **A child window on another process's window shares its input queue.** On Vulkan that made the mouse choppy; a click-through top-level window fixed it.
 - **A cap at exactly the refresh rate waits on VSync.** Cap a few frames below it.
 - **Safe try blames every step still marked.** A crash turns off each hook step whose mark is still in `HSF_safe_try.ini`, not only the one that crashed. Find the real culprit in the log (the last step begun) before blaming the others.
