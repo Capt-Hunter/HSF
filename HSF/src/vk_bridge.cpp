@@ -214,7 +214,8 @@ bool Fit(Input& input, const api::resource_desc& desc) {
 // points, taken from vkGetDeviceProcAddr, are the top of the layer chain: ReShade turns a call made there into its barrier and copy events, so
 // every other add-on sees HSF's own images as if the game had used them. RenoDX's handlers took the game down on the first barrier on them.
 // ReShade's command list records straight to the driver and raises no events.
-api::resource ResourceOf(VkImage image) { return api::resource{reinterpret_cast<uint64_t>(image)}; }
+// A VkImage as ReShade's resource handle (a pointer in 64-bit builds, a 64-bit integer in 32-bit ones, so a C cast for both).
+api::resource ResourceOf(VkImage image) { return api::resource{(uint64_t)(image)}; }
 
 void ImageBarrier(api::command_list* cmd, VkImage image, api::resource_usage from, api::resource_usage to) {
   cmd->barrier(ResourceOf(image), from, to);
