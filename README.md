@@ -17,7 +17,12 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
-> **Status:** preview (0.10). HSF runs in a wide range of games across DX9, DX11, DX12 and Vulkan, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+> **Status:** preview (0.10.1). HSF runs in a wide range of games across DX9, DX11, DX12 and Vulkan, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+
+## New in 0.10.1
+
+- **Vulkan games with a RenoDX HDR mod no longer crash** a few seconds after frame generation starts (Red Dead Redemption 2). Found and fixed by [Theivedd](https://github.com/Theivedd).
+- **OVERLAY CORNER key.** A new row in KEYBINDS moves the on-screen overlay to the next corner, clockwise, without opening the menu. None by default. Added by [RankFTW](https://github.com/RankFTW).
 
 ## New in 0.10
 
@@ -135,7 +140,8 @@ Pull requests and bug reports are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Contributors
 
-- [RankFTW](https://github.com/RankFTW): the bring-in route keeps a game's own DLSS, and uses its full-size vectors ([#1](https://github.com/Capt-Hunter/HSF/pull/1)).
+- [RankFTW](https://github.com/RankFTW): the bring-in route keeps a game's own DLSS, and uses its full-size vectors ([#1](https://github.com/Capt-Hunter/HSF/pull/1)); the KEYBINDS section ([#2](https://github.com/Capt-Hunter/HSF/pull/2)); the OVERLAY CORNER key ([#7](https://github.com/Capt-Hunter/HSF/pull/7)).
+- [Theivedd](https://github.com/Theivedd): the fix for the Vulkan crash with RenoDX HDR mods ([#8](https://github.com/Capt-Hunter/HSF/pull/8)), and test fixes for newer NVIDIA drivers ([#10](https://github.com/Capt-Hunter/HSF/pull/10)).
 
 ### Thanks
 
