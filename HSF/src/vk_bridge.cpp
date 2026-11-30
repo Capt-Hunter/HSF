@@ -29,8 +29,6 @@ struct Functions {
   PFN_vkFreeMemory FreeMemory = nullptr;
   PFN_vkBindImageMemory BindImageMemory = nullptr;
   PFN_vkGetMemoryWin32HandlePropertiesKHR GetMemoryWin32HandlePropertiesKHR = nullptr;
-  PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
-  PFN_vkCmdCopyImage CmdCopyImage = nullptr;
   // Same frame only (HSF's Vulkan layer turned the extension on):
   PFN_vkCreateSemaphore CreateSemaphore = nullptr;
   PFN_vkDestroySemaphore DestroySemaphore = nullptr;
@@ -212,29 +210,20 @@ bool Fit(Input& input, const api::resource_desc& desc) {
   return Make(input, desc.texture.width, desc.texture.height, desc.texture.format);
 }
 
-void ImageBarrier(VkCommandBuffer list, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access, VkAccessFlags dst_access) {
-  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-  barrier.srcAccessMask = src_access;
-  barrier.dstAccessMask = dst_access;
-  barrier.oldLayout = from;
-  barrier.newLayout = to;
-  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.image = image;
-  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  g->vk.CmdPipelineBarrier(list, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+// HSF's barriers and copies are recorded through ReShade's command list, not through vkCmdPipelineBarrier and vkCmdCopyImage. Those entry
+// points, taken from vkGetDeviceProcAddr, are the top of the layer chain: ReShade turns a call made there into its barrier and copy events, so
+// every other add-on sees HSF's own images as if the game had used them. RenoDX's handlers took the game down on the first barrier on them.
+// ReShade's command list records straight to the driver and raises no events.
+// A VkImage as ReShade's resource handle (a pointer in 64-bit builds, a 64-bit integer in 32-bit ones, so a C cast for both).
+api::resource ResourceOf(VkImage image) { return api::resource{(uint64_t)(image)}; }
+
+void ImageBarrier(api::command_list* cmd, VkImage image, api::resource_usage from, api::resource_usage to) {
+  cmd->barrier(ResourceOf(image), from, to);
 }
 
-void Copy(VkCommandBuffer list, VkImage source, const Input& to) {
-  VkImageCopy copy{};
-  copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  copy.dstSubresource = copy.srcSubresource;
-  copy.extent = {to.width, to.height, 1};
-  g->vk.CmdCopyImage(list, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+void Copy(api::command_list* cmd, api::resource source, const Input& to) {
+  cmd->copy_texture_region(source, 0, nullptr, ResourceOf(to.image), 0, nullptr);
 }
-
-// A ReShade resource handle as the VkImage it is (a pointer in 64-bit builds, a 64-bit integer in 32-bit ones).
-VkImage ImageOf(api::resource resource) { return (VkImage)(resource.handle); }
 
 // D3D11 finished with the set (nothing pending, or its fence passed).
 bool FreeOnD3d(const Set& set) { return set.d3d_id == 0 || g->d3d_done->GetCompletedValue() >= set.d3d_id; }
@@ -290,7 +279,6 @@ bool Record(api::command_queue* queue, Set& set, api::resource back_buffer, api:
     Problem("the game's queue has no immediate command list");
     return false;
   }
-  const VkCommandBuffer list = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cmd->get_native()));
   api::resource sources[3] = {back_buffer};
   api::resource_usage before[3] = {back_buffer_state};
   api::resource_usage copying[3] = {api::resource_usage::copy_source};
@@ -300,13 +288,13 @@ bool Record(api::command_queue* queue, Set& set, api::resource back_buffer, api:
   cmd->barrier(count, sources, before, copying);
   Input* const targets[3] = {&set.color, set.has_motion ? &set.motion : nullptr, set.has_depth ? &set.depth : nullptr};
   for (Input* t : targets)
-    if (t != nullptr) ImageBarrier(list, t->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-  Copy(list, ImageOf(back_buffer), set.color);
-  if (set.has_motion) Copy(list, ImageOf(motion), set.motion);
-  if (set.has_depth) Copy(list, ImageOf(depth), set.depth);
+    if (t != nullptr) ImageBarrier(cmd, t->image, api::resource_usage::undefined, api::resource_usage::copy_dest);
+  Copy(cmd, back_buffer, set.color);
+  if (set.has_motion) Copy(cmd, motion, set.motion);
+  if (set.has_depth) Copy(cmd, depth, set.depth);
   // D3D11 reads them next: general layout, all writes made available.
   for (Input* t : targets)
-    if (t != nullptr) ImageBarrier(list, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
+    if (t != nullptr) ImageBarrier(cmd, t->image, api::resource_usage::copy_dest, api::resource_usage::general);
   cmd->barrier(count, sources, copying, before);
   queue->flush_immediate_command_list();
   return true;
@@ -317,11 +305,10 @@ bool RecordOne(api::command_queue* queue, Input& to, api::resource back_buffer, 
   if (!Fit(to, g->device->get_resource_desc(back_buffer))) return false;
   api::command_list* const cmd = queue->get_immediate_command_list();
   if (cmd == nullptr) return false;
-  const VkCommandBuffer list = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cmd->get_native()));
   cmd->barrier(back_buffer, state, api::resource_usage::copy_source);
-  ImageBarrier(list, to.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-  Copy(list, ImageOf(back_buffer), to);
-  ImageBarrier(list, to.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
+  ImageBarrier(cmd, to.image, api::resource_usage::undefined, api::resource_usage::copy_dest);
+  Copy(cmd, back_buffer, to);
+  ImageBarrier(cmd, to.image, api::resource_usage::copy_dest, api::resource_usage::general);
   cmd->barrier(back_buffer, api::resource_usage::copy_source, state);
   queue->flush_immediate_command_list();
   return true;
@@ -466,14 +453,14 @@ bool Start(api::device* device, char* error, size_t error_size) {
   if (get == nullptr) return fail("vulkan-1.dll's vkGetDeviceProcAddr was not found");
 #define LOAD(name) g->vk.name = reinterpret_cast<PFN_vk##name>(get(g->vk_device, "vk" #name));
   LOAD(CreateImage) LOAD(DestroyImage) LOAD(GetImageMemoryRequirements) LOAD(AllocateMemory) LOAD(FreeMemory) LOAD(BindImageMemory)
-  LOAD(GetMemoryWin32HandlePropertiesKHR) LOAD(CmdPipelineBarrier) LOAD(CmdCopyImage)
+  LOAD(GetMemoryWin32HandlePropertiesKHR)
   LOAD(CreateSemaphore) LOAD(DestroySemaphore) LOAD(ImportSemaphoreWin32HandleKHR) LOAD(QueueSubmit)
   LOAD(CreateFence) LOAD(DestroyFence) LOAD(ResetFences) LOAD(WaitForFences) LOAD(GetFenceStatus)
 #undef LOAD
   g->vk.SignalSemaphore = reinterpret_cast<PFN_vkSignalSemaphore>(get(g->vk_device, "vkSignalSemaphore"));
   if (g->vk.SignalSemaphore == nullptr) g->vk.SignalSemaphore = reinterpret_cast<PFN_vkSignalSemaphore>(get(g->vk_device, "vkSignalSemaphoreKHR"));
-  if (g->vk.CreateImage == nullptr || g->vk.AllocateMemory == nullptr || g->vk.CmdCopyImage == nullptr || g->vk.CmdPipelineBarrier == nullptr)
-    return fail("the game's Vulkan device has no copy functions");
+  if (g->vk.CreateImage == nullptr || g->vk.AllocateMemory == nullptr)
+    return fail("the game's Vulkan device has no image or memory functions");
 
   // HSF's D3D11 device on the same GPU: the DXGI adapter with the Vulkan device's vendor and device IDs.
   uint32_t vendor = 0, device_id = 0;
