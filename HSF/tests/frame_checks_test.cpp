@@ -312,7 +312,14 @@ void TestGrid() {
   // Generous on the wait: nothing else runs here, but a first run can be slow.
   for (int i = 0; i < 20; ++i) answered &= grid.Run(ta.Get(), GW, GH, v) || (Sleep(20), grid.Run(ta.Get(), GW, GH, v));
   Check(answered && v.still, "the GPU grid sees a still picture", v.still);
-  Check(grid.Run(tb.Get(), GW, GH, v) && v.cut, "the GPU grid sees a new scene as a cut, on that frame", v.cut);
+  // Run waits only a few ms for its answer, as the presenter must not stall, and a wait that short ends on the system timer's tick (15.6 ms
+  // by default), so it can give up before the GPU is done. Try again until it answers, as for the still picture: a run that gave up was never
+  // classified, so the first answer is still the frame after the old scene.
+  bool cut_answered = false;
+  for (int i = 0; i < 20 && !cut_answered; ++i) cut_answered = grid.Run(tb.Get(), GW, GH, v) || (Sleep(20), false);
+  std::printf("     new scene: answered %d, changed %.3f (cut above %.2f), shape %.3f (cut above %.2f)\n", cut_answered ? 1 : 0, v.changed,
+              Classifier::CUT_CHANGED, v.shape, Classifier::CUT_SHAPE);
+  Check(cut_answered && v.cut, "the GPU grid sees a new scene as a cut, on that frame", v.cut);
   double ms = 0;
   for (int i = 0; i < 300; ++i) {
     Verdict ignored;
