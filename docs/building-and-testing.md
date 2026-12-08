@@ -90,9 +90,9 @@ The single tests:
 
 Each test prints its checks as it runs. `test.cmd` judges each one by its exit code.
 
-### ReShade menu brightness on the FP16 bring-in route
+### ReShade menu on the FP16 bring-in route
 
-Tested in Control DX12 with HDR enabled. ReShade’s overlay brightness slider adjusted the menu brightness independently of the game.
+Tested in Control DX12. With HDR enabled, ReShade rendered its menu in HDR at normal brightness. Previously, the menu appeared at the display’s peak brightness. With HDR disabled, the menu rendered correctly in SDR.
 
 ### Stack sweep
 
