@@ -912,8 +912,7 @@ void BeforePresent() {
   if (!g_fed_last_frame) {
     if (g_options.set && g_options.on) {
       Line("no inputs last frame: generation stops");
-      const AppliedOptions a = g_options;
-      SetOptions(false, a.frames, a.width, a.height, a.input_width, a.input_height, a.colour, a.motion, a.dynamic, a.input_width, a.input_height);
+      PauseGeneration();
     }
     Mark(sl::PCLMarker::eRenderSubmitEnd);
     Mark(sl::PCLMarker::ePresentStart);
@@ -1587,6 +1586,12 @@ void SetReflex(uint32_t fps_cap, bool boost, bool sleep) {
 
 namespace {
 bool FeedFrame(const FrameFeed& in);
+}
+
+void PauseGeneration() {
+  const AppliedOptions a = g_options;
+  if (a.set && a.on && !g_shut.load(std::memory_order_acquire))
+    SetOptions(false, a.frames, a.width, a.height, a.input_width, a.input_height, a.colour, a.motion, a.dynamic, a.input_width, a.input_height);
 }
 
 bool Frame(const FrameFeed& in) {

@@ -38,6 +38,7 @@ struct Frame {
   ID3D11Texture2D* depth = nullptr;
   ID3D11Texture2D* hudless = nullptr;  // the same frame from before the overlays (BridgeHudless), or nullptr
   uint64_t id = 0;  // pass to Handed after dlssg::Submit
+  bool dlss_inputs = false;  // this set was queued with the game's DLSS motion and depth
 };
 // Game thread, at ReShade's finish_effects (effects done, overlays not drawn yet). Copies `back_buffer` into the set Bridge writes next, so
 // that set's Frame::hudless is this frame without ReShade's menu, HSF's overlay or other add-ons' overlays. Nothing if that set is not free.
@@ -46,7 +47,7 @@ void BridgeHudless(reshade::api::command_queue* queue, reshade::api::resource ba
 // (each a resource of ReShade's on `queue`'s device, in the states given; motion and depth may be {0}) and hands back this frame's set (same
 // frame: HSF's D3D11 device waits for it on the GPU) or the newest earlier set the GPU has finished. A size or format change makes that input's textures again.
 Frame Bridge(reshade::api::command_queue* queue, reshade::api::resource back_buffer, reshade::api::resource_usage back_buffer_state,
-             reshade::api::resource motion, reshade::api::resource depth);
+             reshade::api::resource motion, reshade::api::resource depth, bool dlss_inputs);
 // Game thread, right after dlssg::Submit took `frame` (it queued its copies on HSF's D3D11 device): the set may be written again once they ran.
 void Handed(const Frame& frame);
 

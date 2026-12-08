@@ -60,7 +60,7 @@ struct Input {
 
 struct Set {
   Input color, motion, depth, hudless;
-  bool has_motion = false, has_depth = false;
+  bool has_motion = false, has_depth = false, dlss_inputs = false;
   uint64_t hudless_id = 0;  // the frame (its vk_id) whose copy from before the overlays `hudless` holds (0 = none)
   uint64_t vk_id = 0;     // ReShade's fence reaches this once the game's GPU finished this set's copies (0 = never written)
   bool handed = false;    // given to D3D11 (or dropped for a newer one)
@@ -517,7 +517,7 @@ void BridgeHudless(api::command_queue* queue, api::resource back_buffer, api::re
   set->hudless_id = RecordOne(queue, set->hudless, back_buffer, back_buffer_state) ? g->next_id : 0;
 }
 
-Frame Bridge(api::command_queue* queue, api::resource back_buffer, api::resource_usage back_buffer_state, api::resource motion, api::resource depth) {
+Frame Bridge(api::command_queue* queue, api::resource back_buffer, api::resource_usage back_buffer_state, api::resource motion, api::resource depth, bool dlss_inputs) {
   Frame out;
   if (g == nullptr || queue == nullptr || back_buffer.handle == 0) return out;
   if (g->pending_hand) Handed(Frame{nullptr, nullptr, nullptr, 0});  // the last one was never confirmed: let it go anyway
@@ -541,6 +541,7 @@ Frame Bridge(api::command_queue* queue, api::resource back_buffer, api::resource
     ++g->next_id;
     ++g->stats.frames;
     set.vk_id = id;
+    set.dlss_inputs = dlss_inputs;
     set.handed = true;
     set.d3d_id = g->d3d_next++;
     g->pending_hand = true;
@@ -550,6 +551,7 @@ Frame Bridge(api::command_queue* queue, api::resource back_buffer, api::resource
     out.depth = set.has_depth ? set.depth.texture.Get() : nullptr;
     out.hudless = set.hudless_id == id ? set.hudless.texture.Get() : nullptr;
     out.id = set.d3d_id;
+    out.dlss_inputs = set.dlss_inputs;
     ++g->stats.handed;
     return out;
   }
@@ -566,6 +568,7 @@ Frame Bridge(api::command_queue* queue, api::resource back_buffer, api::resource
         Problem(g->plain_fences ? "the game's queue could not signal HSF's fence" : "the game's queue could not signal ReShade's fence");
       } else {
         set.vk_id = id;
+        set.dlss_inputs = dlss_inputs;
         set.handed = false;
         set.d3d_id = 0;
         ++g->next_id;
@@ -600,6 +603,7 @@ Frame Bridge(api::command_queue* queue, api::resource back_buffer, api::resource
     out.depth = newest->has_depth ? newest->depth.texture.Get() : nullptr;
     out.hudless = newest->hudless_id == newest->vk_id ? newest->hudless.texture.Get() : nullptr;
     out.id = newest->d3d_id;
+    out.dlss_inputs = newest->dlss_inputs;
     ++g->stats.handed;
   }
   return out;

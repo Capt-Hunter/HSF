@@ -73,6 +73,7 @@ The single tests:
 | `build\x64\debug_view_test.exe` | D3D12 debug view |
 | `build\x64\sl_game_test.exe` | hooks on a copy of `sl.interposer.dll` |
 | `build\x64\hook_test.exe` | the patcher: length decoder, unaligned functions, the decoder's safe-try switch |
+| `motion_timing_test.exe` | DLSS evaluation, motion and depth through input loss and recovery, including generated presents |
 | `build\x64\sl_copies_test.exe [--unstarted]` | two `sl.interposer.dll` copies at once (`fake_interposer.dll` next to it) |
 | `build\<arch>\safe_try_test.exe`, `hsf_log_test.exe` | crash protection marks; `HSF.log` fresh, previous and append rules |
 | `build\x64\sl_bring_test.exe` | HSF bringing Streamline into a small D3D12 program (needs Streamline's DLLs next to it) |
@@ -128,3 +129,14 @@ HSF's early in-house presenter (its code, `interp_test`, the PresentMon and smoo
 - Work happens on a branch (`hsf-<topic>`), which is merged into `main` fast-forward only, pushed, then deleted locally and on GitHub.
 - Only the maintainer (Capt-Hunter) merges into `main` and pushes it. Outside changes come in as pull requests (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
 - Git ignores `build/`, `*.addon32` and `*.addon64`, the `Streamline SDK` folder next to `HSF`, and local working folders and notes.
+
+## Checking DLSS-only motion
+
+In Control DX12 on the bring-in route, select **MOTION → DLSS ONLY** with DLSS enabled in the game. Turn off the flow techniques and HSF.fx. Disable Generic Depth too if your other effects allow it, then restart if ReShade requests it.
+
+1. Play until the HSF menu reports game DLSS motion and the output frame rate exceeds the real frame rate.
+2. Replay a live-action recording that stops submitting DLSS. Check for **WAITING FOR DLSS** and a return to the game's own frame rate. Return to gameplay and check that generation resumes.
+3. Disable DLSS in the game for longer than ten seconds. HSF should keep waiting, including after restarting the game with DLSS disabled.
+4. Restore the usual flow effects, select **AUTO**, and repeat the transition. Check that optical fallback still works. **FLOW** should also work when explicitly selected.
+
+Repeat the loss and recovery check on the game's own DX12 Streamline route, DX11 with a DLSS provider such as Luma, and Vulkan with a DLSS provider. A game that continues running DLSS during a movie still qualifies for generation.

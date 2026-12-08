@@ -151,7 +151,7 @@ uint32_t g_dlssg_frames = 1;  // HSF.ini DlssgFrames: generated per real frame (
 // Direct3D 12: where DLSS-G's motion comes from. 0 auto: the game's own DLSS vectors and depth whenever they come, else optical; 1 always optical, HSF's flow and depth;
 // 2 the game's DLSS data only. HSF.ini MotionFrom=auto|optical|game, and HSF's panel, which changes it in play. The menu shows them as AUTO / DLSS / FLOW.
 int g_motion_from = 0;
-bool g_dlss_seen = false;   // this run has seen the game's own DLSS data: the menu's DLSS choice is no longer crossed out
+bool g_dlss_seen = false;   // this run has seen the game's own DLSS data
 // D3D11: this frame's depth from a DLSS mod's own call (Luma), in place of ReShade's pick; and a reset for DLSS-G at the next Present.
 ID3D11ShaderResourceView* g_dlss11_depth = nullptr;
 bool g_dlss11_reset = false;
@@ -237,16 +237,20 @@ bool g_depth_enabled = true;     // HSF.ini Depth: sends the game's depth to DLS
 // HSF.ini NvofSize: the height of the grey image the engine gets (360 by default; 0 = the picture's own).
 int g_flow_engine = 0;
 int g_nvof_size = 360;
-// The motion source in force: NVOF makes motion from the picture, so with it picked the game's DLSS data is never used and MOTION counts as FLOW.
+// A manually selected NVOF engine forces flow unless the player explicitly requires DLSS.
 // The saved MotionFrom stays as the player left it and comes back when they switch to SHADER.
-int MotionFrom() { return g_flow_engine == 1 ? 1 : g_motion_from; }
+bool CanReadDlss(device_api api) {
+  return sizeof(void*) == 8 && (api == device_api::d3d12 || api == device_api::d3d11 || api == device_api::vulkan);
+}
+bool DlssOnly(device_api api) { return g_motion_from == 2 && CanReadDlss(api); }
+int MotionFrom() { return g_flow_engine == 1 && g_motion_from != 2 ? 1 : g_motion_from; }
 // NVOF as a backup: on SHADER with no flow effect loaded (LaunchPad, Lumenite), NVOF makes the flow on its own after this long with none.
 // The wait lets effects that compile slowly at start come up first. Inspect keeps the clock.
 constexpr ULONGLONG NVOF_BACKUP_AFTER_MS = 10000;
 ULONGLONG g_flow_effect_seen_ms = 0;  // the last time a flow effect was loaded, or when HSF first looked
-bool NvofBackup() { return g_flow_engine == 0 && g_flow_effect_seen_ms != 0 && GetTickCount64() - g_flow_effect_seen_ms > NVOF_BACKUP_AFTER_MS; }
+bool NvofBackup() { return !DlssOnly(g_seen.api) && g_flow_engine == 0 && g_flow_effect_seen_ms != 0 && GetTickCount64() - g_flow_effect_seen_ms > NVOF_BACKUP_AFTER_MS; }
 // NVOF in force this frame: picked in FLOW ENGINE, or as the backup.
-bool NvofOn() { return g_flow_engine == 1 || NvofBackup(); }
+bool NvofOn() { return !DlssOnly(g_seen.api) && (g_flow_engine == 1 || NvofBackup()); }
 bool g_compose_enabled = true;   // HSF.ini Compose: cleans up the motion with the depth before DLSS-G gets it (compose.h)
 bool g_checks_enabled = true;    // HSF.ini FrameChecks: scene cuts, still pictures and the HUD (frame_checks.h)
 bool g_dx9_device_ex = false;  // the D3D9 device ReShade made is 9Ex (asked by HSF or the game)
@@ -381,7 +385,7 @@ uint32_t MainMonitorHz() {
 // InputKey=<code> (120 = F9), Depth=0|1, Compose=0|1, DepthInverted=-1|0|1, DepthUpsideDown=-1|0|1, DepthKey=<code> (121 = F10). Re-read whenever the file's time stamp changes;
 // the panel writes it. With InGameDlssg=1: DlssgRebuildCamera=0|1, DlssgCameraKey=<code> (122 = F11, 0 = none), DlssgDynamicRes=0|1, DlssgCutCheck=0|1, DlssgQuickOff=0|1, DlssgScoreGuard=0|1, DlssgChecks=0|1, DlssgHud=0|1, DlssgHudWatch=0|1.
 
-// Frames this run has finished on each API, counted in OnFinishEffects. A D3D11 game can show a few D3D12 frames from something else in the process (an overlay,
+// Frames this run has finished on each API, counted at present. A D3D11 game can show a few D3D12 frames from something else in the process (an overlay,
 // a launcher window), and a D3D12 game can open on a D3D11 splash, so the D3D12 routes count only while D3D12 has shown more frames than D3D11.
 std::atomic<uint32_t> g_d3d11_frames{0};
 std::atomic<uint32_t> g_d3d12_frames{0};
@@ -553,7 +557,7 @@ void SaveIni() {
     WritePrivateProfileStringW(L"HSF", L"DlssgHud", g_sl_hud ? L"1" : L"0", g_ini_path);
     WritePrivateProfileStringW(L"HSF", L"DlssgChecks", g_sl_checks ? L"1" : L"0", g_ini_path);
   }
-  if (g_sl_drive || g_sl_bring || g_dlss_seen) WritePrivateProfileStringW(L"HSF", L"MotionFrom", g_motion_from == 1 ? L"optical" : g_motion_from == 2 ? L"game" : L"auto", g_ini_path);
+  WritePrivateProfileStringW(L"HSF", L"MotionFrom", g_motion_from == 1 ? L"optical" : g_motion_from == 2 ? L"game" : L"auto", g_ini_path);
   if (g_dlss_seen) WritePrivateProfileStringW(L"HSF", L"FlowPause", g_flow_pause ? L"1" : L"0", g_ini_path);
 #endif
   wchar_t cap[12];
@@ -1106,8 +1110,8 @@ void Inspect(effect_runtime* runtime, device* dev, const resource_desc& back) {
   g_seen.width = back.texture.width;
   g_seen.height = back.texture.height;
   g_seen.back_format = back.texture.format;
-  FindSources(runtime);
-  g_seen.source = PickSource();
+  if (!DlssOnly(g_seen.api)) FindSources(runtime);
+  g_seen.source = DlssOnly(g_seen.api) ? -1 : PickSource();
   if (g_seen.source >= 0 || g_flow_effect_seen_ms == 0) g_flow_effect_seen_ms = GetTickCount64();
   g_seen.have_motion = false;
   g_motion_texture = nullptr;
@@ -1188,10 +1192,10 @@ bool StopHelperWhileOff() {
   if (no_motion) {
     if (hsf::dlssg::Running()) {
       if (now - g_no_motion_since < NO_MOTION_STOP_MS) return false;
-      StopPresenter("presenter stopped: no motion vectors, the game shows its own frames until a flow effect gives them");
+      StopPresenter(DlssOnly(g_seen.api) ? "presenter stopped: waiting for DLSS" : "presenter stopped: no motion vectors, the game shows its own frames until a flow effect gives them");
       g_dlssg_stats = {};
     }
-    Note("no motion vectors (is the flow effect on?): the game shows its own frames");
+    Note(DlssOnly(g_seen.api) ? "waiting for DLSS: the game shows its own frames" : "no motion vectors (is the flow effect on?): the game shows its own frames");
     return true;
   }
   if (g_extra_enabled) return false;
@@ -1215,6 +1219,9 @@ void OnPresentColorSpace(command_queue*, swapchain* swap, const rect*, const rec
   hsf::xmx::Poll();
 #endif
   if (swap == nullptr) return;
+  const device_api api = swap->get_device()->get_api();
+  if (api == device_api::d3d11) g_d3d11_frames.fetch_add(1, std::memory_order_relaxed);
+  else if (api == device_api::d3d12) g_d3d12_frames.fetch_add(1, std::memory_order_relaxed);
   uint32_t space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   switch (swap->get_color_space()) {
     case reshade::api::color_space::hdr10_st2084: space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
@@ -1598,25 +1605,30 @@ bool ShadowMapBound(device* dev, resource_view srv) {
 
 void UpdateDepth(effect_runtime* runtime, device* dev, resource target) {
   g_depth_texture = nullptr;
-  const bool to_dlssg = g_depth_enabled && !g_depth_ab_off && hsf::dlssg::Feeding();
+  const bool strict = DlssOnly(dev->get_api());
+  const bool to_dlssg = g_depth_enabled && !g_depth_ab_off && (strict ? g_extra_enabled && g_using_dlss : hsf::dlssg::Feeding());
   if (!to_dlssg && g_score_view != hsf::score::View::depth) return;
-  if (g_depth_variable.handle == 0) {
-    const ULONGLONG now = GetTickCount64();
-    if (now < g_next_depth_search) return;
-    g_next_depth_search = now + 1000;
-    g_depth_variable = runtime->find_texture_variable("HSF.fx", "HSFDepth");
-    if (g_depth_variable.handle == 0) return;
-    Log("depth: texture variable HSFDepth found");
+  resource_view srv{reinterpret_cast<uint64_t>(g_dlss11_depth)};
+  if (strict && !srv.handle) return;
+  if (!strict) {
+    if (g_depth_variable.handle == 0) {
+      const ULONGLONG now = GetTickCount64();
+      if (now < g_next_depth_search) return;
+      g_next_depth_search = now + 1000;
+      g_depth_variable = runtime->find_texture_variable("HSF.fx", "HSFDepth");
+      if (g_depth_variable.handle == 0) return;
+      Log("depth: texture variable HSFDepth found");
+    }
+    const effect_technique technique = runtime->find_technique("HSF.fx", "HSF_Depth");
+    if (technique.handle != 0 && !runtime->get_technique_state(technique)) {
+      runtime->set_technique_state(technique, true);
+      Log("switched on HSF_Depth (HSF.fx), which uses ReShade's depth buffer");
+    }
+    resource_view srv_srgb{};
+    runtime->get_texture_binding(g_depth_variable, &srv, &srv_srgb);
+    if (ShadowMapBound(dev, srv)) srv = {0};
+    if (g_dlss11_depth) srv = {reinterpret_cast<uint64_t>(g_dlss11_depth)};
   }
-  const effect_technique technique = runtime->find_technique("HSF.fx", "HSF_Depth");
-  if (technique.handle != 0 && !runtime->get_technique_state(technique)) {
-    runtime->set_technique_state(technique, true);
-    Log("switched on HSF_Depth (HSF.fx), which uses ReShade's depth buffer");
-  }
-  resource_view srv{}, srv_srgb{};
-  runtime->get_texture_binding(g_depth_variable, &srv, &srv_srgb);
-  if (ShadowMapBound(dev, srv)) srv = {0};
-  if (g_dlss11_depth != nullptr) srv = {reinterpret_cast<uint64_t>(g_dlss11_depth)};  // the game's own DLSS depth (Dlss11Motion)
   // On Direct3D 11 a ReShade view handle is the native view. DLSS-G has one size for motion and depth, so depth takes the motion vectors'.
   hsf::depth::SetUpsideDown(g_depth_upside_down_setting);
   // A depth buffer of another shape than the picture (an emulator's 16:9 picture centred on a wider screen) goes where the picture is.
@@ -1635,7 +1647,7 @@ void UpdateDepth(effect_runtime* runtime, device* dev, resource target) {
                   status.width, status.height);
     Log(text);
   }
-  if (hsf::depth::Current().flat_for_long && !g_flat_depth_noticed) {
+  if (!strict && hsf::depth::Current().flat_for_long && !g_flat_depth_noticed) {
     g_flat_depth_noticed = true;
     reshade::get_config_value(nullptr, "DEPTH", "DepthCopyBeforeClears", g_copy_before_clears);
     Log(g_copy_before_clears ? "depth: a buffer is bound but has only ever been flat, even with DepthCopyBeforeClears=1; no usable depth here so far"
@@ -2334,20 +2346,26 @@ void PinDepthSize(effect_runtime* runtime) {
   Log(text);
 }
 
-void OnBeginEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
-  FitDepthCopy(runtime);
-  PinDepthSize(runtime);
 #ifdef HSF_SL_GAME
-  if (runtime->get_device()->get_api() == device_api::d3d11) {
-    static bool ngx11_started = false;
-    if (!ngx11_started) {
-      ngx11_started = true;
-      hsf::ngx::Start11(&Log);
-    }
-    hsf::ngx::Poll11();
-    hsf::safetry::Tick();
+void PollDlss11() {
+  static bool ngx11_started = false;
+  if (!ngx11_started) {
+    ngx11_started = true;
+    hsf::ngx::Start11(&Log);
   }
+  hsf::ngx::Poll11();
+  hsf::safetry::Tick();
+}
 #endif
+
+void OnBeginEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
+  if (!DlssOnly(runtime->get_device()->get_api())) {
+    FitDepthCopy(runtime);
+    PinDepthSize(runtime);
+#ifdef HSF_SL_GAME
+    if (runtime->get_device()->get_api() == device_api::d3d11) PollDlss11();
+#endif
+  }
   g_hud_at_effects = false;
   if (!g_hud_listening.load(std::memory_order_relaxed)) return;
   g_hud_watch.Close();
@@ -2539,6 +2557,10 @@ constexpr ULONGLONG SOURCE_HOLD_MS = hsf::motiontiming::SOURCE_HOLD_MS;
 struct SourceHold {
   bool dlss = false;
   ULONGLONG since = 0;  // when what comes first differed from the source in use
+  bool UseGame(int quiet, bool has_depth, const char* where) {
+    if (MotionFrom() == 2) return quiet == 0 && has_depth;
+    return Pick(quiet < 3, where) && MotionFrom() != 1;
+  }
   bool Pick(bool fresh, const char* where) {
     const ULONGLONG now = GetTickCount64();
     if (fresh == dlss) {
@@ -2642,7 +2664,7 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
     last_serial = f.serial;
     if (quiet < 3) g_dlss_seen = true;
   }
-  use = have && m.dlss11_hold.Pick(quiet < 3, "D3D11") && MotionFrom() != 1;
+  use = have && m.dlss11_hold.UseGame(quiet, f.depth != nullptr, "D3D11");
   const uint32_t out_width = g_seen.width, out_height = g_seen.height;
   ID3D11Device* const native = reinterpret_cast<ID3D11Device*>(dev->get_native());
   ID3D11Texture2D* fitted = nullptr;
@@ -2653,23 +2675,23 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
   }
   if (use && !full) {
     full = true;
-    Log("the game's DLSS data goes to DLSS-G at the back buffer's size from now on, the flow scaled up to it while the data pauses");
+    if (MotionFrom() != 2) Log("the game's DLSS data goes to DLSS-G at the back buffer's size from now on, the flow scaled up to it while the data pauses");
   }
   g_using_dlss = use;
-  PauseFlow(runtime, use && g_flow_pause);
+  if (MotionFrom() != 2) PauseFlow(runtime, use && g_flow_pause);
   if (use != used) {
     used = use;
     g_dlss11_reset = true;
     char text[200];
     std::snprintf(text, sizeof(text), use ? "motion from the game's own DLSS data (%ux%u in use), put into the picture's middle at %ux%u, with its depth"
-                                          : "motion from flow (no DLSS data from the game now, or MOTION is FLOW)",
+                                          : MotionFrom() == 2 ? "DLSS only: waiting for fresh game motion and depth" : "motion from flow (no DLSS data from the game now, or MOTION is FLOW)",
                   f.width, f.height, out_width, out_height);
     Log(text);
   }
   if (use) {
     g_dlss11_reset = g_dlss11_reset || f.reset;
     g_dlss11_depth = f.depth;
-  } else if (full && g_seen.have_motion && g_motion_srv11 != nullptr && Convention() != 0 && (g_seen.mv_width != out_width || g_seen.mv_height != out_height)) {
+  } else if (MotionFrom() != 2 && full && g_seen.have_motion && g_motion_srv11 != nullptr && Convention() != 0 && (g_seen.mv_width != out_width || g_seen.mv_height != out_height)) {
     // The flow, scaled up to the size the helper was started at. Its whole texture covers the whole picture.
     float to_pixels[2];
     hsf::motion::ConventionScale(Convention(), static_cast<float>(g_seen.width), static_cast<float>(g_seen.height), static_cast<float>(g_seen.mv_width),
@@ -2938,9 +2960,10 @@ ID3D12Resource* EffectDepthCopy(effect_runtime* runtime, device* dev) {
 // size, so it goes with the game's vectors instead. Without it (HSF.fx missing or off), full-resolution vectors keep the game's depth and Streamline's side
 // brings that depth up to the vectors' size (depth_fit.h); only other size mismatches fall back to flow.
 bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_frame, hsf::slbring::FrameFeed& feed, void (*log)(const char*)) {
+  if (!ngx_frame.motion || !ngx_frame.depth) return false;
   ID3D12Resource* ngx_depth = ngx_frame.depth;
   bool ngx_depth_from_effect = false;
-  if (ngx_frame.motion != nullptr && ngx_frame.depth != nullptr) {
+  {
     const D3D12_RESOURCE_DESC m = ngx_frame.motion->GetDesc();
     const D3D12_RESOURCE_DESC d = ngx_frame.depth->GetDesc();
     // Textures padded past the part in use (Gothic 1 Remake: vectors 2295x961, depth 2296x964, 2295x961 in use) go as they are when that part fits inside both:
@@ -2957,7 +2980,7 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
         log(text);
       }
     } else if (m.Width != d.Width || m.Height != d.Height) {
-      ID3D12Resource* const copy = EffectDepthCopy(runtime, dev);
+      ID3D12Resource* const copy = MotionFrom() == 2 ? nullptr : EffectDepthCopy(runtime, dev);
       const bool fits = copy != nullptr && copy->GetDesc().Width == m.Width && copy->GetDesc().Height == m.Height;
       // The game's depth smaller than its full-resolution vectors: the depth fit pass can bring it up.
       const bool depth_fit = !fits && ngx_frame.full_res && d.Width <= m.Width && d.Height <= m.Height;
@@ -2968,8 +2991,8 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
         char text[260];
         std::snprintf(text, sizeof(text),
                       how == 1   ? "the game's DLSS vectors are %llux%u and its depth %llux%u: the vectors go with HSF.fx's depth copy, which is the vectors' size"
-                      : how == 2 ? "the game's DLSS vectors are %llux%u and its depth %llux%u, and HSF.fx's depth copy isn't the vectors' size: the game's depth is brought up to the vectors' size"
-                                 : "the game's DLSS vectors are %llux%u and its depth %llux%u, and HSF.fx's depth copy isn't the vectors' size: motion stays on flow",
+                      : how == 2 ? "the game's DLSS vectors are %llux%u and its depth %llux%u, so the game's depth is brought up to the vectors' size"
+                                 : "the game's DLSS vectors are %llux%u and its depth %llux%u, with no matching depth copy: the DLSS inputs cannot be used",
                       m.Width, m.Height, d.Width, d.Height);
         log(text);
       }
@@ -3002,7 +3025,7 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
   return true;
 }
 
-void BringFrame(effect_runtime* runtime, device* dev, resource target) {
+void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
     g_dlssg_frames = g_dlssg_frames >= std::max(hsf::slbring::GetStats().max_frames, 1u) ? 1 : g_dlssg_frames + 1;
     SaveIni();
@@ -3014,7 +3037,6 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target) {
   // The game's own DLSS data while it keeps coming; a few real frames without it, such as a menu, and flow takes over. Each change of source starts generation's history again.
   static uint64_t ngx_serial = 0;
   static int ngx_quiet = 1000;
-  static bool ngx_used = false;
   hsf::ngx::Frame ngx_frame;
   bool use_ngx = false;
   if (g_ngx_input) {
@@ -3022,42 +3044,43 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target) {
     hsf::safetry::Tick();
     const bool have = hsf::ngx::Latest(&ngx_frame);
     if (have) {
-      ngx_quiet = ngx_frame.serial != ngx_serial ? 0 : ngx_quiet + 1;
+      ngx_quiet = ngx_frame.serial != ngx_serial ? 0 : std::min(ngx_quiet + 1, 1000);
       ngx_serial = ngx_frame.serial;
       if (ngx_quiet < 3) g_dlss_seen = true;
     }
     static SourceHold hold;
-    use_ngx = have && hold.Pick(ngx_quiet < 3, "D3D12") && MotionFrom() != 1;
+    use_ngx = have && hold.UseGame(ngx_quiet, ngx_frame.depth != nullptr, "D3D12");
   }
   hsf::slbring::FrameFeed ngx_feed;
   if (use_ngx) use_ngx = NgxFeed(runtime, dev, ngx_frame, ngx_feed, &hsf::slbring::LogLine);
-  g_using_dlss = use_ngx;
-  const bool source_changed = use_ngx != ngx_used;
-  if (source_changed) {
-    char text[120];
-    std::snprintf(text, sizeof(text), "motion from %s", use_ngx ? "the game's DLSS" : "flow");
-    hsf::slbring::LogLine(text);
-  }
-  ngx_used = use_ngx;
-  g_bring_using_game = use_ngx;
+  const bool source_changed = use_ngx != g_bring_using_game;
   const auto send_common = [&](hsf::slbring::FrameFeed& feed) {
     // ReShade's own list holds the effects, so it goes first: HSF's list reads what they wrote.
     runtime->get_command_queue()->flush_immediate_command_list();
     feed.device = reinterpret_cast<ID3D12Device*>(dev->get_native());
     feed.queue = reinterpret_cast<ID3D12CommandQueue*>(runtime->get_command_queue()->get_native());
     feed.back_buffer = reinterpret_cast<ID3D12Resource*>(target.handle);
-    feed.back_buffer_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    feed.back_buffer_state = state;
     feed.on = g_extra_enabled;
     feed.frames = g_dlssg_frames;
     feed.view = static_cast<unsigned>(g_bring_view);
     feed.colour_space = GameColorSpace();
-    hsf::slbring::Frame(feed);
+    return hsf::slbring::Frame(feed);
   };
+  const bool attempted_game_feed = use_ngx;
   if (use_ngx) {
     ngx_feed.reset = ngx_frame.reset || source_changed;
-    send_common(ngx_feed);
+    use_ngx = send_common(ngx_feed);
+  }
+  if (use_ngx != g_bring_using_game)
+    hsf::slbring::LogLine(use_ngx ? "motion from the game's DLSS" : MotionFrom() == 2 ? "DLSS only: waiting for fresh game motion and depth" : "motion from flow");
+  g_bring_using_game = g_using_dlss = use_ngx;
+  if (use_ngx) return;
+  if (MotionFrom() == 2) {
+    hsf::slbring::PauseGeneration();
     return;
   }
+  if (attempted_game_feed) return;  // a refused game feed already used this frame's attempt
 
   ID3D12Resource* motion = nullptr;
   ID3D12Resource* depth = nullptr;
@@ -3082,7 +3105,7 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target) {
 //   1. the game's own data through its Streamline (its frame generation tags, or what it gives Streamline's DLSS), with the game's camera;
 //   2. the game's DLSS read through NGX (a game that runs DLSS upscaling through NGX and has Streamline only for frame generation: Gothic 1 Remake);
 //   3. HSF's flow, which is no game data at all.
-// AUTO: that order. DLSS: 1 and 2, and flow fills the gaps once the game's data has been seen, so generation does not stop in menus. FLOW: flow only.
+// AUTO uses that order. DLSS only accepts live game DLSS inputs. FLOW always uses optical motion.
 // 2 and 3 both go through TagOptical (SlOpticalFrame); with NGX off or failing, the route is as it was before NGX came to it.
 bool g_sl_optical = false;
 bool g_sl_ngx = false;        // the NGX reader runs on this route (NgxInput=1, and the safe try allows it)
@@ -3090,7 +3113,8 @@ bool g_sl_game_data = false;  // 1: the game's own Streamline data is in use, an
 bool g_sl_ngx_ok = false;     // 2 is there: NGX gave a call within the last few real frames, held SOURCE_HOLD_MS either way
 bool g_sl_ngx_used = false;   // SlOpticalFrame sent the game's DLSS data through NGX this frame (its sizes fit)
 void DriveMotionChoice() {
-  const bool flowing = hsf::slgame::GetStats().data_flowing;
+  const hsf::slgame::Stats stats = hsf::slgame::GetStats();
+  const bool flowing = MotionFrom() == 2 ? stats.dlss_inputs : stats.data_flowing;
   if (flowing) g_dlss_seen = true;
   bool ngx_fresh = false;
   if (g_sl_ngx) {
@@ -3115,19 +3139,20 @@ void DriveMotionChoice() {
                 GetTickCount64() - s_time_at < hsf::motiontiming::NGX_FRESH_MS;
     if (ngx_fresh) g_dlss_seen = true;
     static SourceHold hold;
-    g_sl_ngx_ok = hold.Pick(ngx_fresh, "game-Streamline route, NGX");
+    const hsf::motiontiming::GameSample sample{s_frame_at, s_time_at};
+    g_sl_ngx_ok = MotionFrom() == 2 ? sample.Fresh(hsf::slgame::GameFrames(), GetTickCount64()) : hold.Pick(ngx_fresh, "game-Streamline route, NGX");
   }
-  const bool optical = MotionFrom() == 1 || (!flowing && (MotionFrom() == 0 || g_dlss_seen));
+  const bool optical = MotionFrom() == 1 || (!flowing && (MotionFrom() == 0 || g_sl_ngx_ok));
   g_sl_game_data = !optical && flowing;
   g_using_dlss = g_sl_game_data || (optical && g_sl_ngx_used);
   g_sl_optical = optical;
   hsf::slgame::SetOptical(optical);
-  hsf::slgame::SetFlowFill(MotionFrom() != 1);
+  hsf::slgame::SetFlowFill(MotionFrom() == 0);
 }
 
 // A Direct3D 12 game with its own Streamline, set to optical motion: this frame's motion and depth go through the game's Streamline, at the same place in the frame as BringFrame.
 // The game's DLSS data through NGX when it is there and fits, HSF's flow otherwise.
-void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target) {
+void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
   // DriveMotionChoice, every frame at present, decided which.
   if (g_sl_game_data || !g_sl_optical) {
     g_sl_ngx_used = false;
@@ -3137,7 +3162,7 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target) {
   bool use_ngx = false;
   static uint64_t frame_count = 0, ngx_refused_until = 0;
   ++frame_count;
-  if (g_sl_ngx && g_sl_ngx_ok && MotionFrom() != 1 && frame_count >= ngx_refused_until) {
+  if (g_sl_ngx && g_sl_ngx_ok && MotionFrom() != 1 && (MotionFrom() == 2 || frame_count >= ngx_refused_until)) {
     hsf::ngx::Frame f;
     if (hsf::ngx::Latest(&f)) use_ngx = NgxFeed(runtime, dev, f, ngx_feed, &Log);
   }
@@ -3145,7 +3170,7 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target) {
   // What the log, the menu and the overlay say follows what DLSS-G got, never what was only tried.
   static bool logged_ngx = false;
   const auto note = [](bool used) {
-    if (used != logged_ngx) hsf::slgame::LogLine(used ? "motion from the game's DLSS, read through NGX" : "motion from HSF's flow, no game data");
+    if (used != logged_ngx) hsf::slgame::LogLine(used ? "motion from the game's DLSS, read through NGX" : MotionFrom() == 2 ? "DLSS only: waiting for fresh game motion and depth" : "motion from HSF's flow, no game data");
     logged_ngx = used;
     g_sl_ngx_used = used;
   };
@@ -3154,7 +3179,7 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target) {
     ngx_feed.device = reinterpret_cast<ID3D12Device*>(dev->get_native());
     ngx_feed.queue = reinterpret_cast<ID3D12CommandQueue*>(runtime->get_command_queue()->get_native());
     ngx_feed.back_buffer = reinterpret_cast<ID3D12Resource*>(target.handle);
-    ngx_feed.back_buffer_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ngx_feed.back_buffer_state = state;
     ngx_feed.view = static_cast<unsigned>(g_bring_view);
     ngx_feed.tag = &hsf::slgame::TagOptical;
     hsf::slgame::SetOpticalJitter(ngx_feed.jitter, ngx_feed.jittered, ngx_feed.reset || source_changed);
@@ -3163,10 +3188,15 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target) {
       return;
     }
     // Refused (HSF_streamline log says why): flow for this frame, and NGX is not tried again for a while, so the source does not flip every frame.
+    if (MotionFrom() == 2) {
+      note(false);
+      return;
+    }
     ngx_refused_until = frame_count + hsf::motiontiming::NGX_REFUSED_FRAMES;
     hsf::slgame::LogLine("the game's DLSS data, read through NGX, was refused by the frame feed: flow for the next 120 frames (NGX_REFUSED_FRAMES)");
   }
   note(false);
+  if (MotionFrom() == 2) return;
   const float no_jitter[2] = {0.f, 0.f};
   hsf::slgame::SetOpticalJitter(no_jitter, false, source_changed);
   ID3D12Resource* motion = nullptr;
@@ -3196,7 +3226,7 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target) {
 
 // What feeds DLSS-G's motion now, for the menu, the overlay and the finder. Flow is never shown as the game's data.
 const char* MotionSourceLabel(bool d3d12) {
-  if (!g_using_dlss) return "FLOW, NO GAME DATA";
+  if (!g_using_dlss) return MotionFrom() == 2 ? "WAITING FOR DLSS" : "FLOW, NO GAME DATA";
   if (g_sl_drive && g_sl_game_data) return "GAME DATA (STREAMLINE)";
   if (!d3d12 && LumaLoaded()) return "LUMA (DLSS)";
   return "GAME DLSS (NGX)";
@@ -4081,7 +4111,7 @@ void VkDlssMotion(effect_runtime* runtime, device* dev) {
     if (quiet < 3) g_dlss_seen = true;
   }
   static SourceHold hold;
-  use = have && hold.Pick(quiet < 3, "Vulkan") && MotionFrom() != 1;
+  use = have && hold.UseGame(quiet, g_vk_dlss_frame.depth.handle != 0, "Vulkan");
   // Once: whether the calls go to the queue the frames are presented on. On another queue nothing orders HSF's bridge copy after the call's copy.
   static bool queue_logged = false;
   if (!queue_logged && use) {
@@ -4092,18 +4122,19 @@ void VkDlssMotion(effect_runtime* runtime, device* dev) {
               : "Vulkan DLSS: the calls go to another queue than the one the frames are presented on");
     }
   }
-  PauseFlow(runtime, use && g_flow_pause);
+  const bool game_depth = g_vk_dlss_frame.depth.handle != 0 && (MotionFrom() == 2 || !g_vk_dlss_depth_empty);
+  if (MotionFrom() != 2) PauseFlow(runtime, use && g_flow_pause);
   if (use != g_vk_dlss_live) {
     char text[240];
     std::snprintf(text, sizeof(text),
                   use ? "Vulkan: motion from the game's own DLSS data (%ux%u in use), put into the picture's middle at the back buffer's size, with %s"
-                      : "Vulkan: motion from flow (no DLSS data from the game now, or MOTION is FLOW)",
-                  g_vk_dlss_frame.width, g_vk_dlss_frame.height, g_vk_dlss_frame.depth.handle != 0 && !g_vk_dlss_depth_empty ? "its depth" : "the effect's depth");
+                      : MotionFrom() == 2 ? "DLSS only: waiting for fresh game motion and depth" : "Vulkan: motion from flow (no DLSS data from the game now, or MOTION is FLOW)",
+                  g_vk_dlss_frame.width, g_vk_dlss_frame.height, game_depth ? "its depth" : "the effect's depth");
     Log(text);
   }
   g_vk_dlss_live = use;
-  g_vk_dlss_depth = use && g_vk_dlss_frame.depth.handle != 0 && !g_vk_dlss_depth_empty;
-  g_using_dlss = use;
+  g_vk_dlss_depth = use && game_depth;
+  g_using_dlss = use && MotionFrom() != 2;  // strict mode verifies the actual bridged set at present
 #else
   (void)runtime;
   (void)dev;
@@ -4137,11 +4168,12 @@ ID3D11Texture2D* VkFitMotion(ID3D11Texture2D* motion, bool dlss) {
 
 // At ReShade's finish_effects in a Vulkan game.
 void VkFrame(effect_runtime* runtime, device* dev, resource target) {
-  FindDepth9(runtime, dev);
+  if (DlssOnly(dev->get_api())) g_depth_vk = {};
+  else FindDepth9(runtime, dev);
   VkDlssMotion(runtime, dev);
   // No game depth: ReShade binds a placeholder (no view, or a tiny texture) to HSF.fx's DEPTH texture, and the copy holds nothing. DLSS-G then
   // gets a constant depth, as in a D3D11 game, instead of a copy of nothing.
-  {
+  if (!DlssOnly(dev->get_api())) {
     static effect_texture_variable depth_semantic = {};
     static uint32_t reload_seen = ~0u;
     if (reload_seen != g_effect_reloads || depth_semantic.handle == 0) {
@@ -4173,13 +4205,14 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target) {
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(g_extra_enabled, g_dlssg_frames);
+  if (!DlssOnly(dev->get_api()) || !g_vk_dlss_live)
+    hsf::dlssg::SetOptions(g_extra_enabled && !DlssOnly(dev->get_api()), g_dlssg_frames);
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
   UpdatePresenterVk(runtime, dev);
   // The frame before ReShade's menu and the overlays are drawn: DLSS-G makes the generated frames from it (KeepOverlaysOut).
-  if (g_keep_overlays_out && hsf::dlssg::Feeding()) hsf::vk::BridgeHudless(runtime->get_command_queue(), target, resource_usage::render_target);
+  if (!DlssOnly(dev->get_api()) && g_keep_overlays_out && hsf::dlssg::Feeding()) hsf::vk::BridgeHudless(runtime->get_command_queue(), target, resource_usage::render_target);
   static ULONGLONG next_log = 0;
   const ULONGLONG now = GetTickCount64();
   if (now >= next_log && hsf::dlssg::Running()) {
@@ -4285,31 +4318,42 @@ void OnVkPresent(effect_runtime* runtime) {
   if (runtime->get_device()->get_api() != device_api::vulkan) return;
   g_vk_present_at = Now();
   ++g_game_presents;
-  if (hsf::dlssg::Feeding()) {
+  const bool strict = DlssOnly(device_api::vulkan);
+  // Read the inputs even while waiting, so a new valid pair can restart generation.
+  if (strict ? g_extra_enabled && g_vk_dlss_live && hsf::dlssg::Running() : hsf::dlssg::Feeding()) {
     // The game's DLSS data (VkDlssMotion) in place of the flow, with its depth when it was copied.
     const bool dlss = g_vk_dlss_live;
     const resource motion = dlss ? g_vk_dlss_frame.motion : g_motion_vk;
-    const bool dlss_depth = dlss && g_vk_dlss_frame.depth.handle != 0 && !g_vk_dlss_depth_empty;
+    const bool dlss_depth = g_vk_dlss_depth;
     const resource depth = dlss_depth ? g_vk_dlss_frame.depth : g_depth_vk;
-    const hsf::vk::Frame f = hsf::vk::Bridge(runtime->get_command_queue(), runtime->get_current_back_buffer(), resource_usage::present, motion, depth);
+    const hsf::vk::Frame f = hsf::vk::Bridge(runtime->get_command_queue(), runtime->get_current_back_buffer(), resource_usage::present, motion, depth, dlss && dlss_depth);
     // The set handed over can be an earlier frame's: it holds the DLSS vectors when its motion has their copy's size.
     bool set_dlss = false;
+    if (strict && !f.color) {
+      g_using_dlss = false;
+      hsf::dlssg::SetOptions(false, g_dlssg_frames);
+    }
     if (f.motion != nullptr && g_dlss_seen) {
       D3D11_TEXTURE2D_DESC m{};
       f.motion->GetDesc(&m);
-      set_dlss = dlss && m.Width == g_vk_dlss_frame.width && m.Height == g_vk_dlss_frame.height;
+      set_dlss = dlss && (!strict || f.dlss_inputs) && m.Width == g_vk_dlss_frame.width && m.Height == g_vk_dlss_frame.height;
     }
     ID3D11Texture2D* const fitted = VkFitMotion(f.motion, set_dlss);
     // Once DLSS data was seen the helper takes motion only at the back buffer's size: a set that could not be fitted is not handed over.
-    if (f.color != nullptr && g_dlss_seen && f.motion != nullptr && fitted == nullptr) hsf::vk::Handed(f);
-    else if (f.color != nullptr) {
+    if (f.color != nullptr && g_dlss_seen && f.motion != nullptr && fitted == nullptr) {
+      if (strict) {
+        g_using_dlss = false;
+        hsf::dlssg::SetOptions(false, g_dlssg_frames);
+      }
+      hsf::vk::Handed(f);
+    } else if (f.color != nullptr) {
       ++g_vk_handed_total;
       hsf::dlssg::FrameInputs inputs;
       inputs.motion = fitted != nullptr ? fitted : f.motion;
       inputs.motion_scale[0] = fitted != nullptr ? 1.f : g_dlssg_motion_scale[0];
       inputs.motion_scale[1] = fitted != nullptr ? 1.f : g_dlssg_motion_scale[1];
       inputs.depth = inputs.motion != nullptr ? VkDepth(f, inputs.motion) : nullptr;
-      if (set_dlss && dlss_depth && f.depth != nullptr) CheckVkDlssDepth();
+      if (!strict && set_dlss && dlss_depth && f.depth != nullptr) CheckVkDlssDepth();
       // DLSS's own flag for its depth, unless HSF.ini sets the direction.
       if (set_dlss && dlss_depth && g_vk_dlss_frame.depth_inverted >= 0 && g_depth_inverted_setting < 0)
         g_depth_inverted = g_vk_dlss_frame.depth_inverted != 0;
@@ -4320,11 +4364,16 @@ void OnVkPresent(effect_runtime* runtime) {
       inputs.checks = g_checks_enabled;
       inputs.nvof = NvofOn() && !set_dlss;
       inputs.nvof_size = static_cast<uint32_t>(g_nvof_size);
+      if (strict) {
+        const bool valid = set_dlss && f.dlss_inputs && fitted && inputs.depth;
+        hsf::dlssg::SetOptions(g_extra_enabled && valid, g_dlssg_frames);
+        g_using_dlss = valid;
+      }
       inputs.hudless = f.hudless;
       if (!set_dlss) VkScore(f);
       UpdateVkView(runtime->get_device());
       UpdateScoreView9(runtime->get_device());
-      hsf::dlssg::Submit(f.color, inputs);
+      if (!strict || g_using_dlss) hsf::dlssg::Submit(f.color, inputs);
       hsf::vk::Handed(f);
     }
   }
@@ -4926,26 +4975,22 @@ void OnDestroyDevice(device* dev) {
   Log(line);
 }
 
-void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
+void ProcessMotionFrame(effect_runtime* runtime, resource target, bool at_present) {
   device* const dev = runtime->get_device();
-  PollIni();
   UpdateStats();
-  if (rtv.handle == 0) return;
-  const resource target = dev->get_resource_from_view(rtv);
+  if (target.handle == 0) return;
   const resource_desc back = dev->get_resource_desc(target);
   Inspect(runtime, dev, back);
-  if (dev->get_api() == device_api::d3d11) g_d3d11_frames.fetch_add(1, std::memory_order_relaxed);
-  else if (dev->get_api() == device_api::d3d12) g_d3d12_frames.fetch_add(1, std::memory_order_relaxed);
 
 #ifdef HSF_SL_GAME
   if (g_sl_bring && dev->get_api() == device_api::d3d12) {
-    BringFrame(runtime, dev, target);
+    BringFrame(runtime, dev, target, at_present ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_RENDER_TARGET);
     return;
   }
   if (g_sl_drive && dev->get_api() == device_api::d3d12) {
     LeaveUnstartedStreamline();
     NoteStreamlineWithoutDlssg();
-    SlOpticalFrame(runtime, dev, target);
+    if (!at_present) SlOpticalFrame(runtime, dev, target, D3D12_RESOURCE_STATE_RENDER_TARGET);
     return;
   }
 #endif
@@ -4964,7 +5009,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
   if (dev->get_api() != device_api::d3d11) { Note("presenter: only Direct3D 11, 12, DX9 and Vulkan so far"); return; }
   LeaveAutoD3d12Route();
   HookNativePresent(runtime);
-  UpdateScore(runtime, dev, target);
+  if (!DlssOnly(dev->get_api())) UpdateScore(runtime, dev, target);
   if (g_view_key != 0 && !g_menu_open && runtime->is_key_pressed(g_view_key))
     g_score_view = static_cast<hsf::score::View>((static_cast<int>(g_score_view) + 1) % hsf::score::VIEW_COUNT);
   if (g_input_key != 0 && !g_menu_open && runtime->is_key_pressed(g_input_key)) CycleInput();
@@ -4975,7 +5020,8 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
   }
   Dlss11Motion(runtime, dev);
   UpdateDepth(runtime, dev, target);
-  UpdateCleanFrame(dev, target);
+  if (DlssOnly(dev->get_api()) && !g_depth_texture) g_using_dlss = false;
+  if (!at_present) UpdateCleanFrame(dev, target);
   UpdateHud(dev, target);
   UpdateCamera();
   // DLSS-G wants the offset in UV towards the previous frame: the convention's offset in frame pixels over the frame size.
@@ -4986,7 +5032,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(g_extra_enabled, g_dlssg_frames);
+  hsf::dlssg::SetOptions(g_extra_enabled && (!DlssOnly(dev->get_api()) || g_using_dlss), g_dlssg_frames);
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
@@ -4994,7 +5040,30 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
   UpdateGameQueue(dev);
 }
 
+void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
+  PollIni();
+  if (!rtv.handle) return;
+  device* const dev = runtime->get_device();
+  const resource target = dev->get_resource_from_view(rtv);
+  if (!DlssOnly(dev->get_api())) {
+    ProcessMotionFrame(runtime, target, false);
+  } else if (dev->get_api() == device_api::d3d11) {
+    UpdateCleanFrame(dev, target);
+  } else if (dev->get_api() == device_api::vulkan && g_keep_overlays_out && hsf::dlssg::Feeding()) {
+    hsf::vk::BridgeHudless(runtime->get_command_queue(), target, resource_usage::render_target);
+  }
+}
+
 #ifdef HSF_SL_GAME
+// Present runs even if the user has disabled all ReShade techniques.
+void OnDlssOnlyPresent(effect_runtime* runtime) {
+  PollIni();
+  const device_api api = runtime->get_device()->get_api();
+  if (!DlssOnly(api)) return;
+  if (api == device_api::d3d11) PollDlss11();
+  ProcessMotionFrame(runtime, runtime->get_current_back_buffer(), true);
+}
+
 // The picture check and the score, on the game's own queue. They never wait for the GPU. A failure stops them for this run and leaves generation alone.
 void RunSlChecks(effect_runtime* runtime) {
   static bool s_gave_up = false;
@@ -5019,7 +5088,7 @@ void RunSlChecks(effect_runtime* runtime) {
 
 // Every frame: ReShade's effect events do not fire in a game with no effects loaded, as Shadows showed.
 void OnReshadePresent(effect_runtime* runtime) {
-  if (g_sl_drive && D3d12Run()) {
+  if (g_sl_drive && D3d12Run() && runtime->get_device()->get_api() == device_api::d3d12) {
     PollIni();
     // MfgKey cycles 2x, 3x ... up to what DLSS-G says this machine can do, then back to 2x (saved to HSF.ini like a panel change).
     if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
@@ -5035,7 +5104,6 @@ void OnReshadePresent(effect_runtime* runtime) {
     hsf::slgame::SetCutCheck(g_sl_cut_check);
     hsf::slgame::SetQuickOff(g_sl_quick_off);
     hsf::slgame::SetScoreGuard(g_sl_score_guard);
-    hsf::slgame::SetGeneration(g_extra_enabled, g_dlssg_frames);
     // Generation off while another program's window is in front, and for FOCUS_BACK_MS after the game's comes back: Crimson Desert drops its device when its window gets focus
     // back with frame generation on. Nobody looks at a game behind another window, so this costs nothing anywhere else.
     {
@@ -5054,6 +5122,11 @@ void OnReshadePresent(effect_runtime* runtime) {
     }
     hsf::slgame::SetReflex(CapInForce(), g_reflex_boost);
     DriveMotionChoice();
+    if (MotionFrom() == 2) {
+      SlOpticalFrame(runtime, runtime->get_device(), runtime->get_current_back_buffer(), D3D12_RESOURCE_STATE_PRESENT);
+      g_using_dlss = g_sl_game_data || g_sl_ngx_used;
+    }
+    hsf::slgame::SetGeneration(g_extra_enabled && (MotionFrom() != 2 || g_using_dlss), g_dlssg_frames);
     RunSlChecks(runtime);
     SlhAtPresent(runtime);
     // Remembered per game, so that the next run has DLSS-G's dynamic resolution flag from its first frame.
@@ -5236,7 +5309,7 @@ void DrawD3d12Controls(uint32_t max_frames, const char* motion_now, bool reflex_
     g_dlssg_frames = static_cast<uint32_t>(mode) + 1;
     changed = true;
   }
-  const char* const FROM[] = {"auto (the game's DLSS data when it comes, else optical)", "optical (HSF's flow and depth)", "the game's own (its DLSS vectors and depth)"};
+  const char* const FROM[] = {"auto (the game's DLSS data when it comes, else optical)", "optical (HSF's flow and depth)", "DLSS only (pause generation without game motion and depth)"};
   if (ImGui::Combo("Motion from", &g_motion_from, FROM, static_cast<int>(std::size(FROM)))) changed = true;
   ImGui::TextDisabled("DLSS-G is getting: %s", motion_now);
   changed |= ImGui::Checkbox("Clean the flow with depth (compose pass)", &g_compose_enabled);
@@ -5468,7 +5541,7 @@ bool LaunchPadPlaced(const LaunchPadState& state) { return state.first && (!stat
 // AUTO, the default: once a second, the whole tune for the game's size now (the player can change resolution in game): the quality, LaunchPad
 // first in ReShade's order, its depth settings as HSF's once HSF knows the depth. Nothing while Lumenite gives the flow.
 void KeepLaunchPadAuto(effect_runtime* runtime) {
-  if (g_launchpad_mode != hsf::launchpad::MODE_AUTO || g_seen.source == SOURCE_LUMENITE) return;
+  if (DlssOnly(runtime->get_device()->get_api()) || g_launchpad_mode != hsf::launchpad::MODE_AUTO || g_seen.source == SOURCE_LUMENITE) return;
   static ULONGLONG next = 0;
   const ULONGLONG now = GetTickCount64();
   if (now < next) return;
@@ -5642,7 +5715,7 @@ void DrawDetails(effect_runtime* runtime) {
     const hsf::slbring::Stats stats = hsf::slbring::GetStats();
     ImGui::Text("Streamline brought in by HSF: %s", stats.swap_chains != 0 ? "running" : "no swap chain yet");
     ImGui::Text("DLSS-G %s, asked for %ux, really showing %ux. Status 0x%x, up to %ux", stats.generating ? "generating" : "not generating", g_dlssg_frames + 1, stats.shown_per_real, stats.status, stats.max_frames + 1);
-    DrawD3d12Controls(stats.max_frames, g_bring_using_game ? "the game's own DLSS vectors and depth" : MotionFrom() != 1 ? "optical (this game sends no DLSS data now)" : "optical", true);
+    DrawD3d12Controls(stats.max_frames, g_bring_using_game ? "the game's own DLSS vectors and depth" : MotionFrom() == 2 ? "waiting for DLSS" : MotionFrom() != 1 ? "optical (this game sends no DLSS data now)" : "optical", true);
     DrawLaunchPadTune(runtime);
     DrawOlderCardMod();
     return;
@@ -5652,7 +5725,7 @@ void DrawDetails(effect_runtime* runtime) {
     ImGui::Text("DLSS-G inside the game: %s, asked for %ux", stats.generating ? "generating" : !stats.have_options ? "not found yet" : "waiting for vectors", stats.frames + 1);
     ImGui::Text("plugin loaded: %s", stats.plugin_loaded == 1 ? "yes" : stats.plugin_loaded == 0 ? "NO" : "not known yet");
     ImGui::Text("really showing %ux. Status 0x%x, up to %ux, vectors and depth tagged %llu%s", stats.presented, stats.status, stats.max_frames + 1, stats.tagged, stats.dynamic_resolution ? ", dynamic resolution" : "");
-    DrawD3d12Controls(stats.max_frames, g_sl_game_data ? "the game's own vectors and depth, through its Streamline" : g_using_dlss ? "the game's DLSS vectors and depth, read through NGX" : "optical, no game data (needs LaunchPad and HSF.fx loaded)", false);
+    DrawD3d12Controls(stats.max_frames, g_sl_game_data ? "the game's own vectors and depth, through its Streamline" : g_using_dlss ? "the game's DLSS vectors and depth, read through NGX" : MotionFrom() == 2 ? "waiting for DLSS" : "optical, no game data (needs LaunchPad and HSF.fx loaded)", false);
     DrawLaunchPadTune(runtime);
     DrawOlderCardMod();
     ImGui::SeparatorText("The game's own vectors");
@@ -5989,13 +6062,13 @@ bool GenericDepthOffInIni() {
 // The red line when ReShade's Generic Depth add-on is off and so DLSS-G gets no depth; nullptr otherwise. Logged once per change.
 const char* GenericDepthMissing() {
   static const char text[] = "ReShade's Generic Depth add-on is off, so DLSS-G gets no depth. Turn it on in ReShade's Add-ons tab, then restart the game.";
-  bool missing = g_depth_enabled && g_seen.have_api && !DepthSent() && GenericDepthOffInIni();
+  bool missing = !DlssOnly(g_seen.api) && g_depth_enabled && g_seen.have_api && !DepthSent() && GenericDepthOffInIni();
 #ifdef HSF_SL_GAME
   if (g_sl_drive && D3d12Run()) missing = false;  // the game's own Streamline hands DLSS-G its depth
 #endif
   static bool logged = false;
   if (missing != logged) {
-    Log(missing ? "WARNING: ReShade's Generic Depth add-on is off in ReShade.ini, so DLSS-G gets no depth" : "ReShade's Generic Depth add-on is on now");
+    Log(missing ? "WARNING: ReShade's Generic Depth add-on is off in ReShade.ini, so DLSS-G gets no depth" : "Generic Depth warning cleared");
     logged = missing;
   }
   return missing ? text : nullptr;
@@ -6027,6 +6100,7 @@ MenuView ReadMenuViewOfRoute() {
     else if (s.swap_chains == 0) v.waiting = "No swap chain through Streamline yet.";
     else if (s.plugin_loaded == 0) v.problem = "DLSS-G's plugin did not load (see HSF.log).";
     else if (s.status > 0) v.problem = "DLSS-G reports a problem (see HSF.log).";
+    else if (DlssOnly(device_api::d3d12) && !g_using_dlss) v.waiting = "Waiting for DLSS motion and depth.";
     else if (s.fp16 && g_extra_enabled) v.problem = "The game's swap chain is FP16 (scRGB), which DLSS-G does not take. Set the game, or RenoDX's swap chain format, to HDR10.";
     if (!v.generating && v.problem == nullptr && v.waiting == nullptr) v.waiting = FinderReason();
     return v;
@@ -6046,7 +6120,7 @@ MenuView ReadMenuViewOfRoute() {
     else if (!s.have_options) v.waiting = "The game's DLSS-G is not found yet. Turn on DLSS upscaling (any mode) or the game's own frame generation. If it never comes, try ADVANCED > USE HSF'S STREAMLINE.";
     else if (s.plugin_loaded == 0) v.problem = "DLSS-G's plugin did not load (see HSF.log).";
     else if (s.status != 0) v.problem = "DLSS-G reports a problem (see HSF.log).";
-    else if (!s.data_flowing && MotionFrom() == 2 && !g_dlss_seen) v.waiting = "Waiting for the game's motion vectors (menus send none).";
+    else if (MotionFrom() == 2 && !g_using_dlss) v.waiting = "Waiting for DLSS motion and depth.";
     if (!v.generating && v.problem == nullptr && v.waiting == nullptr) v.waiting = FinderReason();
     return v;
   }
@@ -6075,6 +6149,7 @@ MenuView ReadMenuViewOfRoute() {
   // Vulkan: the finder's first open step, so WAITING always says which step stops frame generation.
   if (g_seen.api == device_api::vulkan && g_extra_enabled && !v.generating && v.problem == nullptr)
     if (const char* const reason = FinderReason()) v.waiting = reason;
+  if (DlssOnly(g_seen.api) && !g_using_dlss && !v.problem) v.waiting = "Waiting for DLSS motion and depth.";
   return v;
 }
 
@@ -6164,7 +6239,8 @@ void ReadFinderVk(Finder& f) {
   else if (g_seen.have_motion) AddStep(f, "MOTION", StepState::ok, "from flow (%s)", SOURCES[g_seen.source].key);
   else if (g_seen.source >= 0) AddStep(f, "MOTION", StepState::waiting, "the flow effect (%s) is loaded but gives no texture yet. Is it turned on?", SOURCES[g_seen.source].key);
   else AddStep(f, "MOTION", StepState::waiting, "no flow effect found (LaunchPad not loaded or off). HSF looks again every second");
-  if (g_depth_vk.handle != 0) AddStep(f, "DEPTH", StepState::ok, "the game's depth buffer");
+  if (DlssOnly(device_api::vulkan)) AddStep(f, "DEPTH", g_using_dlss ? StepState::ok : StepState::waiting, g_using_dlss ? "the game's DLSS depth" : "waiting for DLSS motion and depth");
+  else if (g_depth_vk.handle != 0) AddStep(f, "DEPTH", StepState::ok, "the game's depth buffer");
   else AddStep(f, "DEPTH", StepState::ok, "none bound, DLSS-G gets a constant depth (path-traced games have none)");
   const bool running = hsf::dlssg::Running();
   if (running) AddStep(f, "PRESENTER", StepState::ok, "HSF's helper runs DLSS-G");
@@ -7779,7 +7855,7 @@ void DrawPanel(effect_runtime* runtime) {
   }
   // 5X and 6X on flow in a D3D12 game that has DLSS: flow keeps up with the game's motion at 3x but falls apart at 6x by eye, and the game's DLSS data is
   // one click away. Not on D3D11 or DX9, which only have flow and pass the eye test at 6x. Advice, not a block: it goes away on DLSS or 4X and below.
-  if (now.d3d12 && g_dlss_seen && !g_using_dlss && g_dlssg_frames >= 4)
+  if (now.d3d12 && MotionFrom() != 2 && g_dlss_seen && !g_using_dlss && g_dlssg_frames >= 4)
     ui::AlertBox("##flowhigh", "5X AND 6X ARE NOT RECOMMENDED WITH FLOW", "FOR 5X OR 6X USE DLSS MOTION, OR STAY AT 4X OR BELOW", nullptr, IM_COL32(255, 140, 0, 255));
   // Luma: its DLSS hands HSF the game's own vectors and depth, but only in D3D11 and only while Luma's DLSS is on. Until its data has come once, say what is missing.
   const bool luma = LumaLoaded();
@@ -7797,28 +7873,26 @@ void DrawPanel(effect_runtime* runtime) {
   }
 #endif
 
-  // ---- Motion: the game's own data when it sends it, else optical flow. D3D11 games always use flow (and depth when found).
+  // ---- Motion source for frame generation.
   ui::RowLabel("MOTION", c::BLUE);
 #ifdef HSF_SL_GAME
-  if (now.d3d12 || g_dlss_seen || luma) {
+  if (CanReadDlss(runtime->get_device()->get_api())) {
     // AUTO / DLSS / FLOW (LUMA in place of DLSS on D3D11 with Luma). The boxes are in that order, g_motion_from is 0 auto, 1 flow, 2 DLSS (kept so old HSF.ini files still read right).
-    // DLSS is crossed out until this run has seen the game's own DLSS data; AUTO then uses it on its own.
+    // A player can select DLSS before the game starts sending it.
     const bool luma_data = luma && !now.d3d12;
-    const char* const FROM[] = {"AUTO", luma_data ? "LUMA" : "DLSS", "FLOW"};
+    const char* const FROM[] = {"AUTO", luma_data ? "LUMA ONLY" : "DLSS ONLY", "FLOW"};
     static const int BOX_TO_FROM[] = {0, 2, 1};
-    // NVOF picked: FLOW only, AUTO and DLSS crossed out (MotionFrom).
-    const bool nvof = g_flow_engine == 1;
     int box = MotionFrom() == 2 ? 1 : MotionFrom() == 1 ? 2 : 0;
-    const uint32_t crossed = nvof ? 3u : g_dlss_seen || g_motion_from == 2 ? 0u : 2u;
-    if (ui::Choice("##motion", FROM, 3, &box, crossed)) {
+    if (ui::Choice("##motion", FROM, 3, &box)) {
       g_motion_from = BOX_TO_FROM[box];
+      if (g_motion_from == 0) g_flow_engine = 0;  // AUTO permits both game data and shader flow
       changed = true;
     }
     char source_note[64];
     std::snprintf(source_note, sizeof(source_note), "> %s", MotionSourceLabel(now.d3d12));
     ui::RightNote(source_note, c::DIM);
     // D3D11 with a DLSS mod: the flow effect off while the mod's data feeds DLSS-G (Dlss11Motion). It needs a few frames to settle when it comes back.
-    if (!now.d3d12) {
+    if (!now.d3d12 && MotionFrom() != 2) {
       ui::RowLabel("FLOW PAUSE", c::BLUE);
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip("ON: the flow effect is switched off while the DLSS data comes, and back on when it stops (cuts, menus).\n"
@@ -7840,93 +7914,95 @@ void DrawPanel(effect_runtime* runtime) {
     ui::RightNote(DepthSent() ? "> FLOW + DEPTH" : "> FLOW", c::DIM);
   }
 
-  // ---- Flow from: which effect's optical flow HSF reads (HSF.ini Source). AUTO takes the first one loaded; a source not loaded is crossed out.
-  // Switchable in play (in RE2, Lumenite failed to compile and LaunchPad was added). The next frame reads the new source.
-  // NVOF picked: every box is crossed out, as NVOF makes the flow itself. An effect still loaded only lends its texture's size, which the note says;
-  // with none, NVOF picks the size.
-  ui::RowLabel("FLOW FROM", c::BLUE);
-  {
-    static const char* const FLOW_FROM[] = {"AUTO", "LAUNCHPAD", "LUMENITE"};
-    const bool nvof = g_flow_engine == 1;
-    uint32_t missing = 0;
-    for (int i = 0; i < SOURCE_COUNT; ++i)
-      if (g_source_variables[i].handle == 0 && g_source_setting != i + 1) missing |= 1u << (i + 1);
-    if (nvof) missing = (1u << (SOURCE_COUNT + 1)) - 1u;
-    if (ui::Choice("##flowfrom", FLOW_FROM, SOURCE_COUNT + 1, &g_source_setting, missing)) {
-      g_input_zero = false;
-      changed = true;
+  if (!DlssOnly(runtime->get_device()->get_api())) {
+    // ---- Flow from: which effect's optical flow HSF reads (HSF.ini Source). AUTO takes the first one loaded; a source not loaded is crossed out.
+    // Switchable in play (in RE2, Lumenite failed to compile and LaunchPad was added). The next frame reads the new source.
+    // NVOF picked: every box is crossed out, as NVOF makes the flow itself. An effect still loaded only lends its texture's size, which the note says;
+    // with none, NVOF picks the size.
+    ui::RowLabel("FLOW FROM", c::BLUE);
+    {
+      static const char* const FLOW_FROM[] = {"AUTO", "LAUNCHPAD", "LUMENITE"};
+      const bool nvof = g_flow_engine == 1;
+      uint32_t missing = 0;
+      for (int i = 0; i < SOURCE_COUNT; ++i)
+        if (g_source_variables[i].handle == 0 && g_source_setting != i + 1) missing |= 1u << (i + 1);
+      if (nvof) missing = (1u << (SOURCE_COUNT + 1)) - 1u;
+      if (ui::Choice("##flowfrom", FLOW_FROM, SOURCE_COUNT + 1, &g_source_setting, missing)) {
+        g_input_zero = false;
+        changed = true;
+      }
+      static const char* const IN_USE[] = {"> LAUNCHPAD", "> LUMENITE"};
+      static const char* const SIZE_FROM[] = {"> NVOF (SIZE FROM LAUNCHPAD)", "> NVOF (SIZE FROM LUMENITE)"};
+      const bool found = g_seen.source >= 0 && g_seen.source < SOURCE_COUNT;
+      const char* note = found ? (nvof ? SIZE_FROM[g_seen.source] : IN_USE[g_seen.source]) : NvofOn() ? "> NONE: NVOF MAKES THE FLOW" : "> NONE FOUND";
+      ui::RightNote(note, c::DIM);
     }
-    static const char* const IN_USE[] = {"> LAUNCHPAD", "> LUMENITE"};
-    static const char* const SIZE_FROM[] = {"> NVOF (SIZE FROM LAUNCHPAD)", "> NVOF (SIZE FROM LUMENITE)"};
-    const bool found = g_seen.source >= 0 && g_seen.source < SOURCE_COUNT;
-    const char* note = found ? (nvof ? SIZE_FROM[g_seen.source] : IN_USE[g_seen.source]) : NvofOn() ? "> NONE: NVOF MAKES THE FLOW" : "> NONE FOUND";
-    ui::RightNote(note, c::DIM);
-  }
 
-  // ---- Flow engine: who works the flow out (HSF.ini FlowEngine). SHADER is the effect above; NVOF is the GPU's own optical flow engine, which HSF runs on its
-  // Direct3D 12 work in place of the effect's result. Switchable in play, to compare the two on the same scene. The note says what the last frame really used.
-  ui::RowLabel("FLOW ENGINE", c::BLUE);
-  if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Who works out the optical flow.\nSHADER: the ReShade effect picked in FLOW FROM.\nNVOF: NVIDIA Optical Flow, the graphics card's own engine (RTX 20 and newer).\n\n"
-                      "SHADER looks better and runs faster. NVOF is a backup:\nwith no flow effect loaded, HSF switches to it by itself.");
-  {
-    static const char* const ENGINE[] = {"SHADER", "NVOF"};
-    if (ui::Choice("##flowengine", ENGINE, 2, &g_flow_engine)) changed = true;
-    int state = g_dlssg_stats.nvof_state;
+    // ---- Flow engine: who works the flow out (HSF.ini FlowEngine). SHADER is the effect above; NVOF is the GPU's own optical flow engine, which HSF runs on its
+    // Direct3D 12 work in place of the effect's result. Switchable in play, to compare the two on the same scene. The note says what the last frame really used.
+    ui::RowLabel("FLOW ENGINE", c::BLUE);
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Who works out the optical flow.\nSHADER: the ReShade effect picked in FLOW FROM.\nNVOF: NVIDIA Optical Flow, the graphics card's own engine (RTX 20 and newer).\n\n"
+                        "SHADER looks better and runs faster. NVOF is a backup:\nwith no flow effect loaded, HSF switches to it by itself.");
+    {
+      static const char* const ENGINE[] = {"SHADER", "NVOF"};
+      if (ui::Choice("##flowengine", ENGINE, 2, &g_flow_engine)) changed = true;
+      int state = g_dlssg_stats.nvof_state;
 #ifdef HSF_SL_GAME
-    if (now.d3d12) state = hsf::slbring::GetStats().nvof_state;
+      if (now.d3d12) state = hsf::slbring::GetStats().nvof_state;
 #endif
-    static const char* const STATE[] = {"> NVOF NOT RUNNING YET", "> NVOF STARTING", "> NVOF", "> NVOF FAILED (SEE LOG): SHADER FLOW USED"};
-    if (!NvofOn()) ui::RightNote("> SHADER", c::DIM);
-    else if (NvofBackup()) ui::RightNote(state == 3 ? "> NVOF BACKUP FAILED (SEE LOG)" : "> NVOF BACKUP (NO FLOW EFFECT)", c::AMBER);
-    else ui::RightNote(STATE[std::clamp(state, 0, 3)], state == 3 ? c::AMBER : c::DIM);
-  }
-  // NVOF is a backup for players with no flow effect: by eye in Village it looked worse than LaunchPad and ran slower. A big yellow box says so whenever it
-  // is in use. Picked by hand with a flow effect loaded, its button goes back to SHADER; as the backup, it tells the player to install a flow effect.
-  if (NvofBackup()) {
-    ui::AlertBox("##nvofbackup", "NO FLOW EFFECT: NVOF BACKUP IN USE", "INSTALL LAUNCHPAD: IT LOOKS BETTER AND RUNS FASTER", nullptr, IM_COL32(255, 220, 0, 255));
-  } else if (g_flow_engine == 1) {
-    const bool effect_loaded = g_seen.source >= 0 && g_seen.source < SOURCE_COUNT;
-    if (ui::AlertBox("##nvofwarn", "NVOF IS A BACKUP ONLY", "SHADER FLOW (LAUNCHPAD, LUMENITE) LOOKS BETTER AND RUNS FASTER",
-                     effect_loaded ? "USE SHADER" : nullptr, IM_COL32(255, 220, 0, 255))) {
-      g_flow_engine = 0;
-      changed = true;
+      static const char* const STATE[] = {"> NVOF NOT RUNNING YET", "> NVOF STARTING", "> NVOF", "> NVOF FAILED (SEE LOG): SHADER FLOW USED"};
+      if (!NvofOn()) ui::RightNote("> SHADER", c::DIM);
+      else if (NvofBackup()) ui::RightNote(state == 3 ? "> NVOF BACKUP FAILED (SEE LOG)" : "> NVOF BACKUP (NO FLOW EFFECT)", c::AMBER);
+      else ui::RightNote(STATE[std::clamp(state, 0, 3)], state == 3 ? c::AMBER : c::DIM);
     }
-  }
+    // NVOF is a backup for players with no flow effect: by eye in Village it looked worse than LaunchPad and ran slower. A big yellow box says so whenever it
+    // is in use. Picked by hand with a flow effect loaded, its button goes back to SHADER; as the backup, it tells the player to install a flow effect.
+    if (NvofBackup()) {
+      ui::AlertBox("##nvofbackup", "NO FLOW EFFECT: NVOF BACKUP IN USE", "INSTALL LAUNCHPAD: IT LOOKS BETTER AND RUNS FASTER", nullptr, IM_COL32(255, 220, 0, 255));
+    } else if (g_flow_engine == 1) {
+      const bool effect_loaded = g_seen.source >= 0 && g_seen.source < SOURCE_COUNT;
+      if (ui::AlertBox("##nvofwarn", "NVOF IS A BACKUP ONLY", "SHADER FLOW (LAUNCHPAD, LUMENITE) LOOKS BETTER AND RUNS FASTER",
+                       effect_loaded ? "USE SHADER" : nullptr, IM_COL32(255, 220, 0, 255))) {
+        g_flow_engine = 0;
+        changed = true;
+      }
+    }
 
-  // ---- LaunchPad's flow quality (HSF.ini LaunchPadQuality), only while LaunchPad gives the flow. A click does the whole tune: that quality, LaunchPad
-  // first in ReShade's order, its depth settings as HSF's. A box is lit only when LaunchPad really is set that way, so a change made in ReShade's own
-  // menu shows. AUTO, the default, tunes by itself and picks again when the game's size changes (KeepLaunchPadAuto). UNDO puts back what the player had before the first tune.
-  {
-    const bool launchpad_flow = g_flow_engine == 0 && g_seen.source != SOURCE_LUMENITE && !(now.d3d12 && g_using_dlss);
-    const LaunchPadState launchpad = launchpad_flow ? ReadLaunchPad(runtime) : LaunchPadState{};
-    if (launchpad.loaded) {
-      ui::RowLabel("LAUNCHPAD", c::BLUE);
-      if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("How hard LaunchPad works on the optical flow.\nMore quality costs more GPU time, and the cost grows with resolution.\n\n"
-                          "Every pick also puts LaunchPad first in ReShade's effect order\nand matches its depth settings to HSF's.");
-      static const char* const QUALITY_BOXES[] = {"AUTO", "LOW", "MEDIUM", "HIGH"};
-      static const char* const QUALITY_TIPS[] = {
-          "The default. HSF picks the quality from the game's resolution:\nHIGH up to 1920x1200, MEDIUM up to 3440x1440, LOW above (4K).\nIt picks again if you change resolution, and keeps LaunchPad first.",
-          "Fastest. Flow at low detail.\nBest at 4K or on a weaker card.\nFine motion can smear a little.",
-          "Balanced. Good for most players at 1440p and 4K.",
-          "Most motion detail, heaviest.\nFor 1080p, or a strong card with room to spare."};
-      static const int BOX_TO_MODE[] = {hsf::launchpad::MODE_AUTO, 0, 1, 2};
-      const int wanted = WantedLaunchPadQuality(runtime);
-      int box = -1;
-      if (LaunchPadPlaced(launchpad)) {
-        if (g_launchpad_mode == hsf::launchpad::MODE_AUTO && launchpad.quality == wanted) box = 0;
-        else if (launchpad.quality >= 0 && launchpad.quality <= 2) box = launchpad.quality + 1;
-      }
-      if (ui::Choice("##lpquality", QUALITY_BOXES, 4, &box, 0, QUALITY_TIPS)) {
-        g_launchpad_mode = BOX_TO_MODE[box];
-        WritePrivateProfileStringW(L"HSF", L"LaunchPadQuality", LaunchPadModeName(g_launchpad_mode), g_ini_path);
-        TuneLaunchPad(runtime, launchpad, WantedLaunchPadQuality(runtime));
-      }
-      if (LaunchPadUndoSaved()) {
-        ImGui::SameLine(0.f, ImGui::GetFontSize() * 0.3f);
-        if (ui::Button("##lpundo", "UNDO", c::DIM)) UndoLaunchPad(runtime);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Puts back LaunchPad's quality and depth settings from before HSF's first tune.");
+    // ---- LaunchPad's flow quality (HSF.ini LaunchPadQuality), only while LaunchPad gives the flow. A click does the whole tune: that quality, LaunchPad
+    // first in ReShade's order, its depth settings as HSF's. A box is lit only when LaunchPad really is set that way, so a change made in ReShade's own
+    // menu shows. AUTO, the default, tunes by itself and picks again when the game's size changes (KeepLaunchPadAuto). UNDO puts back what the player had before the first tune.
+    {
+      const bool launchpad_flow = g_flow_engine == 0 && g_seen.source != SOURCE_LUMENITE && !(now.d3d12 && g_using_dlss);
+      const LaunchPadState launchpad = launchpad_flow ? ReadLaunchPad(runtime) : LaunchPadState{};
+      if (launchpad.loaded) {
+        ui::RowLabel("LAUNCHPAD", c::BLUE);
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("How hard LaunchPad works on the optical flow.\nMore quality costs more GPU time, and the cost grows with resolution.\n\n"
+                            "Every pick also puts LaunchPad first in ReShade's effect order\nand matches its depth settings to HSF's.");
+        static const char* const QUALITY_BOXES[] = {"AUTO", "LOW", "MEDIUM", "HIGH"};
+        static const char* const QUALITY_TIPS[] = {
+            "The default. HSF picks the quality from the game's resolution:\nHIGH up to 1920x1200, MEDIUM up to 3440x1440, LOW above (4K).\nIt picks again if you change resolution, and keeps LaunchPad first.",
+            "Fastest. Flow at low detail.\nBest at 4K or on a weaker card.\nFine motion can smear a little.",
+            "Balanced. Good for most players at 1440p and 4K.",
+            "Most motion detail, heaviest.\nFor 1080p, or a strong card with room to spare."};
+        static const int BOX_TO_MODE[] = {hsf::launchpad::MODE_AUTO, 0, 1, 2};
+        const int wanted = WantedLaunchPadQuality(runtime);
+        int box = -1;
+        if (LaunchPadPlaced(launchpad)) {
+          if (g_launchpad_mode == hsf::launchpad::MODE_AUTO && launchpad.quality == wanted) box = 0;
+          else if (launchpad.quality >= 0 && launchpad.quality <= 2) box = launchpad.quality + 1;
+        }
+        if (ui::Choice("##lpquality", QUALITY_BOXES, 4, &box, 0, QUALITY_TIPS)) {
+          g_launchpad_mode = BOX_TO_MODE[box];
+          WritePrivateProfileStringW(L"HSF", L"LaunchPadQuality", LaunchPadModeName(g_launchpad_mode), g_ini_path);
+          TuneLaunchPad(runtime, launchpad, WantedLaunchPadQuality(runtime));
+        }
+        if (LaunchPadUndoSaved()) {
+          ImGui::SameLine(0.f, ImGui::GetFontSize() * 0.3f);
+          if (ui::Button("##lpundo", "UNDO", c::DIM)) UndoLaunchPad(runtime);
+          if (ImGui::IsItemHovered()) ImGui::SetTooltip("Puts back LaunchPad's quality and depth settings from before HSF's first tune.");
+        }
       }
     }
   }
@@ -8957,6 +9033,7 @@ void RegisterEvents() {
     return;
   }
 #ifdef HSF_SL_GAME
+  reshade::register_event<reshade::addon_event::reshade_present>(OnDlssOnlyPresent);
   if (g_sl_bring) reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
   reshade::register_event<reshade::addon_event::execute_command_list>(OnVkSubmit);
   if (g_sl_game) {

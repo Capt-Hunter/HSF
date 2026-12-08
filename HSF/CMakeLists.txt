@@ -149,6 +149,8 @@ target_link_libraries(dx9_bridge_test PRIVATE hsf_minhook d3d9 d3d11 dxgi)
 add_executable(camera_test tests/camera_test.cpp)
 # Studies a recording of the camera work made in a game (build\<arch>\camera_replay.exe).
 add_executable(camera_replay tests/camera_replay.cpp)
+add_executable(motion_timing_test tests/motion_timing_test.cpp)
+
 # Offline test of the motion quality score, no game needed (build\<arch>\score_test.exe).
 add_executable(score_test tests/score_test.cpp src/score.cpp)
 target_link_libraries(score_test PRIVATE d3d11 d3dcompiler)

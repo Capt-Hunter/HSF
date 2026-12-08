@@ -66,6 +66,8 @@ struct FrameFeed {
 };
 // After the frame is finished and before Streamline gets its Present, on the thread that presents, with anything recorded for the same queue already submitted. False: this frame has no inputs.
 bool Frame(const FrameFeed& feed);
+// Stop generation for a frame with no usable DLSS inputs. A later valid feed can turn it back on.
+void PauseGeneration();
 void SetReflex(uint32_t fps_cap, bool boost, bool sleep);
 // A line in this file's log, for ngx_input.cpp.
 void LogLine(const char* text);

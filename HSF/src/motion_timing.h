@@ -11,6 +11,23 @@ constexpr uint64_t SOURCE_HOLD_MS = 1000;
 // hsf_addon.cpp: the game's DLSS data read through NGX counts as fresh within this many real frames and this many ms.
 constexpr uint64_t NGX_FRESH_FRAMES = 3;
 constexpr uint64_t NGX_FRESH_MS = 250;
+// Generated presents can repeat a game token. Expire a sample when the real frame advances,
+// or by time if the game stops issuing tokens altogether.
+struct GameSample {
+  uint64_t frame = 0, time = 0;
+  bool Fresh(uint64_t current_frame, uint64_t now, uint64_t max_lag = 0) const {
+    return time != 0 && now - time < NGX_FRESH_MS && current_frame - frame <= max_lag;
+  }
+};
+
+// slSetTag without a token can precede the evaluate that advances the real frame counter.
+struct DlssInputs {
+  GameSample evaluate, motion, depth;
+  bool Ready(uint64_t frame, uint64_t now) const {
+    return evaluate.Fresh(frame, now) && motion.Fresh(frame, now, 1) && depth.Fresh(frame, now, 1);
+  }
+};
+
 // hsf_addon.cpp: after the frame feed refused the NGX data, flow for this many frames before NGX is tried again.
 constexpr uint64_t NGX_REFUSED_FRAMES = 120;
 

@@ -107,6 +107,7 @@ struct Stats {
   uint64_t tagged;           // vectors and depth HSF has tagged
   bool dynamic_resolution;   // the vectors have been seen changing size, in this run or an earlier one
   int plugin_loaded;         // is DLSS-G's plugin loaded: 1 yes, 0 no, -1 not known yet
+  bool dlss_inputs;      // live game DLSS SR or RR with recently tagged motion and depth
   bool data_flowing;         // the game is sending vectors and depth now
   uint64_t cuts_by_hsf;      // resets HSF set from a camera jump
   uint64_t picture_cuts;     // cuts the picture showed afterwards

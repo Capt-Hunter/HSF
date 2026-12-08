@@ -244,7 +244,9 @@ void LogGuid(const char* what, const sl::StructType& t, size_t version) {
        t.data4[7], version);
 }
 
-void SeeTag(Kind kind, uint32_t viewport, const sl::ResourceTag* tag_address, bool has_cmd) {
+// Protected by g_lock. Only game calls pass through SeeTag, including separate depth and motion tags.
+motiontiming::DlssInputs g_dlss_inputs;
+void SeeTag(Kind kind, uint32_t viewport, const sl::ResourceTag* tag_address, bool has_cmd, bool dlss_input = true) {
   alignas(sl::ResourceTag) unsigned char tag_bytes[sizeof(sl::ResourceTag)];
   if (!SafeCopy(tag_bytes, tag_address, sizeof(tag_bytes))) {
     Line("%s: tag could not be read at %p", KIND_NAMES[kind], tag_address);
@@ -255,6 +257,10 @@ void SeeTag(Kind kind, uint32_t viewport, const sl::ResourceTag* tag_address, bo
     LogGuid("tag is not a ResourceTag:", tag.structType, tag.structVersion);
     return;
   }
+  motiontiming::GameSample* signal = nullptr;
+  if (dlss_input && tag.type == sl::kBufferTypeMotionVectors) signal = &g_dlss_inputs.motion;
+  if (dlss_input && tag.type == sl::kBufferTypeDepth) signal = &g_dlss_inputs.depth;
+  if (signal) *signal = {};
   TagSeen* seen = nullptr;
   for (TagSeen& t : g_tags) {
     if (t.used && t.kind == kind && t.viewport == viewport && t.type == tag.type) {
@@ -287,6 +293,7 @@ void SeeTag(Kind kind, uint32_t viewport, const sl::ResourceTag* tag_address, bo
   const sl::Resource& res = *reinterpret_cast<const sl::Resource*>(resource_bytes);
   D3D12_RESOURCE_DESC desc{};
   const bool have_desc = res.native != nullptr && SafeDesc(res.native, &desc);
+  if (signal && have_desc) *signal = {g_frames_public.load(std::memory_order_relaxed), GetTickCount64()};
   const uint32_t width = have_desc ? static_cast<uint32_t>(desc.Width) : res.width;
   const uint32_t height = have_desc ? desc.Height : res.height;
   const uint32_t format = have_desc ? static_cast<uint32_t>(desc.Format) : res.nativeFormat;
@@ -840,6 +847,7 @@ void TagForGeneration(const sl::FrameToken& frame, const sl::BaseStructure** inp
 
 sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const sl::BaseStructure** inputs, uint32_t count, sl::CommandBuffer* cmd) {
   InFlight in_flight;
+  const bool dlss = feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR;
   g_last_frame.store(&frame, std::memory_order_relaxed);
   {
     Lock lock;
@@ -881,7 +889,7 @@ sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const 
         vp = SafeViewport(static_cast<const sl::ViewportHandle*>(input));
         if (log_call) Line("  viewport %u", vp);
       } else if (base.structType == sl::ResourceTag::s_structType) {
-        SeeTag(KIND_EVALUATE, vp, static_cast<const sl::ResourceTag*>(input), cmd != nullptr);
+        SeeTag(KIND_EVALUATE, vp, static_cast<const sl::ResourceTag*>(input), cmd != nullptr, dlss);
       } else if (log_call) {
         LogGuid("  input", base.structType, base.structVersion);
       }
@@ -907,6 +915,10 @@ sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const 
   }
   const sl::Result result = g_real_evaluate(feature, frame, inputs, count, cmd);
   Lock lock;
+  if (dlss) {
+    g_dlss_inputs.evaluate = {};
+    if (result == sl::Result::eOk) g_dlss_inputs.evaluate = {g_frames_public.load(std::memory_order_relaxed), GetTickCount64()};
+  }
   NoteResult("slEvaluateFeature", result);
   return result;
 }
@@ -1775,6 +1787,7 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_dlssg_missing_asks.store(0);
   g_evaluate_streak.store(0);
   g_last_evaluate.store(0);
+  g_dlss_inputs = {};
   g_last_game_vectors.store(0);
   g_game_vectors_streak.store(0);
   g_last_frame.store(nullptr);
@@ -2482,6 +2495,7 @@ Stats GetStats() {
   stats.score_gain = g_score_gain.load();
   {
     Lock lock;
+    stats.dlss_inputs = g_dlss_inputs.Ready(g_frames_public.load(std::memory_order_relaxed), GetTickCount64());
     stats.score_pairs = std::min(g_score_written, SCORE_WINDOW);
   }
   stats.vectors_doubted = g_vectors_doubted.load();
