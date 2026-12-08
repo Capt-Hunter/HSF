@@ -28,6 +28,9 @@ void BeforePresent(IUnknown* game);
 // DXGI's own swap chain, made under Streamline's: HSF's colour space goes on it straight as well. Not held.
 void SetNative(IUnknown* native);
 
+// Encoding written into Streamline's back buffers, or CUSTOM if this is not the converted output chain.
+DXGI_COLOR_SPACE_TYPE OutputSpaceFor(const void* swap);
+
 // HSF is converting this swap chain's frames.
 bool Active();
 
