@@ -62,7 +62,7 @@ To install by hand, download the latest `HSF-<version>.zip` from the [releases p
 
 For shader-based optical flow, install one of the sources below on DirectX 9, DirectX 11 and Vulkan, or on DirectX 12 when the game supplies no DLSS data. A DirectX 11 game with a Luma mod that runs DLSS does not need a flow source while Luma supplies motion and depth. In **AUTO**, keep one for menus and for when DLSS is off.
 
-On 64-bit DirectX 11, DirectX 12 or Vulkan, you can skip this step if you select **DLSS ONLY** (**LUMA ONLY** with Luma on DirectX 11). Frame generation pauses until the game's DLSS motion and depth return. You can disable LaunchPad, `HSF.fx` and Generic Depth if you use them only for HSF.
+With **DLSS ONLY** (**LUMA ONLY** with Luma), you can skip this step. Frame generation pauses until the game's DLSS motion and depth return. You can disable LaunchPad, `HSF.fx` and Generic Depth if you use them only for HSF.
 
 - **LaunchPad**: `MartysMods_LAUNCHPAD.fx` and the `MartysMods` folder into `reshade-shaders\Shaders`, and the `iMMERSE_bluenoise*.png` textures into `reshade-shaders\Textures`.
 - **LumeniteFX**: `lumenite_Kernel.fx` and its `include` folder (`lumenite_*.fxh`) together. Without the include folder it does not compile.

@@ -99,6 +99,8 @@ Each test prints its checks as it runs. `test.cmd` judges each one by its exit c
 
 ## 5. Testing in games
 
+Tested DLSS ONLY in Control DX12. Frame generation paused in menus and resumed in gameplay, including after restarting with LaunchPad, all three `HSF.fx` techniques and ReShade's Generic Depth add-on disabled.
+
 - **The eye test decides.** What the tester sees outranks any number. A measurement that says something does not help never overrides a visible improvement.
 - **No A/B quality tests.** Every improvement goes in unless it destroys performance.
 - **Back-check on shared code.** A change to shared code (menu, depth, overlays, link) gets a back-check in one D3D11 game (Castlevania) and one D3D12 game (RE Village) before it merges.
@@ -129,16 +131,3 @@ HSF's early in-house presenter (its code, `interp_test`, the PresentMon and smoo
 - Work happens on a branch (`hsf-<topic>`), which is merged into `main` fast-forward only, pushed, then deleted locally and on GitHub.
 - Only the maintainer (Capt-Hunter) merges into `main` and pushes it. Outside changes come in as pull requests (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
 - Git ignores `build/`, `*.addon32` and `*.addon64`, the `Streamline SDK` folder next to `HSF`, and local working folders and notes.
-
-## Checking DLSS-only motion
-
-Tested in Control DX12 with DLSS enabled. Frame generation paused in menus and resumed in gameplay. The same behavior held after restarting with LaunchPad, all three `HSF.fx` techniques and ReShade's Generic Depth add-on disabled.
-
-In Control DX12 on the bring-in route, select **MOTION → DLSS ONLY** with DLSS enabled in the game. Turn off the flow techniques and HSF.fx. Disable Generic Depth too if your other effects allow it, then restart if ReShade requests it.
-
-1. Play until the HSF menu reports game DLSS motion and the output frame rate exceeds the real frame rate.
-2. Replay a live-action recording that stops submitting DLSS. Check for **WAITING FOR DLSS** and a return to the game's own frame rate. Return to gameplay and check that generation resumes.
-3. Disable DLSS in the game for longer than ten seconds. HSF should keep waiting, including after restarting the game with DLSS disabled.
-4. Restore the usual flow effects, select **AUTO**, and repeat the transition. Check that optical fallback still works. **FLOW** should also work when explicitly selected.
-
-Repeat the loss and recovery check on the game's own DX12 Streamline route, DX11 with a DLSS provider such as Luma, and Vulkan with a DLSS provider. A game that continues running DLSS during a movie still qualifies for generation.

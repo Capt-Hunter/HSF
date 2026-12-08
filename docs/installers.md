@@ -42,7 +42,7 @@ The add-on goes where ReShade loads add-ons from: the folder of ReShade's DLL by
 | A shader source for optical flow | iMMERSE LaunchPad (`MartysMods_LAUNCHPAD.fx`, its `MartysMods` folder and the `iMMERSE_bluenoise*.png` textures) or LumeniteFX Kernel (`lumenite_Kernel.fx` with its whole `include` folder). Install them from their official sources. HSF never ships them. |
 | No online anti-cheat | Never install HSF into a game with online anti-cheat. |
 
-In DLSS ONLY mode (`MotionFrom=game` on 64-bit DX11, DX12 or Vulkan), the game supplies motion and depth. Installers can skip the flow source and should preserve the player's ReShade technique and Generic Depth settings on install and refresh.
+In DLSS ONLY mode (`MotionFrom=game`), the game supplies motion and depth. Installers can skip the flow source and should preserve the player's ReShade technique and Generic Depth settings on install and refresh.
 
 HSF sets LaunchPad up for frame generation by itself (the LAUNCHPAD row's AUTO, the default), through ReShade, without changing Marty's file. An installer does not need to change LaunchPad's settings or the effect order.
 
