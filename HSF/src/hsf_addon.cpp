@@ -848,7 +848,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval
           inputs.depth_inverted = g_depth_inverted;
           inputs.reset = g_dlss11_reset;
           g_dlss11_reset = false;
-          inputs.compose = g_compose_enabled;
+          inputs.compose = g_compose_enabled && !DlssOnly(device_api::d3d11);
           inputs.checks = g_checks_enabled;
           inputs.nvof = NvofOn();
           inputs.nvof_size = static_cast<uint32_t>(g_nvof_size);
@@ -3014,6 +3014,7 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
   // The game's vectors are sharp and exact, so flow's clean-up has nothing to do. The HUD mask works at the picture's size, which these are not.
   feed.compose = false;
   feed.mask = false;
+  feed.require_game_inputs = MotionFrom() == 2;
   feed.x = ngx_frame.x;
   feed.y = ngx_frame.y;
   feed.width = ngx_frame.width;
@@ -5293,6 +5294,7 @@ void ScoreLine(char* text, size_t size) {
 
 // The input DLSS-G gets now, for the panel and the overlay.
 const char* InputName() {
+  if (DlssOnly(g_seen.api)) return g_using_dlss ? "game DLSS" : "waiting for DLSS";
   if (g_seen.source < 0) return "none";
   return g_input_zero ? "ZERO (A/B)" : SOURCES[g_seen.source].key;
 }
@@ -5842,7 +5844,7 @@ void DrawDetails(effect_runtime* runtime) {
   ImGui::Text("Game: %s, %s", BITNESS, ApiName(g_seen.api));
   ImGui::Text("Frame: %ux%u (format %u)", g_seen.width, g_seen.height, static_cast<unsigned>(g_seen.back_format));
   if (g_seen.have_motion)
-    ImGui::Text("Motion vectors: %s, %ux%u (format %u)", SOURCES[g_seen.source].label, g_seen.mv_width, g_seen.mv_height,
+    ImGui::Text("Motion vectors: %s, %ux%u (format %u)", g_using_dlss ? "game DLSS" : InputName(), g_seen.mv_width, g_seen.mv_height,
                 static_cast<unsigned>(g_seen.mv_format));
   else
     ImGui::Text("Motion vectors: %s not found (is its effect on?)", g_source_setting == 0 ? "no source" : SOURCES[g_source_setting - 1].label);
@@ -8363,7 +8365,7 @@ void DrawPanel(effect_runtime* runtime) {
       if (ui::Toggle("##depthon", &g_depth_enabled)) changed = true;
     }
 #ifdef HSF_SL_GAME
-    const bool flow_in_use = !now.drive || !g_using_dlss;
+    const bool flow_in_use = !DlssOnly(g_seen.api) && (!now.drive || !g_using_dlss);
 #else
     const bool flow_in_use = true;
 #endif

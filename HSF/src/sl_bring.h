@@ -48,6 +48,7 @@ struct FrameFeed {
   ID3D12Resource* depth = nullptr;  // R32_FLOAT
   float scale[2] = {};              // DLSS-G's mvecScale for `motion`
   bool depth_inverted = false;
+  bool require_game_inputs = false;  // DLSS-only must pause if Streamline rejects either input tag
   bool reset = false;
   bool on = false;                  // generate now
   uint32_t frames = 1;              // generated per real frame

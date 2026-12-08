@@ -1775,15 +1775,17 @@ bool FeedFrame(const FrameFeed& in) {
   const sl::Extent extent{partial ? in.y : 0, partial ? in.x : 0, partial ? in.width : f->input_width, partial ? in.height : f->input_height};
   ID3D12Resource* const tag_motion = own_motion ? f->mvec.Get() : flow;
   const uint32_t motion_state = static_cast<uint32_t>(own_motion || flow_made ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : READ_ANY);
+  bool tags_accepted = true;
   if (in.tag != nullptr) {
     const uint32_t ext[4] = {extent.left, extent.top, extent.width, extent.height};
-    in.tag(list, depth, static_cast<uint32_t>(READ_ANY), tag_motion, motion_state, ext, in.scale, composing || in.dilated, in.depth_inverted);
+    tags_accepted = in.tag(list, depth, static_cast<uint32_t>(READ_ANY), tag_motion, motion_state, ext, in.scale, composing || in.dilated, in.depth_inverted);
   } else {
     sl::Resource depth_tag(sl::ResourceType::eTex2d, depth, static_cast<uint32_t>(READ_ANY));
     sl::Resource mvec(sl::ResourceType::eTex2d, tag_motion, motion_state);
     sl::ResourceTag tags[] = {sl::ResourceTag(&depth_tag, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &extent), sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &extent)};
     const sl::Result tagged = g_sl_tag(*g_token, VIEWPORT, tags, static_cast<uint32_t>(std::size(tags)), reinterpret_cast<sl::CommandBuffer*>(list));
-    if (tagged != sl::Result::eOk) {
+    tags_accepted = tagged == sl::Result::eOk;
+    if (!tags_accepted) {
       static int logged = 0;
       if (logged++ < 5) Line("slSetTagForFrame: %d", static_cast<int>(tagged));
     }
@@ -1810,6 +1812,8 @@ bool FeedFrame(const FrameFeed& in) {
   double ms = 0;
   if (composing && f->compose.TakeAverageMs(600, ms)) Line("compose pass: %.2f ms on the GPU", ms);
   if (masking && f->mask.TakeAverageMs(600, ms)) Line("HUD mask: %.2f ms on the GPU", ms);
+  // Finish and fence the list even if a tag failed. The next frame may reuse its allocator.
+  if (in.require_game_inputs && !tags_accepted) return false;
   // Someone else's Streamline: its owner sends the constants, options and markers.
   if (in.tag != nullptr) return true;
 
