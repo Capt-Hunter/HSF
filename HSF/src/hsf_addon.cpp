@@ -6221,6 +6221,15 @@ void AddStep(Finder& f, const char* name, StepState state, const char* format, .
   ++f.count;
 }
 
+#ifdef HSF_SL_GAME
+void AddDlssWaitingStep(Finder& f, const char* game_note, const char* turn_on) {
+  if (g_dlss_seen)
+    AddStep(f, "MOTION", StepState::waiting, "Frame generation will resume when the game supplies DLSS motion and depth again.");
+  else
+    AddStep(f, "MOTION", StepState::waiting, "Waiting for DLSS motion and depth. Enable %s in the game. %s", turn_on, game_note);
+}
+#endif
+
 // The Vulkan route: flow and depth from ReShade, copied over the bridge (vk_bridge.h) to HSF's helper, where DLSS-G runs.
 void ReadFinderVk(Finder& f) {
   f.route = FinderRoute::vulkan;
@@ -6234,7 +6243,7 @@ void ReadFinderVk(Finder& f) {
   if (g_vk_dlss_live) {
     AddStep(f, "MOTION", StepState::ok, "from the game's DLSS");
   } else if (MotionFrom() == 2) {
-    AddStep(f, "MOTION", StepState::waiting, "MOTION is set to DLSS: %s. Turn on DLSS in the game, or set MOTION to AUTO", dlss_note);
+    AddDlssWaitingStep(f, dlss_note, "DLSS");
   } else
 #endif
   if (NvofOn()) AddStep(f, "MOTION", StepState::ok, "from NVIDIA Optical Flow in the helper");
@@ -6290,12 +6299,12 @@ void NgxNote(char* out, size_t size, const char* log) {
 void AddMotionStep(Finder& f, bool game_flowing, const char* game_note, const char* game_source, const char* turn_on) {
   const int from = MotionFrom();
   if (from != 1 && game_flowing) return AddStep(f, "MOTION", StepState::ok, "from %s", game_source);
-  if (from != 2 && g_flow_state == 1) return AddStep(f, "MOTION", StepState::ok, "from flow (LaunchPad), no game data");
+  if (from == 2) return AddDlssWaitingStep(f, game_note, turn_on);
+  if (g_flow_state == 1) return AddStep(f, "MOTION", StepState::ok, "from flow (LaunchPad), no game data");
   const char* const flow = g_flow_state == 2 ? "no flow effect (LaunchPad not loaded or off)"
                            : g_flow_state == 3 ? "no depth copy (HSF.fx not loaded)"
                            : g_flow_state == 4 ? "flow found, its direction not known yet"
                                                : "flow not looked for yet";
-  if (from == 2) return AddStep(f, "MOTION", StepState::waiting, "MOTION is set to DLSS: %s. Turn on %s in the game, or set MOTION to AUTO", game_note, turn_on);
   if (from == 1) return AddStep(f, "MOTION", StepState::waiting, "MOTION is set to FLOW: %s", flow);
   AddStep(f, "MOTION", StepState::waiting, "game's DLSS: %s // flow: %s", game_note, flow);
 }

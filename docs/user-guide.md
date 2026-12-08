@@ -55,12 +55,12 @@ To install by hand, download the latest `HSF-<version>.zip` from the [releases p
 1. Install ReShade 6.8 with add-on support into `<game>`. Pick the game's API: DirectX 9 (`d3d9.dll`), DirectX 10/11/12 (`dxgi.dll`), or Vulkan (ReShade's Vulkan layer; `ReShade.ini` sits in `<game>`). In a Vulkan game, leave no `dxgi.dll` copy of ReShade in `<game>`: it keeps the Vulkan layer out.
 2. Copy `hsf.addon64` (64-bit game) or `hsf.addon32` (32-bit game) into `<game>`, next to ReShade's DLL.
 3. Copy the `HSF_streamline` folder into `<game>`. It holds Streamline 2.14 (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll` and the rest) and `hsf-dlssg-helper64.exe`. 32-bit games need it too: Streamline has no 32-bit build, so the 64-bit helper runs DLSS-G for them.
-4. Copy `HSF.fx` into `<game>\reshade-shaders\Shaders`. It asks LaunchPad for its flow and hands HSF the depth buffer ReShade picked.
+4. Copy `HSF.fx` into `<game>\reshade-shaders\Shaders`. It asks LaunchPad for its flow and hands HSF the depth buffer ReShade picked. You can skip this file if you use DLSS ONLY.
 5. Copy `HSF.ini` from the zip into `<game>`, replacing an old one. HSF sets itself up again with it, and the menu saves your choices to it. (Without a file, HSF uses its defaults and writes one.)
 
 ### 4.2 Add a flow source
 
-You need this on every DirectX 9, DirectX 11 and Vulkan game, and on DirectX 12 games that do not run DLSS. A DirectX 11 game with a Luma mod that runs DLSS does not need one while Luma's data comes, but keep one for menus and for when DLSS is off.
+For shader-based optical flow, install one of the sources below. In **DLSS ONLY** mode on 64-bit DirectX 11, DirectX 12 or Vulkan, you can skip this step. HSF waits for the game's DLSS motion and depth during menus or other gaps.
 
 - **LaunchPad**: `MartysMods_LAUNCHPAD.fx` and the `MartysMods` folder into `reshade-shaders\Shaders`, and the `iMMERSE_bluenoise*.png` textures into `reshade-shaders\Textures`.
 - **LumeniteFX**: `lumenite_Kernel.fx` and its `include` folder (`lumenite_*.fxh`) together. Without the include folder it does not compile.

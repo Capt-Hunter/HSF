@@ -132,6 +132,8 @@ HSF's early in-house presenter (its code, `interp_test`, the PresentMon and smoo
 
 ## Checking DLSS-only motion
 
+Tested in Control DX12 with DLSS enabled. Frame generation paused in menus and resumed in gameplay. The same behavior held after restarting with LaunchPad, all three `HSF.fx` techniques and ReShade's Generic Depth add-on disabled.
+
 In Control DX12 on the bring-in route, select **MOTION → DLSS ONLY** with DLSS enabled in the game. Turn off the flow techniques and HSF.fx. Disable Generic Depth too if your other effects allow it, then restart if ReShade requests it.
 
 1. Play until the HSF menu reports game DLSS motion and the output frame rate exceeds the real frame rate.

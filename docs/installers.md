@@ -17,7 +17,7 @@ The zip mirrors a game folder: its root is the folder HSF goes into.
 | `hsf.addon64` | the add-on for 64-bit games | 64-bit games only |
 | `hsf.addon32` | the add-on for 32-bit games | 32-bit games only |
 | `HSF_streamline\` | NVIDIA Streamline 2.14 (`sl.*.dll`, `nvngx_dlssg.dll`) and `hsf-dlssg-helper64.exe` | always, the whole folder, for 32-bit games too |
-| `reshade-shaders\Shaders\HSF.fx` | the effect that hands HSF the flow and the depth buffer | always |
+| `reshade-shaders\Shaders\HSF.fx` | the effect that hands HSF the flow and the depth buffer | optional for DLSS ONLY |
 | `HSF.ini` | a clean settings file | always (see 5) |
 | `LICENSE.txt`, `licenses\`, `README.txt` | licence texts and a short readme | keep them with the files |
 
@@ -39,8 +39,10 @@ The add-on goes where ReShade loads add-ons from: the folder of ReShade's DLL by
 |---|---|
 | ReShade with full add-on support | Without add-on support (RHI's "No Addons" channel, for example) HSF does not load. ReShade 6.8 is what HSF is tested with. DirectX 9 needs 6.5 or newer. |
 | An NVIDIA RTX GPU | DLSS-G itself decides which cards and multipliers work. HSF crosses out what the card cannot do. |
-| A flow source, for games that give HSF no DLSS data | iMMERSE LaunchPad (`MartysMods_LAUNCHPAD.fx`, its `MartysMods` folder and the `iMMERSE_bluenoise*.png` textures) or LumeniteFX Kernel (`lumenite_Kernel.fx` with its whole `include` folder). Install them from their official sources. HSF never ships them. Every DirectX 9, 11 and Vulkan game needs one, and so does a DirectX 12 game that does not run DLSS. |
+| A shader source for optical flow | iMMERSE LaunchPad (`MartysMods_LAUNCHPAD.fx`, its `MartysMods` folder and the `iMMERSE_bluenoise*.png` textures) or LumeniteFX Kernel (`lumenite_Kernel.fx` with its whole `include` folder). Install them from their official sources. HSF never ships them. |
 | No online anti-cheat | Never install HSF into a game with online anti-cheat. |
+
+In DLSS ONLY mode (`MotionFrom=game` on 64-bit DX11, DX12 or Vulkan), the game supplies motion and depth. Installers can skip the flow source and should preserve the player's ReShade technique and Generic Depth settings on install and refresh.
 
 HSF sets LaunchPad up for frame generation by itself (the LAUNCHPAD row's AUTO, the default), through ReShade, without changing Marty's file. An installer does not need to change LaunchPad's settings or the effect order.
 
