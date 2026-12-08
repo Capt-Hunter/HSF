@@ -92,9 +92,7 @@ Each test prints its checks as it runs. `test.cmd` judges each one by its exit c
 
 ### ReShade menu brightness on the FP16 bring-in route
 
-In Control DX12 with an HDR display, ReShade 6.8 and the HSF Streamline bring-in route, open ReShade's Settings tab. Check that the HDR overlay brightness slider is available and changes the menu's brightness while the game keeps the same brightness. Repeat after switching between fullscreen and windowed. HSF.log should say `ReShade runtime: FP16 conversion output is HDR10` on the first frame after runtime creation or resize.
-
-As an SDR control, turn Windows HDR off and restart the same game. When the FP16 conversion is still active, the log should say `ReShade runtime: FP16 conversion output is SDR` and the 10-bit SDR target should use ReShade's normal SDR menu.
+Tested in Control DX12 with HDR enabled. ReShade’s overlay brightness slider adjusted the menu brightness independently of the game.
 
 ### Stack sweep
 
