@@ -38,7 +38,6 @@
 #include "frame_checks.h"
 #include "sl_game.h"
 #include "xmx.h"
-#include "xmx_discovery.h"
 #include <sl_core_types.h>  // Streamline's feature and result numbers (GameStreamlineStarted)
 #endif
 
@@ -9147,7 +9146,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         break;
       }
 #ifdef HSF_SL_GAME
-      if (reserved == nullptr) hsf::xmx::discovery::Stop();
+      hsf::xmx::StopDiscovery();
       if (g_sl_game) hsf::slgame::Stop(reserved != nullptr);
       if ((g_sl_bring && g_ngx_input) || g_sl_ngx) hsf::ngx::Stop(reserved != nullptr);
       hsf::ngx::Stop11(reserved != nullptr);

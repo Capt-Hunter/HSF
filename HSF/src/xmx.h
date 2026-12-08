@@ -24,6 +24,8 @@ using LogFunction = void (*)(const char* text);
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log);
 // From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Accepts generator copies found in the background. Does nothing unless Configure asked for XeMFG and the preflight passed.
 void Poll();
+// Unsubscribe before the add-on unloads.
+void StopDiscovery();
 
 // HSF.ini FgEngine's value: true for xemfg (any case), false for anything else (dlssg, empty, unknown).
 bool WantedFromIni(const wchar_t* ini_path);

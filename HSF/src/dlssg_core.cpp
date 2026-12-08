@@ -1035,7 +1035,7 @@ void Run(Presenter& p, Host& host) {
         continue;
       }
     }
-    // XeMFG's hook on DLSS-G's generator in this process (xmx.h): looked for at most once a second.
+    // Accept newly discovered generator copies on the helper's frame thread.
     hsf::xmx::Poll();
     FrameInputs in = host.Inputs(id);
     // No flow effect, NVOF on: NVOF makes the flow alone, in a texture of HSF's choosing. Once DLSS-G's inputs exist they set the size, as for an effect's flow.

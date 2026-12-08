@@ -64,6 +64,11 @@ int main() {
 
   hsf::xmx::discovery::Stop();
   FreeLibrary(late);
+  late = LoadLibraryW(copy);
+  if (!late) return 7;
+  PumpFor(1200);
+  if (worker_scans != before) return 8;
+  FreeLibrary(late);
   FreeLibrary(initial);
   DeleteFileW(copy);
   CloseHandle(resume);

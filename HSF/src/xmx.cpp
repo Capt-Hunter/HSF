@@ -841,7 +841,6 @@ void LogParameters(const Parameter* params) {
 using EvaluateFeatureFn = int(__cdecl*)(ID3D12GraphicsCommandList*, const void*, const Parameter*, void*);
 constexpr int kSlots = 4;
 hookpatch::HookSet g_hooks;  // one hook per nvngx_dlssg.dll copy, kept for the process
-std::mutex g_poll_lock;
 std::vector<HMODULE> g_seen;
 
 int OnEvaluate(EvaluateFeatureFn real, ID3D12GraphicsCommandList* list, const void* handle, const Parameter* params, void* callback) {
@@ -1022,7 +1021,8 @@ bool WantedFromIni(const wchar_t* ini_path) {
 }
 
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
-  std::lock_guard guard(g_poll_lock);
+  static std::mutex configure_lock;
+  std::lock_guard guard(configure_lock);
   if (g_configured) return;
   g_configured = true;
   g_log = log;
@@ -1064,6 +1064,8 @@ void Poll() {
   if (!g_wanted || !g_preflight_passed) return;
   discovery::Poll(Attach);
 }
+
+void StopDiscovery() { discovery::Stop(); }
 
 Status Snapshot() {
   Status s;
