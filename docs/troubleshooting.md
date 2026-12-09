@@ -29,7 +29,7 @@ Start with the menu's status box. It names the route and gives the reason under 
 | Depth flickers between real and flat | ReShade jumps between the depth and a square shadow map | HSF takes a square depth under a non-square picture as a shadow map and sends constant depth for those frames. Saving the depth size (above) stops it. |
 | DX9 game crashes before its first frame, once | D3D9Ex does not suit this game (MGR) | Start it again. HSF switches that game to plain D3D9 by itself (ADVANCED > DX9 GPU ROUTE). |
 | DX9 game runs out of memory compiling LaunchPad | A 32-bit exe that is not large-address-aware (Dragon Age: Origins) | Set the exe's 4 GB flag, keeping a copy of the original. |
-| Game crashes when its window changes | The game's own limit (The Darkness II) | Leave WINDOW on WINDOWED, and use a tool like Borderless Gaming. |
+| Game crashes when its window changes | The game's own limit (The Darkness II) | Leave WINDOW on GAME'S OWN, and use a tool like Borderless Gaming. |
 | Game freezes on start with other mods | A clash with OptiScaler, REFramework or similar | Move the other mods into `_mods_off`, then try HSF alone. |
 | Memory climbs fast | ShortFuse's NR mod build of 11 Sep (also with HSF off) | Use the 25 Oct build or newer. |
 | Jusant (or similar) crashes when Streamline starts | Streamline's own logging | Keep `SlLog=0` (the default). |

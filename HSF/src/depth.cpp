@@ -64,19 +64,22 @@ void main(uint3 id : SV_DispatchThreadID) {
 constexpr char FIT_MOTION_SHADER[] = R"(
 Texture2D<float2> game_motion : register(t0);
 RWTexture2D<float2> fitted : register(u0);
-cbuffer Fit : register(b0) { float2 to_source; float2 size; float2 offset; float2 to_uv; float2 base; float smooth; float unused; };
+cbuffer Fit : register(b0) { float2 to_source; float2 size; float2 offset; float2 to_uv; float2 base; float smooth; float flip; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= (uint)size.x || id.y >= (uint)size.y) return;
-  const float2 at_cover = id.xy + 0.5 - offset;
+  float2 at_cover = id.xy + 0.5 - offset;
   const float2 cover = size - 2.0 * offset;
+  // Upside down (Unity on D3D: its render targets are flipped, the last blit turns them over): read the mirrored row, and the vector's y turns over too.
+  const float2 turn = float2(1.0, flip != 0.0 ? -1.0 : 1.0);
+  if (flip != 0.0) at_cover.y = cover.y - at_cover.y;
   if (any(at_cover < 0.0) || any(at_cover >= cover)) {
     fitted[id.xy] = float2(0.0, 0.0);
     return;
   }
   const int2 last = int2(round(cover * to_source)) - 1;
   if (smooth == 0.0) {
-    fitted[id.xy] = game_motion.Load(int3(int2(base) + min(int2(floor(at_cover * to_source)), last), 0)) * to_uv;
+    fitted[id.xy] = game_motion.Load(int3(int2(base) + min(int2(floor(at_cover * to_source)), last), 0)) * to_uv * turn;
     return;
   }
   // A small source scaled up (the flow): blended between its four nearest texels.
@@ -86,7 +89,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   const float2 t = at - float2(a);
   const float2 top = lerp(game_motion.Load(int3(int2(base) + a, 0)), game_motion.Load(int3(int2(base) + int2(b.x, a.y), 0)), t.x);
   const float2 bottom = lerp(game_motion.Load(int3(int2(base) + int2(a.x, b.y), 0)), game_motion.Load(int3(int2(base) + b, 0)), t.x);
-  fitted[id.xy] = lerp(top, bottom, t.y) * to_uv;
+  fitted[id.xy] = lerp(top, bottom, t.y) * to_uv * turn;
 }
 )";
 
@@ -141,7 +144,7 @@ struct FitConstants {
   float offset[2];
   float to_uv[2];
   float base[2];
-  float smooth, unused;
+  float smooth, flip;
 };
 
 struct ViewConstants {
@@ -602,7 +605,7 @@ void SetUpsideDown(int setting) { g_upside_down_setting = setting; }
 void SetFitPicture(bool on) { g_fit_picture = on; }
 
 ID3D11Texture2D* FitMotion(ID3D11Device* device, ID3D11ShaderResourceView* motion, UINT x, UINT y, UINT used_width, UINT used_height, const float to_pixels[2],
-                           UINT width, UINT height, bool smooth) {
+                           UINT width, UINT height, bool smooth, bool upside_down) {
   if (device == nullptr || motion == nullptr || used_width == 0 || used_height == 0 || width == 0 || height == 0) return nullptr;
   if (g_s.device.Get() != device) {  // Frame makes the device's state; until it has run, nothing here
     if (g_s.device != nullptr || !MakeDevice(device)) return nullptr;
@@ -650,7 +653,7 @@ ID3D11Texture2D* FitMotion(ID3D11Device* device, ID3D11ShaderResourceView* motio
                              to_pixels[1] / static_cast<float>(used_height) * cover_h / static_cast<float>(height)},
                             {static_cast<float>(x), static_cast<float>(y)},
                             smooth ? 1.f : 0.f,
-                            0.f};
+                            upside_down ? 1.f : 0.f};
   SavedComputeState saved(g_s.context.Get());
   g_s.context->UpdateSubresource(g_s.fit_constants.Get(), 0, nullptr, &values, 0, 0);
   ID3D11Buffer* const constants = g_s.fit_constants.Get();

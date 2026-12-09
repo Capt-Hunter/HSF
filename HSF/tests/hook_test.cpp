@@ -22,10 +22,11 @@ void Check(bool ok, const char* what) {
 }
 
 using IntFn = int (*)();
-IntFn g_real_a = nullptr, g_real_b = nullptr, g_real_c = nullptr;
+IntFn g_real_a = nullptr, g_real_b = nullptr, g_real_c = nullptr, g_real_d = nullptr;
 int HookA() { return g_real_a() + 10; }
 int HookB() { return g_real_b() + 10; }
 int HookC() { return g_real_c() + 10; }
+int HookD() { return g_real_d() + 10; }
 
 size_t Decode(std::initializer_list<uint8_t> bytes, hsf::slgame::MovedFix* fixes, size_t* count) {
   uint8_t code[32] = {};
@@ -81,15 +82,32 @@ void TestHooks() {
   hsf::slgame::UnhookFunctions();
   Check(call_a() == 42 && call_b() == 7, "unhooked: the bytes are back");
 
+  // D: 2-byte aligned, not 8 (XeMFG 2 bytes into DLSS-G's generator): push rsi; push rdi; sub rsp, 0x260; add rsp, 0x260; mov eax, 9; pop rdi; pop rsi; ret (the start seen in the logs)
+  uint8_t* const d = page + 0x402;
+  const uint8_t d_code[] = {0x56, 0x57, 0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00, 0x48, 0x81, 0xC4, 0x60, 0x02, 0x00, 0x00, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x5F, 0x5E, 0xC3};
+  std::memcpy(d, d_code, sizeof(d_code));
+  const auto call_d = reinterpret_cast<IntFn>(d);
+
   // A game where the decoder was in use when it went down: the decoder is off, and C is left alone as before.
   wchar_t temp[MAX_PATH], exe[MAX_PATH];
   GetTempPathW(MAX_PATH, temp);
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   const std::wstring file = std::wstring(temp) + L"hsf_hook_test_safe_try.ini";
-  WritePrivateProfileStringW(std::wcsrchr(exe, L'\\') + 1, L"H3_decoder_off", L"1", file.c_str());
+  const wchar_t* const section = std::wcsrchr(exe, L'\\') + 1;
+  WritePrivateProfileStringW(section, L"H3_decoder_off", L"1", file.c_str());
   hsf::safetry::Init(file.c_str(), nullptr);
   Check(!hsf::slgame::HookFunction("decoder_off_c", c, reinterpret_cast<void*>(&HookC), reinterpret_cast<void**>(&g_real_c), nullptr), "decoder off for this game: C left alone");
   Check(call_c() == 42, "C unchanged");
+  // The decoder off does not touch a known start that is only unaligned (0.10.3: XeMFG had failed in every launch after one bad one).
+  Check(hsf::slgame::HookFunction("unaligned_d", d, reinterpret_cast<void*>(&HookD), reinterpret_cast<void**>(&g_real_d), nullptr), "decoder off: D (2-byte aligned, known start) still hooked");
+  Check(call_d() == 19, "D: 19 through HSF's hook (spin written first, then the jump)");
+  hsf::slgame::UnhookFunctions();
+  Check(call_d() == 9, "D unhooked: the bytes are back");
+  // Its own way off: D is left alone.
+  WritePrivateProfileStringW(section, L"H4_unaligned_off", L"1", file.c_str());
+  hsf::safetry::Init(file.c_str(), nullptr);
+  Check(!hsf::slgame::HookFunction("unaligned_off_d", d, reinterpret_cast<void*>(&HookD), reinterpret_cast<void**>(&g_real_d), nullptr), "unaligned off for this game: D left alone");
+  Check(call_d() == 9, "D unchanged");
   DeleteFileW(file.c_str());
   hsf::slgame::UnhookFunctions();
 }

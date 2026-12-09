@@ -126,8 +126,23 @@ static bool WriteFirstBytes(uint8_t* target, const uint8_t bytes[8]) {
   if (!VirtualProtect(target, 8, PAGE_EXECUTE_READWRITE, &old)) return false;
   LONG64 value;
   std::memcpy(&value, bytes, 8);
-  if ((reinterpret_cast<uintptr_t>(target) & 7) == 0) _InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), value);
-  else std::memcpy(target, bytes, 8);
+  if ((reinterpret_cast<uintptr_t>(target) & 7) == 0) {
+    _InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), value);
+  } else if ((reinterpret_cast<uintptr_t>(target) & 1) == 0) {
+    // 2-byte aligned (XeMFG 2 bytes into DLSS-G's generator): a call arriving mid-write must never run half a jump. First a jump to itself ("eb fe") in one
+    // 2-byte write, so a call arriving now waits there; then the rest; then the jump's first 2 bytes in one write, which lets it go.
+    short spin;
+    const uint8_t self_jump[2] = {0xEB, 0xFE};
+    std::memcpy(&spin, self_jump, 2);
+    _InterlockedExchange16(reinterpret_cast<volatile short*>(target), spin);
+    std::memcpy(target + 2, bytes + 2, 6);
+    FlushInstructionCache(GetCurrentProcess(), target, 8);
+    short head;
+    std::memcpy(&head, bytes, 2);
+    _InterlockedExchange16(reinterpret_cast<volatile short*>(target), head);
+  } else {
+    std::memcpy(target, bytes, 8);
+  }
   VirtualProtect(target, 8, old, &old);
   FlushInstructionCache(GetCurrentProcess(), target, 8);
   return true;
@@ -296,16 +311,18 @@ static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
     }
   }
   const bool aligned = (reinterpret_cast<uintptr_t>(target) & 7) == 0;
-  // HSF's short list does not know this start, or the function is not 8-byte aligned: a full length decoder (H3), unless it was the way in use when this game last went down.
+  // HSF's short list does not know this start: a full length decoder (H3), unless it was the way in use when this game last went down.
   bool decoded = false;
-  if ((length == 0 || !aligned) && safetry::Allowed("H3_decoder")) {
-    if (length == 0) {
-      length = PrologueLengthDecoded(first, 5, fixes, &fix_count);
-      decoded = length != 0;
-    }
-    if (length != 0) safetry::Begin("H3_decoder");
-  } else if (!aligned) {
-    length = 0;
+  if (length == 0 && safetry::Allowed("H3_decoder")) {
+    length = PrologueLengthDecoded(first, 5, fixes, &fix_count);
+    decoded = length != 0;
+    if (decoded) safetry::Begin("H3_decoder");
+  }
+  // Not 8-byte aligned (XeMFG behind MFG-Unlocker's hot-patch, 2 bytes into DLSS-G's generator): the jump cannot go in with one write. Its own safe-try way (H4), so a launch
+  // that went down while it was in use turns off only this, not the decoder (before 0.10.3 it shared H3, and XeMFG then failed in every later launch).
+  if (length != 0 && !aligned) {
+    if (safetry::Allowed("H4_unaligned")) safetry::Begin("H4_unaligned");
+    else length = 0;
   }
   if (length == 0 || length > 24) {
     if (Adopt(hook, target, out)) return true;

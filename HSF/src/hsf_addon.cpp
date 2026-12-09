@@ -2694,7 +2694,18 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
   ID3D11Texture2D* fitted = nullptr;
   if (use) {
     const float to_pixels[2] = {f.to_pixels[0], f.to_pixels[1]};
-    fitted = hsf::depth::FitMotion(native, f.motion, f.x, f.y, f.width, f.height, to_pixels, out_width, out_height);
+    // The game's DLSS depth goes through HSF's depth copy, which finds (or HSF.ini says) whether it is upside down and turns it right way up. Its vectors are drawn
+    // the same way, so they are turned with it. Unity on D3D (Arknights: Endfield, GitHub issue 11) draws both flipped; before 0.10.3 the depth was turned
+    // and the vectors were not, so DLSS-G got motion upside down.
+    const hsf::depth::Status depth_now = hsf::depth::Current();
+    const bool flip = depth_now.source && depth_now.upside_down;
+    static bool s_flip_said = false;
+    if (flip != s_flip_said) {
+      s_flip_said = flip;
+      Log(flip ? "the game's DLSS data is upside down (as its depth): its vectors are turned right way up for DLSS-G"
+               : "the game's DLSS data is upright: its vectors go to DLSS-G as they are");
+    }
+    fitted = hsf::depth::FitMotion(native, f.motion, f.x, f.y, f.width, f.height, to_pixels, out_width, out_height, false, flip);
     use = fitted != nullptr;
   }
   if (use && !full) {
@@ -5069,6 +5080,9 @@ void RunSlChecks(effect_runtime* runtime) {
 
 // Every frame: ReShade's effect events do not fire in a game with no effects loaded, as Shadows showed.
 void OnReshadePresent(effect_runtime* runtime) {
+  // Every route, every frame: a safe-try mark clears after 30 s of play. Before 0.10.3 only the NGX paths ticked it, so a mark set elsewhere (XeMFG's hook on the
+  // bring-in route) stayed until a normal unload, and a game that ends without one (killed, or its own TerminateProcess) turned that way off for good.
+  hsf::safetry::Tick();
   if (g_sl_drive && D3d12Run()) {
     PollIni();
     // MfgKey cycles 2x, 3x ... up to what DLSS-G says this machine can do, then back to 2x (saved to HSF.ini like a panel change).
@@ -7413,6 +7427,7 @@ void DrawSafeTry() {
   const auto applies = [&](const char* path) {
     if (std::strcmp(path, "H3_decoder") == 0) return true;
 #ifdef HSF_SL_GAME
+    if (std::strcmp(path, "H4_unaligned") == 0) return hsf::xmx::Snapshot().wanted;
     if (std::strcmp(path, "H2_load_notify") == 0) return g_sl_game && g_native9 == nullptr;
     return s_game_sl;
 #else
@@ -8238,14 +8253,14 @@ void DrawPanel(effect_runtime* runtime) {
       if (ImGui::IsItemHovered()) ImGui::SetTooltip("Whether frames reach DLSS-G on the GPU (D3D9Ex, almost no cost)\nor through CPU copies, in this launch.\n\nThe switch is in CRASH PROTECTION below (DX9 9EX).");
     }
     // A game that chose windowed mode keeps its window unless the player asks for borderless fullscreen here (saved per game, live both ways;
-    // WINDOWED puts back the game's own style and size).
+    // GAME'S OWN puts back the game's own style and size; renamed from WINDOWED, which players in borderless read as the wrong mode).
     ui::SettingLabel("WINDOW");
     if (g_borderless_window != nullptr && g_borderless) {
       ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + (ImGui::GetFrameHeight() - ImGui::GetFontSize() * 0.8f) * 0.5f));
       ui::Caps("BORDERLESS FULLSCREEN (THE GAME ASKED FOR FULLSCREEN)", c::GREEN, 0.8f);
     } else {
-      static const char* const WINDOW_BOXES[] = {"WINDOWED", "BORDERLESS"};
-      static const char* const WINDOW_TIPS[] = {"The game's own window, as the game made it.",
+      static const char* const WINDOW_BOXES[] = {"GAME'S OWN", "BORDERLESS"};
+      static const char* const WINDOW_TIPS[] = {"The game's own window, as the game made it\n(windowed, borderless or fullscreen: whatever the game chose).",
                                                 "Borderless fullscreen over the game's monitor, live, no restart.\nFor games running in a window. Some games crash when their window changes size."};
       int box = g_force_borderless ? 1 : 0;
       if (ui::Choice("##winmode", WINDOW_BOXES, 2, &box, 0, WINDOW_TIPS)) SetForceBorderless(box == 1);

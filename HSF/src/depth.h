@@ -47,10 +47,11 @@ uint32_t Reads();
 // Game thread. Vectors of another shape than the picture (a game's own DLSS data, at the game's 16:9 picture centred on a wider screen) as R16G16_FLOAT at
 // width x height, in DLSS-G's units (offset towards the previous frame in UV of the whole copy). The part (x, y, used_width x used_height) of `motion` goes
 // into the copy's middle at its own shape (the whole copy when the shapes match), with no motion in the bars. `to_pixels` turns a vector into pixels of
-// that part. `smooth` blends between texels (a small source scaled up, the flow) in place of taking the nearest. nullptr if it could not be made.
+// that part. `smooth` blends between texels (a small source scaled up, the flow) in place of taking the nearest. `upside_down` mirrors the vectors top to
+// bottom and turns their y over (a game's DLSS data drawn flipped, as its depth: Unity on D3D). nullptr if it could not be made.
 // Valid until Shutdown.
 ID3D11Texture2D* FitMotion(ID3D11Device* device, ID3D11ShaderResourceView* motion, UINT x, UINT y, UINT used_width, UINT used_height, const float to_pixels[2],
-                           UINT width, UINT height, bool smooth = false);
+                           UINT width, UINT height, bool smooth = false, bool upside_down = false);
 // Game thread. The debug view (near = white, stretched over the picture's range) as a native view for ImGui, or nullptr.
 ID3D11ShaderResourceView* View();
 // Why it is not running ("" if it is).
