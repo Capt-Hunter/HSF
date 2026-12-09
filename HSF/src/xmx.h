@@ -22,9 +22,10 @@ using LogFunction = void (*)(const char* text);
 // Once per process; later calls change nothing (the engine changes on a restart). wanted: HSF.ini FgEngine=xemfg. intel_folder: the game's folder
 // (next to HSF.ini). libxess_fg.dll and libxell.dll are looked for in its HSF_streamline first, then in it.
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log);
-// From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Looks for nvngx_dlssg.dll copies at
-// most once a second and hooks each new one. Does nothing unless Configure asked for XeMFG and the preflight passed.
+// From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Accepts generator copies found in the background. Does nothing unless Configure asked for XeMFG and the preflight passed.
 void Poll();
+// Unsubscribe before the add-on unloads.
+void StopDiscovery();
 
 // HSF.ini FgEngine's value: true for xemfg (any case), false for anything else (dlssg, empty, unknown).
 bool WantedFromIni(const wchar_t* ini_path);

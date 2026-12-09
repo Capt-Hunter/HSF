@@ -33,6 +33,7 @@
 #ifdef HSF_SL_GAME
 #include <d3d12.h>
 #include "sl_bring.h"
+#include "fp16_swap.h"
 #include "hook_patch.h"
 #include "ngx_input.h"
 #include "frame_checks.h"
@@ -161,6 +162,10 @@ ID3D11ShaderResourceView* g_motion_srv11 = nullptr;
 bool g_motion_fitted = false;
 // HSF.ini FlowPause: while a DLSS mod's data feeds DLSS-G, the flow effect is switched off (it costs GPU time for nothing) and back on when the data stops.
 bool g_flow_pause = true;
+// HSF.ini DlssWait: once this run has seen the game's DLSS data, a gap in it (menus, cutscenes, DLSS turned off) does not fall back to flow: frame
+// generation stops and waits until the data comes back. MOTION on FLOW never waits. The menu's AUTO SWITCH button on the MOTION row: lit (0) / dark (1).
+bool g_dlss_wait = false;
+bool g_waiting_dlss = false;  // waiting now: generation is held off by DlssWait
 bool g_using_dlss = false;  // DLSS-G got the game's own DLSS data this frame, not flow (D3D12 routes)
 bool g_vk_dlss_live = false;  // Vulkan: the game's DLSS data (ngx_vk.h) goes to DLSS-G this frame in place of the flow
 bool g_vk_dlss_depth = false;  // and its depth with it
@@ -240,6 +245,15 @@ int g_nvof_size = 360;
 // The motion source in force: NVOF makes motion from the picture, so with it picked the game's DLSS data is never used and MOTION counts as FLOW.
 // The saved MotionFrom stays as the player left it and comes back when they switch to SHADER.
 int MotionFrom() { return g_flow_engine == 1 ? 1 : g_motion_from; }
+
+// DlssWait: whether this frame waits for the game's DLSS data. `data` is whether the route uses it this frame. Logged on each change.
+void UpdateDlssWait(bool data) {
+  const bool waiting = g_dlss_wait && g_dlss_seen && MotionFrom() != 1 && !data;
+  if (waiting == g_waiting_dlss) return;
+  g_waiting_dlss = waiting;
+  Log(waiting ? "DlssWait: the game's DLSS data stopped: frame generation waits for it (no flow)" : "DlssWait: frame generation goes on");
+}
+
 // NVOF as a backup: on SHADER with no flow effect loaded (LaunchPad, Lumenite), NVOF makes the flow on its own after this long with none.
 // The wait lets effects that compile slowly at start come up first. Inspect keeps the clock.
 constexpr ULONGLONG NVOF_BACKUP_AFTER_MS = 10000;
@@ -354,6 +368,8 @@ constexpr ULONGLONG BORDERLESS_CRASH_MS = 15000;
 bool g_borderless_crash = false;  // HSF.ini BorderlessCrash: the rule above turned borderless off
 int g_launchpad_mode = 3;  // HSF.ini LaunchPadQuality (menu, LAUNCHPAD row): auto (default), low, medium, high, or off (-1, the player's own); see launchpad_tune.h
 bool g_extra_enabled = true;
+// Frame generation as the routes send it: the player's switch, held off while DlssWait waits.
+bool FgNow() { return g_extra_enabled && !g_waiting_dlss; }
 int g_motion_convention = 0;
 char g_note[160] = "waiting for the first frame";
 
@@ -555,6 +571,7 @@ void SaveIni() {
   }
   if (g_sl_drive || g_sl_bring || g_dlss_seen) WritePrivateProfileStringW(L"HSF", L"MotionFrom", g_motion_from == 1 ? L"optical" : g_motion_from == 2 ? L"game" : L"auto", g_ini_path);
   if (g_dlss_seen) WritePrivateProfileStringW(L"HSF", L"FlowPause", g_flow_pause ? L"1" : L"0", g_ini_path);
+  if (g_dlss_seen || g_dlss_wait) WritePrivateProfileStringW(L"HSF", L"DlssWait", g_dlss_wait ? L"1" : L"0", g_ini_path);
 #endif
   wchar_t cap[12];
   swprintf(cap, std::size(cap), L"%u", g_fps_cap);
@@ -674,6 +691,7 @@ void PollIni() {
     g_motion_from = _wcsicmp(from, L"optical") == 0 ? 1 : _wcsicmp(from, L"game") == 0 ? 2 : 0;
   }
   g_flow_pause = GetPrivateProfileIntW(L"HSF", L"FlowPause", 1, g_ini_path) != 0;
+  g_dlss_wait = GetPrivateProfileIntW(L"HSF", L"DlssWait", 0, g_ini_path) != 0;
 #endif
   g_fps_cap = CapRule(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"FpsCap", 0, g_ini_path)));
   g_gpu_reserve = GetPrivateProfileIntW(L"HSF", L"GpuReserve", 1, g_ini_path) != 0;
@@ -1204,6 +1222,34 @@ bool StopHelperWhileOff() {
   return true;
 }
 
+#ifdef HSF_SL_GAME
+// ReShade stores runtime private data on its swap chain. Init may precede fp16swap::Start,
+// so finish the handoff at the first present, before ReShade renders effects or its menu.
+constexpr uint8_t kPendingOutputRuntime[16] = {0x0d, 0x65, 0x58, 0xe7, 0xcb, 0x12, 0x46, 0x68, 0x90, 0xc0, 0x45, 0xb9, 0x68, 0x4e, 0x67, 0x96};
+
+void OnBringRuntimeInit(effect_runtime* runtime) {
+  if (runtime->get_device()->get_api() == device_api::d3d12)
+    runtime->set_private_data(kPendingOutputRuntime, reinterpret_cast<uintptr_t>(runtime));
+}
+
+void SyncOutputRuntime(command_queue*, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
+  if (!swap || !hsf::fp16swap::Active() || swap->get_device()->get_api() != device_api::d3d12) return;
+  const auto space = hsf::fp16swap::OutputSpaceFor(reinterpret_cast<const void*>(swap->get_native()));
+  if (space == DXGI_COLOR_SPACE_CUSTOM) return;
+
+  uint64_t pending = 0;
+  swap->get_private_data(kPendingOutputRuntime, &pending);
+  if (!pending) return;
+  // The game's FP16 proxy is linear. Only Streamline's converted 10-bit target uses the output encoding.
+  const resource back = swap->get_back_buffer(0);
+  if (!back.handle || swap->get_device()->get_resource_desc(back).texture.format != format::r10g10b10a2_unorm) return;
+  const bool hdr = space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  reinterpret_cast<effect_runtime*>(pending)->set_color_space(hdr ? color_space::hdr10_st2084 : color_space::srgb_nonlinear);
+  swap->set_private_data(kPendingOutputRuntime, 0);
+  Log(hdr ? "ReShade runtime: FP16 conversion output is HDR10" : "ReShade runtime: FP16 conversion output is SDR");
+}
+#endif
+
 // The game swap chain's colour space as DXGI names it, for the helper's swap chain (dlssg.h, SetColorSpace). ReShade keeps it from the game's
 // own SetColorSpace1 calls, a mod's (RenoDX's) included; it is read at each present, as the effect runtime in HSF's headers has no getter.
 // The mapping is RenoDX's (src/utils/swapchain.hpp, ChangeColorSpace).
@@ -1211,7 +1257,7 @@ std::atomic<uint32_t> g_game_color_space{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 
 void OnPresentColorSpace(command_queue*, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
 #ifdef HSF_SL_GAME
-  // XeMFG's hook on DLSS-G's generator in this process (the in-game and bring-in routes): looked for at most once a second.
+  // Accept newly discovered XeFG generator copies on the frame thread.
   hsf::xmx::Poll();
 #endif
   if (swap == nullptr) return;
@@ -2656,6 +2702,7 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
     Log("the game's DLSS data goes to DLSS-G at the back buffer's size from now on, the flow scaled up to it while the data pauses");
   }
   g_using_dlss = use;
+  UpdateDlssWait(use);
   PauseFlow(runtime, use && g_flow_pause);
   if (use != used) {
     used = use;
@@ -3032,6 +3079,7 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target) {
   hsf::slbring::FrameFeed ngx_feed;
   if (use_ngx) use_ngx = NgxFeed(runtime, dev, ngx_frame, ngx_feed, &hsf::slbring::LogLine);
   g_using_dlss = use_ngx;
+  if (g_ngx_input) UpdateDlssWait(use_ngx);
   const bool source_changed = use_ngx != ngx_used;
   if (source_changed) {
     char text[120];
@@ -3047,7 +3095,7 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target) {
     feed.queue = reinterpret_cast<ID3D12CommandQueue*>(runtime->get_command_queue()->get_native());
     feed.back_buffer = reinterpret_cast<ID3D12Resource*>(target.handle);
     feed.back_buffer_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    feed.on = g_extra_enabled;
+    feed.on = FgNow();
     feed.frames = g_dlssg_frames;
     feed.view = static_cast<unsigned>(g_bring_view);
     feed.colour_space = GameColorSpace();
@@ -3121,6 +3169,7 @@ void DriveMotionChoice() {
   g_sl_game_data = !optical && flowing;
   g_using_dlss = g_sl_game_data || (optical && g_sl_ngx_used);
   g_sl_optical = optical;
+  UpdateDlssWait(flowing || (g_sl_ngx && g_sl_ngx_ok));
   hsf::slgame::SetOptical(optical);
   hsf::slgame::SetFlowFill(MotionFrom() != 1);
 }
@@ -3791,7 +3840,7 @@ void Dx9Frame(effect_runtime* runtime, device* dev) {
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(g_extra_enabled, g_dlssg_frames);
+  hsf::dlssg::SetOptions(FgNow(), g_dlssg_frames);
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
@@ -4101,6 +4150,7 @@ void VkDlssMotion(effect_runtime* runtime, device* dev) {
                   g_vk_dlss_frame.width, g_vk_dlss_frame.height, g_vk_dlss_frame.depth.handle != 0 && !g_vk_dlss_depth_empty ? "its depth" : "the effect's depth");
     Log(text);
   }
+  UpdateDlssWait(use);
   g_vk_dlss_live = use;
   g_vk_dlss_depth = use && g_vk_dlss_frame.depth.handle != 0 && !g_vk_dlss_depth_empty;
   g_using_dlss = use;
@@ -4173,7 +4223,7 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target) {
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(g_extra_enabled, g_dlssg_frames);
+  hsf::dlssg::SetOptions(FgNow(), g_dlssg_frames);
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
@@ -4986,7 +5036,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(g_extra_enabled, g_dlssg_frames);
+  hsf::dlssg::SetOptions(FgNow(), g_dlssg_frames);
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
@@ -5035,7 +5085,7 @@ void OnReshadePresent(effect_runtime* runtime) {
     hsf::slgame::SetCutCheck(g_sl_cut_check);
     hsf::slgame::SetQuickOff(g_sl_quick_off);
     hsf::slgame::SetScoreGuard(g_sl_score_guard);
-    hsf::slgame::SetGeneration(g_extra_enabled, g_dlssg_frames);
+    hsf::slgame::SetGeneration(FgNow(), g_dlssg_frames);
     // Generation off while another program's window is in front, and for FOCUS_BACK_MS after the game's comes back: Crimson Desert drops its device when its window gets focus
     // back with frame generation on. Nobody looks at a game behind another window, so this costs nothing anywhere else.
     {
@@ -5145,6 +5195,9 @@ void OnReloaded(effect_runtime*) {
 }
 
 void OnDestroyEffectRuntime(effect_runtime* runtime) {
+#ifdef HSF_SL_GAME
+  if (g_sl_bring && runtime->get_device()->get_api() == device_api::d3d12) runtime->set_private_data(kPendingOutputRuntime, 0);
+#endif
   ResetRuntimeState(runtime);
   // Vulkan: the swap chain goes away (exit or a new swap chain): the bridge goes now, while the device is still whole; it starts again with the next one.
   if (runtime->get_device()->get_api() == device_api::vulkan) {
@@ -6082,6 +6135,7 @@ MenuView ReadMenuViewOfRoute() {
 // being off shows even while generating, since the frames then come with no depth.
 MenuView ReadMenuView() {
   MenuView v = ReadMenuViewOfRoute();
+  if (g_extra_enabled && g_waiting_dlss && v.problem == nullptr) v.waiting = "Waiting for the game's DLSS data (AUTO SWITCH is off): no flow in the meantime.";
   if (g_extra_enabled && !v.generating)
     if (const char* const missing = MfgUnlockerMissing()) v.problem = missing;
   if (g_extra_enabled && v.problem == nullptr)
@@ -7814,9 +7868,25 @@ void DrawPanel(effect_runtime* runtime) {
       g_motion_from = BOX_TO_FROM[box];
       changed = true;
     }
-    char source_note[64];
-    std::snprintf(source_note, sizeof(source_note), "> %s", MotionSourceLabel(now.d3d12));
-    ui::RightNote(source_note, c::DIM);
+    // AUTO SWITCH (HSF.ini DlssWait, inverted): lit = flow fills the gaps in the game's DLSS data (menus, cutscenes); dark = frame generation
+    // waits for the data instead. Crossed out on FLOW, which never uses the data.
+    ImGui::SameLine(0.f, ImGui::GetFontSize() * 1.2f);
+    if (MotionFrom() == 1) {
+      static const char* const SWITCH[] = {"AUTO SWITCH"};
+      int none = -1;
+      ui::Choice("##autoswitch", SWITCH, 1, &none, 1u);
+    } else if (ui::LitButton("##autoswitch", "AUTO SWITCH", !g_dlss_wait)) {
+      g_dlss_wait = !g_dlss_wait;
+      changed = true;
+    }
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("ON: when the game's DLSS data stops (menus, cutscenes), frame generation goes on with HSF's flow.\n"
+                        "OFF: no flow at all: frame generation stops and comes back by itself with the DLSS data.");
+    // The source note goes on its own dim line under the boxes, so it never runs into AUTO SWITCH.
+    char source_note[96];
+    std::snprintf(source_note, sizeof(source_note), "> %s", MotionFrom() != 1 && g_waiting_dlss ? "WAITING FOR DLSS DATA (AUTO SWITCH OFF)" : MotionSourceLabel(now.d3d12));
+    ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
+    ui::Caps(source_note, c::DIM, 0.75f);
     // D3D11 with a DLSS mod: the flow effect off while the mod's data feeds DLSS-G (Dlss11Motion). It needs a few frames to settle when it comes back.
     if (!now.d3d12) {
       ui::RowLabel("FLOW PAUSE", c::BLUE);
@@ -8957,7 +9027,11 @@ void RegisterEvents() {
     return;
   }
 #ifdef HSF_SL_GAME
-  if (g_sl_bring) reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
+  if (g_sl_bring) {
+    reshade::register_event<reshade::addon_event::init_effect_runtime>(OnBringRuntimeInit);
+    reshade::register_event<reshade::addon_event::present>(SyncOutputRuntime);
+    reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
+  }
   reshade::register_event<reshade::addon_event::execute_command_list>(OnVkSubmit);
   if (g_sl_game) {
     reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
@@ -9146,6 +9220,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         break;
       }
 #ifdef HSF_SL_GAME
+      hsf::xmx::StopDiscovery();
       if (g_sl_game) hsf::slgame::Stop(reserved != nullptr);
       if ((g_sl_bring && g_ngx_input) || g_sl_ngx) hsf::ngx::Stop(reserved != nullptr);
       hsf::ngx::Stop11(reserved != nullptr);
