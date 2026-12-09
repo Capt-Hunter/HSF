@@ -1,7 +1,6 @@
 // See xmx.h. Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT, Copyright (c) 2026 ImDreamt), commit 8b854ff: the hook from
 // xmx_hook.hpp, the generator from xmx_generator.hpp, the decisions from xmx_policy.hpp. HSF's changes: HSF's own hook patcher
-// (hook_patch.h) in place of Detours, HSF.log in place of ReShade's log, the Intel files in HSF_streamline (or next to HSF.ini), and the modules found by a poll
-// from the frame loop (the add-on is resident by then, which is what their 1.8.3 install-at-first-Present does). The multi-frame model
+// (hook_patch.h) in place of Detours, HSF.log in place of ReShade's log, the Intel files in HSF_streamline (or next to HSF.ini), and background discovery of generator modules. The multi-frame model
 // (3x to 6x) is in xmx_model.cpp. Not ported yet: the HUD composition (step 6), the panel and support report.
 #include "xmx.h"
 
@@ -26,6 +25,7 @@
 #include "hook_patch.h"
 #include "ngx_input.h"
 #include "xmx_model.h"
+#include "xmx_discovery.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -841,9 +841,7 @@ void LogParameters(const Parameter* params) {
 using EvaluateFeatureFn = int(__cdecl*)(ID3D12GraphicsCommandList*, const void*, const Parameter*, void*);
 constexpr int kSlots = 4;
 hookpatch::HookSet g_hooks;  // one hook per nvngx_dlssg.dll copy, kept for the process
-std::mutex g_poll_lock;
 std::vector<HMODULE> g_seen;
-uint64_t g_last_poll = 0;
 
 int OnEvaluate(EvaluateFeatureFn real, ID3D12GraphicsCommandList* list, const void* handle, const Parameter* params, void* callback) {
   if (params != nullptr && g_evaluations_logged.fetch_add(1, std::memory_order_relaxed) < 4) LogParameters(params);
@@ -972,7 +970,7 @@ BehindHotPatch BehindHotPatchFor(HMODULE module, uint8_t* entry, int slot) {
   return out;
 }
 
-// Call with g_poll_lock held.
+// Called serially on the frame loop after discovery confirms the module.
 void Attach(HMODULE module) {
   if (std::find(g_seen.begin(), g_seen.end(), module) != g_seen.end()) return;
   // A renamed Vulkan provider has no D3D12 entry and takes no slot.
@@ -1014,6 +1012,8 @@ void Attach(HMODULE module) {
 
 }  // namespace
 
+bool IsGenerator(HMODULE module);
+
 bool WantedFromIni(const wchar_t* ini_path) {
   wchar_t value[32] = L"";
   GetPrivateProfileStringW(L"HSF", L"FgEngine", L"dlssg", value, static_cast<DWORD>(std::size(value)), ini_path);
@@ -1021,7 +1021,8 @@ bool WantedFromIni(const wchar_t* ini_path) {
 }
 
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
-  std::lock_guard guard(g_poll_lock);
+  static std::mutex configure_lock;
+  std::lock_guard guard(configure_lock);
   if (g_configured) return;
   g_configured = true;
   g_log = log;
@@ -1033,6 +1034,8 @@ void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
   if (!wanted) return;
   Line("FgEngine=xemfg (EXPERIMENTAL): Intel's XeSS frame generation in place of NVIDIA's, inside DLSS-G");
   if (!Preflight()) Line("plain DLSS-G for this run");
+  else if (discovery::Start(IsGenerator)) Line("generator discovery: initial scan and DLL load notifications");
+  else Line("generator discovery: DLL load notifications unavailable, using background polling");
 }
 
 // The name a DLL gave itself when it was built, from its export directory in memory. The NVIDIA App's DLSS-G override loads NVIDIA's
@@ -1059,19 +1062,10 @@ bool IsGenerator(HMODULE module) {
 
 void Poll() {
   if (!g_wanted || !g_preflight_passed) return;
-  const uint64_t now = GetTickCount64();
-  std::lock_guard guard(g_poll_lock);
-  if (now - g_last_poll < 1000) return;
-  g_last_poll = now;
-  HMODULE modules[1024];
-  DWORD bytes = 0;
-  if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes)) return;
-  const DWORD count = (std::min)(bytes / static_cast<DWORD>(sizeof(HMODULE)), static_cast<DWORD>(std::size(modules)));
-  for (DWORD i = 0; i < count; ++i) {
-    if (std::find(g_seen.begin(), g_seen.end(), modules[i]) != g_seen.end()) continue;
-    if (IsGenerator(modules[i])) Attach(modules[i]);
-  }
+  discovery::Poll(Attach);
 }
+
+void StopDiscovery() { discovery::Stop(); }
 
 Status Snapshot() {
   Status s;
