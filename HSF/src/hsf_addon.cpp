@@ -163,7 +163,7 @@ bool g_motion_fitted = false;
 // HSF.ini FlowPause: while a DLSS mod's data feeds DLSS-G, the flow effect is switched off (it costs GPU time for nothing) and back on when the data stops.
 bool g_flow_pause = true;
 // HSF.ini DlssWait: once this run has seen the game's DLSS data, a gap in it (menus, cutscenes, DLSS turned off) does not fall back to flow: frame
-// generation stops and waits until the data comes back. MOTION on FLOW never waits. The menu's WHEN DLSS STOPS row: FLOW (0) / WAIT (1).
+// generation stops and waits until the data comes back. MOTION on FLOW never waits. The menu's AUTO SWITCH button on the MOTION row: lit (0) / dark (1).
 bool g_dlss_wait = false;
 bool g_waiting_dlss = false;  // waiting now: generation is held off by DlssWait
 bool g_using_dlss = false;  // DLSS-G got the game's own DLSS data this frame, not flow (D3D12 routes)
@@ -6135,7 +6135,7 @@ MenuView ReadMenuViewOfRoute() {
 // being off shows even while generating, since the frames then come with no depth.
 MenuView ReadMenuView() {
   MenuView v = ReadMenuViewOfRoute();
-  if (g_extra_enabled && g_waiting_dlss && v.problem == nullptr) v.waiting = "Waiting for the game's DLSS data (WHEN DLSS STOPS is WAIT): no flow in the meantime.";
+  if (g_extra_enabled && g_waiting_dlss && v.problem == nullptr) v.waiting = "Waiting for the game's DLSS data (AUTO SWITCH is off): no flow in the meantime.";
   if (g_extra_enabled && !v.generating)
     if (const char* const missing = MfgUnlockerMissing()) v.problem = missing;
   if (g_extra_enabled && v.problem == nullptr)
@@ -7868,9 +7868,25 @@ void DrawPanel(effect_runtime* runtime) {
       g_motion_from = BOX_TO_FROM[box];
       changed = true;
     }
-    char source_note[64];
-    std::snprintf(source_note, sizeof(source_note), "> %s", MotionSourceLabel(now.d3d12));
-    ui::RightNote(source_note, c::DIM);
+    // AUTO SWITCH (HSF.ini DlssWait, inverted): lit = flow fills the gaps in the game's DLSS data (menus, cutscenes); dark = frame generation
+    // waits for the data instead. Crossed out on FLOW, which never uses the data.
+    ImGui::SameLine(0.f, ImGui::GetFontSize() * 1.2f);
+    if (MotionFrom() == 1) {
+      static const char* const SWITCH[] = {"AUTO SWITCH"};
+      int none = -1;
+      ui::Choice("##autoswitch", SWITCH, 1, &none, 1u);
+    } else if (ui::LitButton("##autoswitch", "AUTO SWITCH", !g_dlss_wait)) {
+      g_dlss_wait = !g_dlss_wait;
+      changed = true;
+    }
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("ON: when the game's DLSS data stops (menus, cutscenes), frame generation goes on with HSF's flow.\n"
+                        "OFF: no flow at all: frame generation stops and comes back by itself with the DLSS data.");
+    // The source note goes on its own dim line under the boxes, so it never runs into AUTO SWITCH.
+    char source_note[96];
+    std::snprintf(source_note, sizeof(source_note), "> %s", MotionFrom() != 1 && g_waiting_dlss ? "WAITING FOR DLSS DATA (AUTO SWITCH OFF)" : MotionSourceLabel(now.d3d12));
+    ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
+    ui::Caps(source_note, c::DIM, 0.75f);
     // D3D11 with a DLSS mod: the flow effect off while the mod's data feeds DLSS-G (Dlss11Motion). It needs a few frames to settle when it comes back.
     if (!now.d3d12) {
       ui::RowLabel("FLOW PAUSE", c::BLUE);
@@ -7885,18 +7901,6 @@ void DrawPanel(effect_runtime* runtime) {
       }
       ui::RightNote(g_flow_pause ? (luma_data ? "> FLOW OFF WHILE LUMA (DLSS) DATA COMES" : "> FLOW OFF WHILE DLSS DATA COMES") : "> FLOW ALWAYS ON", c::DIM);
     }
-    // DlssWait: what a gap in the game's DLSS data does. Crossed out on FLOW, which never uses the data.
-    ui::RowLabel("WHEN DLSS STOPS", c::BLUE);
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("FLOW: when the game's DLSS data stops (menus, cutscenes), frame generation goes on with HSF's flow.\n"
-                        "WAIT: no flow at all: frame generation stops and comes back by itself with the DLSS data.");
-    static const char* const WAIT[] = {"FLOW", "WAIT"};
-    int wait = g_dlss_wait ? 1 : 0;
-    if (ui::Choice("##dlsswait", WAIT, 2, &wait, MotionFrom() == 1 ? 3u : 0u)) {
-      g_dlss_wait = wait == 1;
-      changed = true;
-    }
-    ui::RightNote(MotionFrom() == 1 ? "> MOTION IS FLOW" : g_waiting_dlss ? "> WAITING FOR DLSS DATA" : g_dlss_wait ? "> FG PAUSES IN GAPS" : "> FLOW FILLS GAPS", c::DIM);
   } else
 #endif
   {
