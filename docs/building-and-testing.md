@@ -90,6 +90,10 @@ The single tests:
 
 Each test prints its checks as it runs. `test.cmd` judges each one by its exit code.
 
+### ReShade menu on the FP16 bring-in route
+
+Tested in Control DX12. With HDR enabled, ReShade rendered its menu in HDR at normal brightness. Previously, the menu appeared at the display’s peak brightness. With HDR disabled, the menu rendered correctly in SDR.
+
 ### Stack sweep
 
 `tools\stack_sweep.ps1` runs `build\x64\d3d12_scene.exe`, a stand-in D3D12 game, with the real mod stack players run: ReShade 6.8.0 and HSF as a fresh install, with or without RenoDX DLSS and GITC Uplift; no Streamline, the game's 2.14 or 2.13; ReShade before or after Streamline; SDR, HDR10, FP16 or borderless; and the game's DLSS through Streamline or NGX. A case passes when the scene runs to its end and DLSS-G showed more than one frame per real frame. `-Quick` runs about 10 cases, the default a longer list, `-Full` every mix. It takes a long time and holds the GPU: run it only when the maintainer asks.

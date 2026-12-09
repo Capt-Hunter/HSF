@@ -74,7 +74,7 @@ ComPtr<ID3D12Fence> g_fence;
 HANDLE g_event = nullptr;
 UINT64 g_value = 0, g_alloc_value[RING] = {};
 UINT64 g_frame = 0;
-bool g_pq = false;
+std::atomic<bool> g_pq{false};
 DXGI_COLOR_SPACE_TYPE g_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 bool g_failed_logged = false;
 // A resize is decided at Streamline's swap chain only: the wrapper above it (ReShade) passes it down, and on the way RenoDX may turn the
@@ -482,6 +482,11 @@ void BeforePresent(IUnknown* game) {
 }
 
 void SetNative(IUnknown* native) { g_native = native; }
+
+DXGI_COLOR_SPACE_TYPE OutputSpaceFor(const void* swap) {
+  if (!g_active.load() || swap != g_made.load() || swap == g_game.load()) return DXGI_COLOR_SPACE_CUSTOM;
+  return g_pq.load() ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+}
 
 bool Active() { return g_active.load(); }
 

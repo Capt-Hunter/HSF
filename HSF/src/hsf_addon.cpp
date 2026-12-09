@@ -33,6 +33,7 @@
 #ifdef HSF_SL_GAME
 #include <d3d12.h>
 #include "sl_bring.h"
+#include "fp16_swap.h"
 #include "hook_patch.h"
 #include "ngx_input.h"
 #include "frame_checks.h"
@@ -1203,6 +1204,34 @@ bool StopHelperWhileOff() {
   Note("frame gen off: the game shows its own frames");
   return true;
 }
+
+#ifdef HSF_SL_GAME
+// ReShade stores runtime private data on its swap chain. Init may precede fp16swap::Start,
+// so finish the handoff at the first present, before ReShade renders effects or its menu.
+constexpr uint8_t kPendingOutputRuntime[16] = {0x0d, 0x65, 0x58, 0xe7, 0xcb, 0x12, 0x46, 0x68, 0x90, 0xc0, 0x45, 0xb9, 0x68, 0x4e, 0x67, 0x96};
+
+void OnBringRuntimeInit(effect_runtime* runtime) {
+  if (runtime->get_device()->get_api() == device_api::d3d12)
+    runtime->set_private_data(kPendingOutputRuntime, reinterpret_cast<uintptr_t>(runtime));
+}
+
+void SyncOutputRuntime(command_queue*, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
+  if (!swap || !hsf::fp16swap::Active() || swap->get_device()->get_api() != device_api::d3d12) return;
+  const auto space = hsf::fp16swap::OutputSpaceFor(reinterpret_cast<const void*>(swap->get_native()));
+  if (space == DXGI_COLOR_SPACE_CUSTOM) return;
+
+  uint64_t pending = 0;
+  swap->get_private_data(kPendingOutputRuntime, &pending);
+  if (!pending) return;
+  // The game's FP16 proxy is linear. Only Streamline's converted 10-bit target uses the output encoding.
+  const resource back = swap->get_back_buffer(0);
+  if (!back.handle || swap->get_device()->get_resource_desc(back).texture.format != format::r10g10b10a2_unorm) return;
+  const bool hdr = space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  reinterpret_cast<effect_runtime*>(pending)->set_color_space(hdr ? color_space::hdr10_st2084 : color_space::srgb_nonlinear);
+  swap->set_private_data(kPendingOutputRuntime, 0);
+  Log(hdr ? "ReShade runtime: FP16 conversion output is HDR10" : "ReShade runtime: FP16 conversion output is SDR");
+}
+#endif
 
 // The game swap chain's colour space as DXGI names it, for the helper's swap chain (dlssg.h, SetColorSpace). ReShade keeps it from the game's
 // own SetColorSpace1 calls, a mod's (RenoDX's) included; it is read at each present, as the effect runtime in HSF's headers has no getter.
@@ -5145,6 +5174,9 @@ void OnReloaded(effect_runtime*) {
 }
 
 void OnDestroyEffectRuntime(effect_runtime* runtime) {
+#ifdef HSF_SL_GAME
+  if (g_sl_bring && runtime->get_device()->get_api() == device_api::d3d12) runtime->set_private_data(kPendingOutputRuntime, 0);
+#endif
   ResetRuntimeState(runtime);
   // Vulkan: the swap chain goes away (exit or a new swap chain): the bridge goes now, while the device is still whole; it starts again with the next one.
   if (runtime->get_device()->get_api() == device_api::vulkan) {
@@ -8957,7 +8989,11 @@ void RegisterEvents() {
     return;
   }
 #ifdef HSF_SL_GAME
-  if (g_sl_bring) reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
+  if (g_sl_bring) {
+    reshade::register_event<reshade::addon_event::init_effect_runtime>(OnBringRuntimeInit);
+    reshade::register_event<reshade::addon_event::present>(SyncOutputRuntime);
+    reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
+  }
   reshade::register_event<reshade::addon_event::execute_command_list>(OnVkSubmit);
   if (g_sl_game) {
     reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
