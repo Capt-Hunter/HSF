@@ -126,19 +126,34 @@ effect_texture_variable g_source_variables[SOURCE_COUNT] = {};
 bool g_sources_listed = false;  // the by-name fallback (ListSources) ran since the last effect reload
 ULONGLONG g_next_source_search = 0;
 uint32_t g_effect_reloads = 0;
-int g_overlay_mode = 1;  // HSF.ini Overlay: 0 off, 1 simple, 2 advanced
-// How each overlay looks, set in the "HSF Overlay" tab; [0] simple, [1] advanced. Saved as HSF.ini OverlaySimple / OverlayAdvanced.
+int g_overlay_mode = 3;  // HSF.ini Overlay: 0 off, 1 simple, 2 advanced, 3 mini (the default)
+// How each overlay looks, set in the "HSF Overlay" tab; [0] simple, [1] advanced, [2] mini. Saved as HSF.ini OverlaySimple / OverlayAdvanced /
+// OverlayMini.
 struct OverlayLook {
   int size;     // percent, 50-200
   int opacity;  // the panel behind the text, percent, 0-100
   int corner;   // 0 top left, 1 top right, 2 bottom left, 3 bottom right
   int x, y;     // in from that corner, in pixels at 1440 lines (scaled with the frame)
 };
-constexpr OverlayLook OVERLAY_DEFAULT[2] = {{100, 59, 0, 28, 28}, {100, 96, 0, 28, 28}};
-OverlayLook g_overlay_look[2] = {OVERLAY_DEFAULT[0], OVERLAY_DEFAULT[1]};
+constexpr int OVERLAY_LOOKS = 3;
+constexpr OverlayLook OVERLAY_DEFAULT[OVERLAY_LOOKS] = {{100, 59, 0, 28, 28}, {100, 96, 0, 28, 28}, {100, 59, 0, 28, 28}};
+OverlayLook g_overlay_look[OVERLAY_LOOKS] = {OVERLAY_DEFAULT[0], OVERLAY_DEFAULT[1], OVERLAY_DEFAULT[2]};
 const char* const CORNER_NAMES[] = {"TOP LEFT", "TOP RIGHT", "BOTTOM LEFT", "BOTTOM RIGHT"};
-const wchar_t* const OVERLAY_LOOK_KEYS[2] = {L"OverlaySimple", L"OverlayAdvanced"};
-const char* const OVERLAY_NAMES[] = {"OFF", "SIMPLE", "ADVANCED"};
+const wchar_t* const OVERLAY_LOOK_KEYS[OVERLAY_LOOKS] = {L"OverlaySimple", L"OverlayAdvanced", L"OverlayMini"};
+const char* const OVERLAY_NAMES[] = {"OFF", "SIMPLE", "ADVANCED", "MINI"};
+int g_overlay_mini_layout = 0;  // HSF.ini OverlayMiniLayout: 0 line (the frame graph right of the numbers), 1 stacked (the graph under them)
+const char* const MINI_LAYOUT_NAMES[] = {"LINE", "STACKED"};
+// The overlay choices in the order the menu shows them, mini first. The saved numbers (g_overlay_mode) keep their meaning.
+constexpr int OVERLAY_ORDER[] = {0, 3, 1, 2};
+const char* const OVERLAY_MENU_NAMES[] = {"OFF", "MINI", "SIMPLE", "ADVANCED"};
+// The look of the overlay on screen (g_overlay_mode, not 0) in g_overlay_look.
+int OverlayLookIndex() { return std::clamp(g_overlay_mode - 1, 0, OVERLAY_LOOKS - 1); }
+// The place of g_overlay_mode in the menu's order.
+int OverlayMenuIndex() {
+  for (int i = 0; i <= OVERLAY_LOOKS; ++i)
+    if (OVERLAY_ORDER[i] == g_overlay_mode) return i;
+  return 0;
+}
 // This frame's motion vectors as a Direct3D 11 texture (set at finish_effects, handed to the presenter in the native Present right after).
 ID3D11Texture2D* g_motion_texture = nullptr;
 // The same on Direct3D 9: this frame's flow (LaunchPad) and HSF.fx's depth copy, copied across by dx9_bridge.h in the native Present.
@@ -183,7 +198,7 @@ uint32_t g_mfg_key = VK_F7;   // HSF.ini MfgKey: virtual-key code that cycles Dl
 uint32_t g_fg_key = 0;        // HSF.ini FrameGenKey: turns frame generation (Extra) on and off in game (0 = none)
 uint32_t g_osd_key = 0;       // HSF.ini OsdKey: turns the on-screen overlay off, and back to the look it had (0 = none)
 uint32_t g_osd_corner_key = 0;  // HSF.ini OsdCornerKey: moves the shown overlay to the next corner, clockwise (0 = none)
-int g_overlay_last = 1;       // the overlay's look (1 simple, 2 advanced) to come back to when OsdKey turns it on again
+int g_overlay_last = 3;       // the overlay's look (1 simple, 2 advanced, 3 mini) to come back to when OsdKey turns it on again
 uint32_t g_ui_panel_rgb = hsf::ui::DEFAULT_PANEL_RGB;    // HSF.ini UiPanel: the menu and overlay panel colour, RRGGBB in hex
 uint32_t g_ui_accent_rgb = hsf::ui::DEFAULT_ACCENT_RGB;  // HSF.ini UiAccent: the corner bracket's colour, RRGGBB in hex
 // HSF.ini FpsCap: frames on screen per second (real + generated; 0 = no cap). With DLSS-G it is Reflex's FPS cap, applied where the game
@@ -398,7 +413,7 @@ uint32_t MainMonitorHz() {
 
 // ---- HSF.ini ----
 // [HSF] Extra=0|1 (frame generation on), Motion=auto|uv|-uv|mvpx|-mvpx|px|-px,
-// Source=auto|launchpad|lumenite (an old "uplift" reads as auto), Overlay=0|1, DlssgFrames=1-5, MfgKey=<virtual-key code> (cycles DlssgFrames,
+// Source=auto|launchpad|lumenite (an old "uplift" reads as auto), Overlay=0-3, DlssgFrames=1-5, MfgKey=<virtual-key code> (cycles DlssgFrames,
 // 118 = F7, 0 = none), FrameGenKey=<code> (Extra on/off, 0 = none), OsdKey=<code> (overlay off/on, 0 = none), OsdCornerKey=<code> (overlay to the next corner, 0 = none), FpsCap=<fps on screen, 0 = none>, GpuReserve=0|1 (default 1), ReflexBoost=0|1, GameQueue1=0|1, ReflexSleep=0|1, Score=0|1, ViewKey=<code> (119 = F8),
 // InputKey=<code> (120 = F9), Depth=0|1, Compose=0|1, DepthInverted=-1|0|1, DepthUpsideDown=-1|0|1, DepthKey=<code> (121 = F10). Re-read whenever the file's time stamp changes;
 // the panel writes it. With InGameDlssg=1: DlssgRebuildCamera=0|1, DlssgCameraKey=<code> (122 = F11, 0 = none), DlssgDynamicRes=0|1, DlssgCutCheck=0|1, DlssgQuickOff=0|1, DlssgScoreGuard=0|1, DlssgChecks=0|1, DlssgHud=0|1, DlssgHudWatch=0|1.
@@ -539,8 +554,11 @@ void SaveIni() {
   wchar_t source[16];
   swprintf(source, std::size(source), L"%hs", SOURCE_NAMES[g_source_setting]);
   WritePrivateProfileStringW(L"HSF", L"Source", source, g_ini_path);
-  WritePrivateProfileStringW(L"HSF", L"Overlay", g_overlay_mode == 2 ? L"2" : g_overlay_mode == 1 ? L"1" : L"0", g_ini_path);
-  for (int i = 0; i < 2; ++i) {
+  wchar_t overlay[8];
+  swprintf(overlay, std::size(overlay), L"%d", g_overlay_mode);
+  WritePrivateProfileStringW(L"HSF", L"Overlay", overlay, g_ini_path);
+  WritePrivateProfileStringW(L"HSF", L"OverlayMiniLayout", g_overlay_mini_layout != 0 ? L"1" : L"0", g_ini_path);
+  for (int i = 0; i < OVERLAY_LOOKS; ++i) {
     // "size,opacity,corner,x,y"
     wchar_t look[64];
     const OverlayLook& l = g_overlay_look[i];
@@ -651,8 +669,9 @@ void PollIni() {
     swprintf(name, std::size(name), L"%hs", SOURCE_NAMES[i]);
     if (_wcsicmp(source, name) == 0) g_source_setting = i;
   }
-  g_overlay_mode = std::clamp<int>(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Overlay", 1, g_ini_path)), 0, 2);
-  for (int i = 0; i < 2; ++i) {
+  g_overlay_mode = std::clamp<int>(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Overlay", 3, g_ini_path)), 0, OVERLAY_LOOKS);
+  g_overlay_mini_layout = GetPrivateProfileIntW(L"HSF", L"OverlayMiniLayout", 0, g_ini_path) != 0 ? 1 : 0;
+  for (int i = 0; i < OVERLAY_LOOKS; ++i) {
     wchar_t look[64] = {};
     GetPrivateProfileStringW(L"HSF", OVERLAY_LOOK_KEYS[i], L"", look, static_cast<DWORD>(std::size(look)), g_ini_path);
     OverlayLook l = OVERLAY_DEFAULT[i];
@@ -778,11 +797,11 @@ void HandleToggleKeys(effect_runtime* runtime) {
     g_overlay_mode = g_overlay_mode != 0 ? 0 : g_overlay_last;
     SaveIni();
   }
-  // The overlay on screen (simple or advanced, each with its own place) goes round the corners clockwise. Nothing to move while it is off.
+  // The overlay on screen (each look has its own place) goes round the corners clockwise. Nothing to move while it is off.
   if (g_osd_corner_key != 0 && g_overlay_mode != 0 && runtime->is_key_pressed(g_osd_corner_key)) {
     last = now;
     static constexpr int NEXT_CORNER[4] = {1, 3, 0, 2};  // top left > top right > bottom right > bottom left
-    int& corner = g_overlay_look[g_overlay_mode == 2 ? 1 : 0].corner;
+    int& corner = g_overlay_look[OverlayLookIndex()].corner;
     corner = NEXT_CORNER[std::clamp(corner, 0, 3)];
     SaveIni();
   }
@@ -5825,7 +5844,11 @@ void DrawDetails(effect_runtime* runtime) {
   }
   if (ImGui::Combo("Motion vectors from", &g_source_setting, SOURCE_NAMES, SOURCE_COUNT + 1)) changed = true;
   if (ImGui::Combo("Motion vectors mean", &g_motion_convention, MOTION_NAMES, MOTION_COUNT)) changed = true;
-  if (ImGui::Combo("Overlay", &g_overlay_mode, OVERLAY_NAMES, 3)) changed = true;
+  int overlay = OverlayMenuIndex();
+  if (ImGui::Combo("Overlay", &overlay, OVERLAY_MENU_NAMES, OVERLAY_LOOKS + 1)) {
+    g_overlay_mode = OVERLAY_ORDER[overlay];
+    changed = true;
+  }
   // FPS cap: applied while dragging, written to HSF.ini when let go.
   int cap = static_cast<int>(g_fps_cap);
   if (ImGui::SliderInt("FPS cap (on screen, 0 = off)", &cap, 0, FPS_CAP_BAR_MAX, cap == 0 ? "off" : "%d fps")) g_fps_cap = CapRule(cap);
@@ -7603,6 +7626,7 @@ void StartupToggle(const char* label, const wchar_t* key, int fallback, const ch
 }
 
 bool DrawOverlaySettings();
+bool OverlayChoice(const char* id);
 
 #ifdef HSF_SL_GAME
 // USE HSF'S STREAMLINE (HSF.ini SlUseOwn=1 while on): the player moves a game with its own Streamline to HSF's own, for a game that never brings DLSS-G
@@ -8257,9 +8281,9 @@ void DrawPanel(effect_runtime* runtime) {
     ui::Caps(text, c::AMBER, 0.72f);
   }
 
-  // ---- The overlay on screen: off, simple or advanced.
+  // ---- The overlay on screen: off, mini, simple or advanced.
   ui::RowLabel("OVERLAY", c::AMBER);
-  if (ui::Choice("##overlay", OVERLAY_NAMES, 3, &g_overlay_mode)) changed = true;
+  if (OverlayChoice("##overlay")) changed = true;
   if (g_osd_key != 0) {
     char key[32];
     KeyName(g_osd_key, key, sizeof(key));
@@ -8538,22 +8562,34 @@ void DrawPanel(effect_runtime* runtime) {
   if (changed) SaveIni();
 }
 
-// The OVERLAY section of the menu: the size, panel opacity and place of the overlay on screen (simple and advanced keep their own). Its
-// OFF / SIMPLE / ADVANCED is the same setting as the OVERLAY row above, so what is edited is always what is shown. Changes show live while
+// OFF / MINI / SIMPLE / ADVANCED, for both places in the menu; true when clicked.
+bool OverlayChoice(const char* id) {
+  int index = OverlayMenuIndex();
+  if (!hsf::ui::Choice(id, OVERLAY_MENU_NAMES, OVERLAY_LOOKS + 1, &index)) return false;
+  g_overlay_mode = OVERLAY_ORDER[index];
+  return true;
+}
+
+// The OVERLAY section of the menu: the size, panel opacity and place of the overlay on screen (each look keeps its own). Its
+// OFF / MINI / SIMPLE / ADVANCED is the same setting as the OVERLAY row above, so what is edited is always what is shown. Changes show live while
 // dragging; true when something should be saved (a bar let go, a choice or reset clicked).
 bool DrawOverlaySettings() {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
   bool changed = false;
   ui::SettingLabel("OVERLAY");
-  if (ui::Choice("##omode", OVERLAY_NAMES, 3, &g_overlay_mode)) changed = true;
+  if (OverlayChoice("##omode")) changed = true;
   if (g_overlay_mode == 0) {
     ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
     ui::Caps("TURN AN OVERLAY ON TO CHANGE HOW IT LOOKS", c::AMBER, 0.72f);
     return changed;
   }
-  const int editing = g_overlay_mode == 2 ? 1 : 0;
+  const int editing = OverlayLookIndex();
   OverlayLook& look = g_overlay_look[editing];
+  if (g_overlay_mode == 3) {
+    ui::SettingLabel("LAYOUT");
+    if (ui::Choice("##olayout", MINI_LAYOUT_NAMES, 2, &g_overlay_mini_layout)) changed = true;
+  }
 
   // A bar with its number after it.
   const auto slider = [&](const char* label, const char* id, int* value, int min, int max, const char* format) {
@@ -8597,7 +8633,7 @@ float Percentile(std::vector<float> values, float fraction) {
 // Segments a-g as bits 0-6 (a top, b top right, c bottom right, d bottom, e bottom left, f top left, g middle).
 constexpr uint8_t DIGIT_SEGMENTS[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
 
-// Draws `text` (digits, '.', 'x' and spaces) `h` high from `at`; returns its width. With `draw` null it only measures.
+// Draws `text` (digits, '.', 'x', 'O', 'F' and spaces) `h` high from `at`; returns its width. With `draw` null it only measures.
 float SegmentText(ImDrawList* draw, ImVec2 at, float h, const char* text, ImU32 colour) {
   const float w = h * 0.55f, t = h * 0.12f, gap = t * 0.2f, mid = h * 0.5f;
   float x = at.x;
@@ -8615,11 +8651,12 @@ float SegmentText(ImDrawList* draw, ImVec2 at, float h, const char* text, ImU32 
       x += w * 0.8f + t * 1.5f;
       continue;
     }
-    if (*c < '0' || *c > '9') {
+    const bool digit = *c >= '0' && *c <= '9';
+    if (!digit && *c != 'O' && *c != 'F') {
       x += w * 0.6f;
       continue;
     }
-    const uint8_t s = DIGIT_SEGMENTS[*c - '0'];
+    const uint8_t s = digit ? DIGIT_SEGMENTS[*c - '0'] : *c == 'O' ? DIGIT_SEGMENTS[0] : 0x71;
     if (draw) {
       const float y = at.y;
       auto bar = [&](bool on, float x0, float y0, float x1, float y1) {
@@ -8648,8 +8685,9 @@ float Label(ImDrawList* draw, ImVec2 at, float size, const char* text, ImU32 col
 }
 
 // ---- The overlay ----
-// OFF, SIMPLE or ADVANCED (HSF.ini Overlay=0/1/2), in the menu's look (ui.h). Simple: frames out and in, latency, frame time, a pacing verdict and
-// the frame graph. Advanced adds what HSF knows about generation, Reflex, the FPS cap and latency's parts. Drawn into the game's frame like the
+// OFF, SIMPLE, ADVANCED or MINI (HSF.ini Overlay=0/1/2/3), in the menu's look (ui.h). Simple: frames out and in, latency, frame time, a pacing verdict and
+// the frame graph. Advanced adds what HSF knows about generation, Reflex, the FPS cap and latency's parts. Mini (DrawMiniOverlay) is only
+// frames out, base frames and the frame graph. Drawn into the game's frame like the
 // rest of ReShade's OSD, so DLSS-G generates it too. Only numbers the route really has: the D3D12 routes have no latency figure, so none is shown.
 
 // Text in spaced capitals, `size` high, at `at`; returns its width. With `draw` null it only measures.
@@ -8706,7 +8744,7 @@ float OverlayLatency() {
 
 // Frame graph, drawn as RTSS draws its own: the game's frame times as a thin line (red into a hitch, a frame over twice the median), each frame's
 // latency as a green line where the route measures it, and the FPS cap's frame time for the game as a dashed amber line. One scale in ms, written
-// at the top left. `slots` frames fit across.
+// at the top left (not with `text_size` 0). `slots` frames fit across.
 void FrameGraph(ImDrawList* draw, ImVec2 at, float width, float height, float text_size, const float* frames, size_t frame_count, size_t slots,
                 const float* latency, size_t latency_count, float target_ms) {
   namespace c = hsf::ui::colour;
@@ -8736,9 +8774,81 @@ void FrameGraph(ImDrawList* draw, ImVec2 at, float width, float height, float te
       points[i] = ImVec2(at.x + width - step * static_cast<float>(n - 1 - i), y_of(latency[latency_count - n + i]));
     draw->AddPolyline(points.data(), static_cast<int>(n), c::GREEN, ImDrawFlags_None, std::max(1.5f, height / 45.f));
   }
+  if (text_size <= 0.f) return;
   char scale[32];
   std::snprintf(scale, sizeof(scale), "%.0f MS", top);
   Spaced(draw, ImVec2(at.x + text_size * 0.3f, at.y + text_size * 0.15f), text_size * 0.7f, scale, c::DIM);
+}
+
+// The game's last frame times (MENU_HISTORY of them at most), oldest first; returns how many.
+size_t ReadFrames(float* frames) {
+  const size_t count = std::min(g_menu_write, MENU_HISTORY);
+  for (size_t i = 0; i < count; ++i) frames[i] = g_menu_ms[(g_menu_write - count + i) % MENU_HISTORY];
+  return count;
+}
+
+// The top left of an overlay whose panel took `panel` last frame, placed from its corner.
+ImVec2 OverlayPlace(const OverlayLook& look, ImVec2 panel, float frame_unit) {
+  const ImVec2 screen = ImGui::GetIO().DisplaySize;
+  const float off_x = static_cast<float>(look.x) * frame_unit, off_y = static_cast<float>(look.y) * frame_unit;
+  const bool right_side = look.corner == 1 || look.corner == 3, bottom = look.corner >= 2;
+  return ImVec2(std::max(right_side ? screen.x - panel.x - off_x : off_x, 0.f), std::max(bottom ? screen.y - panel.y - off_y : off_y, 0.f));
+}
+
+// The mini overlay: frames on screen, the game's own frames and the frame graph, on one line or with the graph under the numbers. While
+// nothing is generated the first number is the word OFF: grey, or red when HSF reports a problem.
+void DrawMiniOverlay() {
+  namespace c = hsf::ui::colour;
+  hsf::ui::ThemeTick();
+  const MenuView v = ReadMenuView();
+  ImDrawList* const draw = ImGui::GetForegroundDrawList();
+  const OverlayLook& look = g_overlay_look[2];
+  const float frame_unit = std::max(ImGui::GetIO().DisplaySize.y, 480.f) / 1440.f;
+  const float unit = frame_unit * static_cast<float>(look.size) / 100.f;
+  const float big = 34.f * unit, text = 18.f * unit, pad = 12.f * unit, gap = 16.f * unit, to_label = 8.f * unit;
+  const bool stacked = g_overlay_mini_layout != 0;
+
+  float frames[MENU_HISTORY];
+  const size_t count = ReadFrames(frames);
+  char out[16], base[16];
+  if (v.generating)
+    std::snprintf(out, sizeof(out), "%.0f", v.out_fps);
+  else
+    std::snprintf(out, sizeof(out), "OFF");
+  std::snprintf(base, sizeof(base), "%.0f", v.base_fps);
+  const ImU32 out_colour = g_extra_enabled && v.problem != nullptr ? c::RED : v.generating ? c::GREEN : c::DIM;
+
+  // Everything is measured first, so the panel fits this frame's numbers and stays on its corner.
+  const auto measure = [&](const char* number, const char* label) {
+    return SegmentText(nullptr, ImVec2(0, 0), big, number, 0) + to_label + Spaced(nullptr, ImVec2(0, 0), text, label, 0);
+  };
+  const float numbers = measure(out, "FG") + gap * 2.f + measure(base, "BASE");
+  const float graph_width = stacked ? std::max(numbers, 190.f * unit) : 190.f * unit, graph_height = stacked ? 36.f * unit : big;
+  const ImVec2 panel = stacked ? ImVec2(graph_width + pad * 2.f, big + pad * 2.8f + graph_height)
+                               : ImVec2(numbers + gap * 2.f + graph_width + pad * 2.f, big + pad * 2.f);
+  const ImVec2 at = OverlayPlace(look, panel, frame_unit);
+  draw->AddRectFilled(at, ImVec2(at.x + panel.x, at.y + panel.y), hsf::ui::WithAlpha(hsf::ui::Darker(c::PANEL, 0.63f), look.opacity * 255 / 100));
+  const float b = 12.f * unit, t = std::max(2.f, 2.5f * unit);
+  draw->AddRectFilled(at, ImVec2(at.x + b, at.y + t), c::BRACKET);
+  draw->AddRectFilled(at, ImVec2(at.x + t, at.y + b), c::BRACKET);
+
+  float x = at.x + pad;
+  const float y = at.y + pad;
+  const auto number = [&](const char* digits, ImU32 colour, const char* label) {
+    x += SegmentText(draw, ImVec2(x, y), big, digits, colour) + to_label;
+    x += Spaced(draw, ImVec2(x, y + big - text), text, label, c::DIM);
+  };
+  const auto divider = [&]() {
+    x += gap;
+    draw->AddLine(ImVec2(x, y), ImVec2(x, y + big), c::LINE, std::max(1.f, unit));
+    x += gap;
+  };
+  number(out, out_colour, "FG");
+  divider();
+  number(base, c::TEXT, "BASE");
+  if (!stacked) divider();
+  const ImVec2 graph = stacked ? ImVec2(at.x + pad, y + big + pad * 0.8f) : ImVec2(x, y);
+  FrameGraph(draw, graph, graph_width, graph_height, 0.f, frames, count, MENU_HISTORY, nullptr, 0, 0.f);
 }
 
 void DrawOverlay(bool advanced) {
@@ -8759,8 +8869,7 @@ void DrawOverlay(bool advanced) {
 
   // The game's frames, as ReShade presents them (every route), and how even they are.
   float frames[MENU_HISTORY];
-  const size_t count = std::min(g_menu_write, MENU_HISTORY);
-  for (size_t i = 0; i < count; ++i) frames[i] = g_menu_ms[(g_menu_write - count + i) % MENU_HISTORY];
+  const size_t count = ReadFrames(frames);
   const PaceVerdict pace = ReadPace(frames, count);
   const float latency = OverlayLatency();
   const uint32_t per_real = v.generating ? FramesInUse() + 1 : 1;
@@ -8784,9 +8893,7 @@ void DrawOverlay(bool advanced) {
   // Placed from its corner with last frame's size too.
   static ImVec2 panel_size[2] = {};
   ImVec2& panel = panel_size[advanced ? 1 : 0];
-  const float off_x = static_cast<float>(look.x) * frame_unit, off_y = static_cast<float>(look.y) * frame_unit;
-  const bool right_side = look.corner == 1 || look.corner == 3, bottom = look.corner >= 2;
-  const ImVec2 at(std::max(right_side ? screen.x - panel.x - off_x : off_x, 0.f), std::max(bottom ? screen.y - panel.y - off_y : off_y, 0.f));
+  const ImVec2 at = OverlayPlace(look, panel, frame_unit);
   ImVec2 end(at.x + panel.x, at.y + panel.y);
   if (panel.x > 0.f) {
     // The simple one see-through by default, as a typical RTSS overlay; the advanced one near solid, for a lot of small text.
@@ -9098,7 +9205,10 @@ void DrawOsd(effect_runtime*) {
   if (g_overlay_mode == 0) return;
   // Nothing measured yet: the first frames.
   if (g_menu_write < 2) return;
-  DrawOverlay(g_overlay_mode == 2);
+  if (g_overlay_mode == 3)
+    DrawMiniOverlay();
+  else
+    DrawOverlay(g_overlay_mode == 2);
 }
 
 // True when this add-on was loaded into HSF's own DLSS-G helper, not a game. A child process of a packaged game (Game Pass) searches the

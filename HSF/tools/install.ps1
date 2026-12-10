@@ -20,7 +20,7 @@ Copy-Item -Force "$PSScriptRoot\..\..\Streamline SDK\bin\x64\*.dll" "$Game\HSF_s
 Copy-Item -Force "$PSScriptRoot\..\build\x64\hsf-dlssg-helper64.exe" "$Game\HSF_streamline"
 $ini = "$Game\HSF.ini"
 if ($FreshIni -or -not (Test-Path $ini)) {
-  [System.IO.File]::WriteAllLines($ini, [string[]]@("[HSF]", "Extra=1", "Motion=auto", "Source=auto", "Overlay=1", "DlssgFrames=$DlssgFrames"))
+  [System.IO.File]::WriteAllLines($ini, [string[]]@("[HSF]", "Extra=1", "Motion=auto", "Source=auto", "Overlay=3", "DlssgFrames=$DlssgFrames"))
   $iniNote = "HSF.ini written (frame generation on, $($DlssgFrames + 1)x)"
 } else {
   $iniNote = "HSF.ini kept as it was"

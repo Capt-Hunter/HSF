@@ -230,7 +230,7 @@ DLSS-G paces its own generated frames.
 
 - The menu is a ReShade overlay window called "HSF". `DockMenuWithReShade` docks it once a run next to ReShade's Home and Add-ons tabs.
 - `DrawPanel` draws it with `ui.cpp`, a hand-drawn look over invisible ImGui items. It has segment-shape digits (which stay sharp at any size), outlined choice boxes, thin bars and one colour per row label.
-- `DrawOsd` draws the SIMPLE and ADVANCED overlays and the D3D11 debug views.
+- `DrawOsd` draws the MINI, SIMPLE and ADVANCED overlays and the D3D11 debug views.
 - The menu works from `ReadMenuView()`, a snapshot of the route, API, rates and problem text.
 - The menu writes `HSF.ini` through `SaveIni` only when something changed.
 

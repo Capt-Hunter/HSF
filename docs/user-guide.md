@@ -126,7 +126,7 @@ Generation keeps running while ReShade's menu is open, and the big number is liv
 | LAUNCHPAD | AUTO / LOW / MEDIUM / HIGH, UNDO | Shown while LaunchPad gives the flow. Sets LaunchPad's Flow Quality (`LaunchPadQuality`). Higher quality costs more GPU time, and the cost grows with resolution. AUTO is the default: HSF tunes LaunchPad by itself, picks the quality from the game's resolution (HIGH up to 1920x1200, MEDIUM up to 3440x1440, LOW above, so LOW at 4K) and picks again if you change resolution. Every pick also moves LaunchPad to the top of the effect order and sets its depth settings to what HSF found (on DirectX 9 only from `HSF.ini`'s depth settings, because a LaunchPad recompile there can freeze a 32-bit game). Each tune recompiles LaunchPad, so AUTO tunes once per setting. It works only through ReShade, as you would by hand, and never changes Marty's file. A box is lit only while LaunchPad is set that way. Hover over a box to see what it does. UNDO puts back what was there before HSF's first tune, and stops AUTO. |
 | REFLEX | OFF / ON / ON+BOOST | NVIDIA Reflex low latency. On the in-game route the game runs its own Reflex, so OFF is crossed out and HSF only adds boost. On DirectX 11 the right side shows the latency measured by the driver. |
 | FPS CAP | bar 30 to 360, a typed number 30 to 1000, OFF, your monitor's Hz | A cap on frames **shown** (real plus generated). With DLSS-G it is Reflex's frame limit. Drag the bar, turn the mouse wheel over it (Shift: 10 at a time), or click the number to type a cap (Enter keeps it, Esc cancels, 0 is OFF). With frame generation on, the line under it shows the rate the game itself runs at, in amber below 30. Without a cap a warning icon and NO CAP SET // A CAP GIVES SMOOTHER FRAME GENERATION pulse. |
-| OVERLAY | OFF / SIMPLE / ADVANCED | The on-screen overlay (see 6). |
+| OVERLAY | OFF / MINI / SIMPLE / ADVANCED | The on-screen overlay (see 6). |
 | FLOW ENGINE | SHADER / NVOF | Who works out the optical flow (`FlowEngine`). SHADER: the effect picked in FLOW FROM. NVOF: NVIDIA Optical Flow, the card's own engine (RTX 20 and newer). SHADER looks better and runs faster; NVOF is a backup. With no flow effect loaded for 10 s, HSF switches to NVOF by itself, and a loaded effect takes over again. While NVOF runs, a yellow box says **NVOF IS A BACKUP ONLY**, with a USE SHADER button. Picking NVOF locks MOTION to FLOW and crosses out FLOW FROM. |
 
 Under MULTIPLIER, an orange box can appear: **5X AND 6X ARE NOT RECOMMENDED WITH FLOW**. It shows on DirectX 12 games that have DLSS when flow runs at 5X or 6X. Flow keeps up at 3x but breaks apart at 6x there. Switch MOTION to DLSS, or stay at 4X or below. It is advice only. DirectX 9, 11 and Vulkan games only have flow (or Luma's data), and they look fine at 6x.
@@ -182,7 +182,7 @@ DLSS features are seen only on DirectX 12 and 11 games that call NVIDIA's DLSS d
 
 ### 5.5 OVERLAY section
 
-Settings for the on-screen overlay: OFF / SIMPLE / ADVANCED (the same setting as the OVERLAY row), SIZE 50 to 200 %, OPACITY 0 to 100 % (the panel behind the text), CORNER, X and Y OFFSET in pixels at 1440p (scaled to your resolution), and RESET THIS OVERLAY. Simple and advanced each keep their own look.
+Settings for the on-screen overlay: OFF / MINI / SIMPLE / ADVANCED (the same setting as the OVERLAY row), LAYOUT (MINI only: LINE or STACKED), SIZE 50 to 200 %, OPACITY 0 to 100 % (the panel behind the text), CORNER, X and Y OFFSET in pixels at 1440p (scaled to your resolution), and RESET THIS OVERLAY. Each overlay keeps its own look.
 
 ### 5.6 KEYBINDS
 
@@ -192,7 +192,7 @@ The in-game hotkeys. Click a key, then press the new one: ESC keeps the old key,
 |---|---|
 | FRAME GEN ON / OFF | Turns frame generation on and off (`FrameGenKey`). None by default. |
 | MULTIPLIER | Cycles the multiplier, 2x up to what this card can do (`MfgKey`, F7). With MFG-Unlocker on RTX 30 or 20, the unlocker sets the multiplier instead. |
-| OVERLAY ON / OFF | Turns the on-screen overlay off, and back to SIMPLE or ADVANCED, whichever it was (`OsdKey`). None by default. |
+| OVERLAY ON / OFF | Turns the on-screen overlay off, and back to the one it was (`OsdKey`). None by default. |
 | OVERLAY CORNER | Moves the overlay on screen to the next corner: top left, top right, bottom right, bottom left (`OsdCornerKey`). None by default. |
 | DEBUG VIEW | DirectX 9, 11 and Vulkan: cycles the debug view (`ViewKey`, F8). |
 
@@ -221,6 +221,7 @@ The menu's and the overlay's colours. PANEL is the panel behind the text (its bo
 
 ## 6. Overlays
 
+- **MINI** (the default): the frames on screen (FG), the game's own frames (BASE) and the frame graph. LINE puts them on one line; STACKED puts the graph under the numbers. While nothing is generated, FG says OFF: grey, or red when HSF has a problem. The menu then says which.
 - **SIMPLE**: a see-through panel in the style of RTSS. It shows FPS out, base FPS, latency (DirectX 11 helper route only), frame time and p99, and a pacing verdict: SMOOTH, UNEVEN (p99 over 1.3x the median) or HITCHING (a frame over 2x the median, in the last 120 frames). It also has an RTSS-style line graph: white frames, red hitches, green latency and the cap as an amber dashed line.
 - **ADVANCED**: a solid panel with generation (mode, route, motion, depth, HUD, MFG-Unlocker), Reflex, FPS cap, latency parts from the driver report, and base frames (frame time, p1/p99, 1% low, hitches, pacing).
 
