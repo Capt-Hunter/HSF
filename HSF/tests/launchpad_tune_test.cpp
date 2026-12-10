@@ -43,6 +43,27 @@ int main() {
   Check(hsf::launchpad::ModeQuality(2, 3840, 2160) == 2, "a picked quality stays at any size");
   Check(hsf::launchpad::ModeQuality(hsf::launchpad::MODE_NONE, 1920, 1080) == -1, "nothing picked: no quality");
 
+  using hsf::launchpad::KeepOn;
+  using Act = KeepOn::Act;
+  KeepOn fresh;
+  Check(fresh.Look(false, 0) == Act::switch_on, "fresh install, LaunchPad off: switched on");
+  Check(fresh.Look(true, 0) == Act::none, "on: nothing to do");
+  Check(fresh.Look(false, 0) == Act::player_off, "on, then off with nothing loaded: the player's choice");
+  Check(fresh.Look(false, 0) == Act::none, "the player's choice is said once");
+  Check(fresh.Look(false, 1) == Act::none, "the player's choice outlives an effect reload");
+  Check(fresh.Look(true, 1) == Act::none && !fresh.player_off, "switched on again by the player: HSF keeps it again");
+  Check(fresh.Look(false, 2) == Act::switch_on, "off after a reload or a new preset: switched on");
+  Check(fresh.Look(false, 2) == Act::none, "did not stick: not tried again for the same load");
+  KeepOn rested;
+  rested.Look(true, 0);
+  rested.Rest();
+  Check(rested.Look(false, 0) == Act::switch_on, "went off while HSF was not looking: switched on");
+
+  Check(hsf::launchpad::FlowEmpty(0.f, 0.f, 0.f, 20), "no difference over 20 pairs: empty");
+  Check(!hsf::launchpad::FlowEmpty(0.f, 0.f, 0.f, 3), "too few pairs: not said");
+  Check(!hsf::launchpad::FlowEmpty(0.05f, 0.3f, 0.1f, 20), "flow that helps: not empty");
+  Check(!hsf::launchpad::FlowEmpty(0.f, 0.1f, 0.1f, 20), "helps as much as it hurts: not empty");
+
   std::printf(g_failed == 0 ? "all passed\n" : "%d FAILED\n", g_failed);
   return g_failed == 0 ? 0 : 1;
 }

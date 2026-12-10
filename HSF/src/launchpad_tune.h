@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace hsf::launchpad {
@@ -34,6 +35,43 @@ inline int ModeQuality(int mode, unsigned width, unsigned height) {
 // ReShade's defaults (ReShade.fxh and Marty's mmx_depth.fxh agree) when a depth setting is not defined anywhere.
 constexpr bool DEFAULT_REVERSED = true;
 constexpr bool DEFAULT_UPSIDE_DOWN = false;
+
+// Keeps LaunchPad on while HSF needs its flow, without fighting the player. A fresh install, another preset or an effect reload can leave it off: HSF
+// switches it on once for each of those (`load` changes with them). Seen on and then off with nothing loaded in between, the player did it, and it
+// stays off until they switch it on again or press the menu's button.
+struct KeepOn {
+  enum class Act { none, switch_on, player_off };
+  bool player_off = false;
+  bool was_on = false;
+  bool tried = false;
+  uint32_t seen_load = ~0u;
+  Act Look(bool on, uint32_t load) {
+    if (load != seen_load) {
+      seen_load = load;
+      was_on = tried = false;
+    }
+    if (on) {
+      was_on = true;
+      player_off = false;
+      return Act::none;
+    }
+    if (player_off) return Act::none;
+    if (was_on) {
+      player_off = true;
+      return Act::player_off;
+    }
+    if (tried) return Act::none;
+    tried = true;
+    return Act::switch_on;
+  }
+  // HSF stopped looking (frame generation off, or the game's DLSS data in use): what happens meanwhile is not the player's word on the flow.
+  void Rest() { was_on = tried = false; }
+};
+
+// True when the flow going in holds no motion at all while the picture moves: over enough moving pairs the score is the same with and without it.
+inline bool FlowEmpty(float gain, float better, float worse, unsigned pairs) {
+  return pairs >= 8 && gain > -0.0005f && gain < 0.0005f && better == 0.f && worse == 0.f;
+}
 
 // One loaded technique, in ReShade's render order.
 struct Technique {

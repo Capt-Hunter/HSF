@@ -2658,6 +2658,70 @@ void PauseFlow(effect_runtime* runtime, bool pause) {
   }
 }
 
+// Direct3D 11: LaunchPad itself, switched on while its flow is wanted. Asking for flow (EnableRequest) does nothing while LaunchPad's own technique is
+// off, as it is on a fresh install: its texture is there but holds zeros, so DLSS-G only blends (Green Hell, Fallout 4). The other routes switch it on
+// where they look for flow and depth (FindFlowAndDepth, FindDepth9).
+hsf::launchpad::KeepOn g_launchpad_keep;
+bool g_flow_empty = false;  // the flow has held no motion for seconds while the picture moved: the menu says so
+
+void SwitchLaunchPadOn(effect_runtime* runtime) {
+  const effect_technique technique = runtime->find_technique("MartysMods_LAUNCHPAD.fx", "MartysMods_Launchpad");
+  if (technique.handle != 0) runtime->set_technique_state(technique, true);
+}
+
+void KeepLaunchPadOn(effect_runtime* runtime) {
+  static ULONGLONG next = 0;
+  static int logged = -1;
+  static std::string preset;
+  static uint32_t load = 0, reload_seen = 0;
+  const bool wanted = g_extra_enabled && g_flow_engine == 0 && g_seen.source == SOURCE_LAUNCHPAD && !g_using_dlss && !g_motion_pick.paused;
+  if (!wanted) return g_launchpad_keep.Rest();
+  const ULONGLONG now = GetTickCount64();
+  if (now < next && reload_seen == g_effect_reloads) return;
+  next = now + 500;
+  char path[MAX_PATH * 2] = {};
+  runtime->get_current_preset_path(path);
+  if (preset != path || reload_seen != g_effect_reloads) {
+    preset = path;
+    reload_seen = g_effect_reloads;
+    ++load;
+  }
+  const effect_technique technique = runtime->find_technique("MartysMods_LAUNCHPAD.fx", "MartysMods_Launchpad");
+  if (technique.handle == 0) return;
+  const bool on = runtime->get_technique_state(technique);
+  if (logged != (on ? 1 : 0)) {
+    logged = on ? 1 : 0;
+    Log(on ? "LaunchPad is on" : "LaunchPad is off");
+  }
+  switch (g_launchpad_keep.Look(on, load)) {
+    case hsf::launchpad::KeepOn::Act::switch_on:
+      runtime->set_technique_state(technique, true);
+      Log("switched on MartysMods_Launchpad (MartysMods_LAUNCHPAD.fx): it was off, and HSF's motion comes from it");
+      break;
+    case hsf::launchpad::KeepOn::Act::player_off:
+      Log("LaunchPad was switched off in ReShade: HSF leaves it off, so DLSS-G gets no motion from it. HSF's menu can switch it on again");
+      break;
+    case hsf::launchpad::KeepOn::Act::none: break;
+  }
+}
+
+// Every route with the score (Direct3D 11, DX9, Vulkan): flow that stays empty while the picture moves, for the menu and the log.
+void WatchEmptyFlow() {
+  static ULONGLONG next = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (now < next) return;
+  next = now + 1000;
+  bool empty = false;
+  if (g_score_enabled && g_extra_enabled && g_flow_engine == 0 && g_seen.source >= 0 && !g_using_dlss && !g_vk_dlss_live && !g_motion_pick.paused) {
+    const hsf::score::Result r = hsf::score::Recent(g_seen.source, 5000);
+    // Nothing to rate (a still picture): what was found last stands.
+    empty = r.valid && !r.thin ? hsf::launchpad::FlowEmpty(r.gain, r.better, r.worse, r.pairs) : g_flow_empty;
+  }
+  if (empty == g_flow_empty) return;
+  g_flow_empty = empty;
+  Log(empty ? "WARNING: the flow is EMPTY while the picture moves: DLSS-G gets no motion and can only blend" : "the flow holds motion again, or is not in use");
+}
+
 // Luma's add-on (named "Luma-<game>.addon" or ".addon64") is loaded in this process: the menu then names the DLSS data Luma's and says what Luma needs.
 // Looked for at most every 600 calls until found, as the module list is not free.
 bool LumaLoaded() {
@@ -4998,6 +5062,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
   device* const dev = runtime->get_device();
   PollIni();
   UpdateStats();
+  WatchEmptyFlow();
   if (rtv.handle == 0) return;
   const resource target = dev->get_resource_from_view(rtv);
   const resource_desc back = dev->get_resource_desc(target);
@@ -5042,6 +5107,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
     Log(g_depth_ab_off ? "A/B: DLSS-G's depth input is now CONSTANT" : "A/B: DLSS-G's depth input is now real");
   }
   Dlss11Motion(runtime, dev);
+  KeepLaunchPadOn(runtime);
   UpdateDepth(runtime, dev, target);
   UpdateCleanFrame(dev, target);
   UpdateHud(dev, target);
@@ -7994,6 +8060,13 @@ void DrawPanel(effect_runtime* runtime) {
       g_flow_engine = 0;
       changed = true;
     }
+  }
+
+  // ---- The flow gives nothing: LaunchPad switched off by hand, or on and still empty.
+  if (g_launchpad_keep.player_off && g_extra_enabled && g_flow_engine == 0 && g_seen.source == SOURCE_LAUNCHPAD && !g_using_dlss) {
+    if (ui::AlertBox("##lpoff", "LAUNCHPAD IS OFF: NO MOTION", "FRAME GENERATION NEEDS IT IN THIS GAME", "TURN IT ON", IM_COL32(255, 220, 0, 255))) SwitchLaunchPadOn(runtime);
+  } else if (g_flow_empty) {
+    ui::AlertBox("##flowempty", "THE MOTION IS EMPTY", "RELOAD RESHADE'S EFFECTS. IF IT STAYS, SEND HSF.LOG", nullptr, IM_COL32(255, 220, 0, 255));
   }
 
   // ---- LaunchPad's flow quality (HSF.ini LaunchPadQuality), only while LaunchPad gives the flow. A click does the whole tune: that quality, LaunchPad
