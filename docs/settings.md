@@ -27,11 +27,12 @@ Older files may still have `Presenter`, `Generated` and `Pacing`. They belonged 
 | `MfgKey` | `118` (F7) | key code, 0 = none | Live | All | Cycles `DlssgFrames` in game. Set in the menu's KEYBINDS section. |
 | `FrameGenKey` | `0` (none) | key code, 0 = none | Live | All | Turns frame generation (`Extra`) on and off in game. Set in KEYBINDS. |
 | `OsdKey` | `0` (none) | key code, 0 = none | Live | All | Turns the on-screen overlay off, and back to the look it had (`Overlay` 1 or 2). Set in KEYBINDS. |
-| `OsdCornerKey` | `0` (none) | key code, 0 = none | Live | All | Moves the overlay on screen to the next corner, clockwise. Simple and advanced each keep their own corner. Set in KEYBINDS. |
-| `Overlay` | `1` | 0 off, 1 simple, 2 advanced | Live | All | The on-screen overlay. |
+| `OsdCornerKey` | `0` (none) | key code, 0 = none | Live | All | Moves the overlay on screen to the next corner, clockwise. Each overlay keeps its own corner. Set in KEYBINDS. |
+| `Overlay` | `3` | 0 off, 1 simple, 2 advanced, 3 mini | Live | All | The on-screen overlay. |
 | `UiPanel` | `141C17` | RRGGBB in hex | Live | All | The menu's and overlay's panel colour; its border and lines follow it. Set in the menu's COLOURS section. |
 | `UiAccent` | `FF6E28` | RRGGBB in hex | Live | All | The corner mark's colour. Set in COLOURS. |
-| `OverlaySimple`, `OverlayAdvanced` | `100,59,0,28,28` and `100,96,0,28,28` | size %, opacity %, corner (0 top left, 1 top right, 2 bottom left, 3 bottom right), x, y | Live | All | Each overlay's look. The offsets are pixels at 1440 lines, scaled to the frame. |
+| `OverlayMiniLayout` | `0` | 0 line, 1 stacked | Live | All | Where the mini overlay has its frame graph: right of the numbers, or under them. |
+| `OverlaySimple`, `OverlayAdvanced`, `OverlayMini` | `100,59,0,28,28`, `100,96,0,28,28` and `100,59,0,28,28` | size %, opacity %, corner (0 top left, 1 top right, 2 bottom left, 3 bottom right), x, y | Live | All | Each overlay's look. The offsets are pixels at 1440 lines, scaled to the frame. |
 | `GameFgWarningOk` | `0` | 0, 1 | HSF writes | D3D12-G | 1 after you pressed OK on "THIS GAME HAS ITS OWN FRAME GENERATION". |
 | `VkOverlayWindow` | `1` | 0, 1 | Start | Vulkan | DLSS-G shows its frames in a click-through window of its own over the game. 0 puts them in a child window of the game's window, as before, which made the mouse choppy with the pointer inside the window. |
 | `OverlayWindow` | `1` | 0, 1 | Start | D3D11, DX9 | The same click-through window on the D3D11 and DX9 routes. While ReShade's menu is open with MFG-Unlocker loaded, the window docks into the game's window, so the unlocker's menu opens and can be clicked. 0 puts the frames in a child window of the game's window, as before, which lost mouse moves with the pointer inside the window. |
@@ -135,7 +136,7 @@ DirectX 11 or DirectX 9 game, 4x, LaunchPad:
 Extra=1
 DlssgFrames=3
 Source=launchpad
-Overlay=1
+Overlay=3
 ```
 
 DirectX 12 game without Streamline (what HSF writes by itself, plus your choices):
