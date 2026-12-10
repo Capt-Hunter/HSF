@@ -26,7 +26,7 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 
 ## New in 0.10
 
-- **XeMFG, a second frame generation engine (EXPERIMENTAL).** Intel's XeSS frame generation makes the frames inside DLSS-G, and DLSS-G still presents, paces and runs Reflex. It works on every route, 2x to 6x. Pick it in the new FG ENGINE row and restart the game. Intel's files now ship in the zip, in `HSF_streamline`. 3x to 6x also need MFG-Unlocker or MFGAdaUnlock's RenoDX add-on.
+- **XeMFG, a second frame generation engine (EXPERIMENTAL).** Intel's XeSS frame generation makes the frames inside DLSS-G, and DLSS-G still presents, paces and runs Reflex. It works on every route, 2x to 6x. Pick it in the new FG ENGINE row and restart the game. Intel's files now ship in the zip, in `HSF_streamline`. In 0.10, 3x to 6x also need MFG-Unlocker or MFGAdaUnlock's RenoDX add-on; the next version sets them up itself.
 - **ReLimiter support.** HSF works with [ReLimiter](https://github.com/RankFTW/ReLimiter) on every route, the helper route included. ReLimiter sees the generated frames and paces them.
 - **REFramework support.** Games with REFramework no longer hang on a black screen at start. Use a current REFramework nightly.
 - **MFG-Unlocker warning on RTX 20 and 30.** When it is missing or not loaded, the menu, the overlay and the DLSS finder say so in red and tell you what to do.
@@ -45,7 +45,7 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 
 ## What you need
 
-- An NVIDIA RTX GPU and a current driver. RTX 50 cards get up to 6x. On older RTX cards, MFG-Unlocker (installed separately; HSF never ships it) can add more. In DirectX 12 games it loads only when named `version.dll`.
+- An NVIDIA RTX GPU and a current driver. RTX 50 cards get up to 6x. RTX 40 cards get 3x to 6x from HSF itself (EXPERIMENTAL). On RTX 20 and 30, MFG-Unlocker (installed separately; HSF never ships it) adds frame generation. In DirectX 12 games it loads only when named `version.dll`.
 - ReShade 6.8 with **full add-on support** (DirectX 9 needs 6.5 or newer).
 - For games without DLSS: a flow source, iMMERSE LaunchPad or LumeniteFX Kernel (with its `include` folder). Download it yourself from its official page.
 - A single-player game. **Never use HSF in games with online anti-cheat.**
@@ -149,8 +149,8 @@ Pull requests and bug reports are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md
 - kibblerz and [DLSS5 ReShade AIO](https://github.com/kibblerz/DLSS5-Reshade-AIO) (Apache-2.0): the NVIDIA Optical Flow motion source is ported from it.
 - BarbatosAWLS and [AeonSR](https://github.com/BarbatosAWLS/AeonSR) (MIT): the Vulkan route presents from a window of its own, as AeonSR does.
 - Pumbo (Filoppi) and [Luma](https://github.com/Filoppi/Luma-Framework): HSF reads the motion and depth Luma mods hand to DLSS. No Luma code is used.
-- ImDreamt and MFGAdaUnlock-RenoDx (MIT): XeMFG's hook, generator and 3x to 6x model set-up are ported from it.
-- dashdogy and MFG-Unlocker (MIT): the 3x to 6x model set-up XeMFG uses started there.
+- ImDreamt and MFGAdaUnlock-RenoDx (MIT): XeMFG's hook, generator and 3x to 6x model set-up are ported from it, and so is the RTX 40 unlock.
+- dashdogy and MFG-Unlocker (MIT): the 3x to 6x model set-up XeMFG uses started there, and so did the motion fix of the RTX 40 unlock.
 - RankFTW and [RHI](https://github.com/RankFTW/RHI), for bringing HSF to RHI's players.
 - [ghostinthecamera](https://github.com/ghostinthecamera/GITC-Uplift), for all of the help along the way.
 - A special thanks to [RankFTW](https://github.com/RankFTW), who helped a great deal: testing, finding bugs, the bring-in route fixes, and bringing HSF to RHI. HSF is much better for it.

@@ -87,9 +87,24 @@ EXPERIMENTAL, picked with `FgEngine=xemfg` and read once at start. Intel's XeSS 
 
 With XeMFG enabled, HSF subscribes to DLL loads before its first snapshot. A background worker identifies generator copies, including the NVIDIA App override. The frame loop accepts confirmed copies. While the set of loaded DLLs stays unchanged, there are no additional snapshots. If Windows declines load notifications, HSF polls in the background.
 
-Intel's own model makes 2x. `xmx_model.cpp` sets up the multi-frame model (3x to 6x) inside `libxess_fg.dll` before XeFG's first context, at fixed addresses that are checked byte for byte first. Its 54 shader programs are derived from Intel's, so HSF never ships them: it reads them, without loading any code, from the player's own MFGAdaUnlock RenoDX add-on or MFG-Unlocker 1.7.1 or newer (which packs them with LZMA, hence `lzma_dec.cpp`), and matches each by SHA-256. A model another mod already set up is used as it is.
+Intel's own model makes 2x. `xmx_model.cpp` sets up the multi-frame model (3x to 6x) inside `libxess_fg.dll` before XeFG's first context, at fixed addresses that are checked byte for byte first. It needs 54 shader programs. HSF makes 46 of them while the game runs: it asks Intel's own decoder for the program each one differs from, applies a short list of changes in memory (`xmx_programs.inc`) and checks the result by SHA-256. The other eight are HSF's own (`shaders/xemfg.hlsl`, compiled into `xmx_shaders.inc` by `tools/build_xmx_shaders.py`). Intel's DLL on disk is never changed, and none of Intel's programs, changed or not, is in HSF's files. If that fails, or with `XemfgOwnPrograms=0`, HSF reads the programs, without loading any code, from the player's own MFGAdaUnlock RenoDX add-on or MFG-Unlocker 1.7.1 or newer (which packs them with LZMA, hence `lzma_dec.cpp`). A model another mod already set up is used as it is.
+
+While XeMFG runs, HSF asks DLSS-G only for as many frames as the model makes (`FramesToAsk` in `xmx.h`). With Intel's own 2x model that is one, whatever the menu says, so no frame is repeated and the FPS cap counts right. The log's 5-second line also gives XeFG's GPU time for each generated frame.
 
 Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT), whose model set-up came from dashdogy's MFG-Unlocker (MIT). HSF uses its own hook patcher (`hook_patch.cpp`) in place of Detours.
+
+### 3.4b The built-in MFG unlock (RTX 40)
+
+EXPERIMENTAL (`MfgUnlock=1`). NVIDIA's generator file gives more than 2x only to an RTX 50. `mfg_unlock.cpp` changes the copy in memory, never the file on disk, whose signature NGX checks as it loads:
+
+- **The checks.** Each compare of the card's architecture number with the RTX 50's (0x1b0) becomes a compare with the RTX 40's (0x190). Only known sets of compares are used: two in 310.6 and newer, three in 310.5, four in 310.3.
+- **The motion program.** The RTX 40 version of one GPU program mixes the two real frames with a fixed 0.5, so every generated frame above 2x would be the same halfway picture. HSF rewrites its text to use each frame's own time and drops the ready-made versions behind it, so the driver compiles the new text. A file whose program HSF does not know stays at 2x, unless XeMFG makes the frames.
+
+NGX asks the file what the card can do right after loading it, so the work is done from Windows' DLL load notification, before any of the file's code runs. It runs in the game and in the helper. Nothing happens on an RTX 50, 30 or 20.
+
+`PretendRtx40` tests this on an RTX 50. DLSS-G then runs NVIDIA's RTX 40 code, in the version the driver compiles, because an RTX 50 cannot run the ready-made one. `6` rebuilds it as RTX 30 code.
+
+Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT). The motion fix is dashdogy's (RTX40MFG-Unlock, MIT).
 
 ### 3.5 Alongside ReLimiter
 

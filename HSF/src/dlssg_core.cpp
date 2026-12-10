@@ -2,6 +2,7 @@
 
 #include "dlssg_core.h"
 #include "hsf_log.h"
+#include "mfg_unlock.h"
 #include "xmx.h"
 
 #include <sl_consts.h>
@@ -1037,6 +1038,7 @@ void Run(Presenter& p, Host& host) {
     }
     // Accept newly discovered generator copies on the helper's frame thread.
     hsf::xmx::Poll();
+    hsf::unlock::Poll();
     FrameInputs in = host.Inputs(id);
     // No flow effect, NVOF on: NVOF makes the flow alone, in a texture of HSF's choosing. Once DLSS-G's inputs exist they set the size, as for an effect's flow.
     const bool nvof_alone = in.motion == nullptr && in.nvof;

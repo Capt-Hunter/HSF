@@ -35,6 +35,7 @@
 #include "sl_bring.h"
 #include "fp16_swap.h"
 #include "hook_patch.h"
+#include "mfg_unlock.h"
 #include "ngx_input.h"
 #include "frame_checks.h"
 #include "sl_game.h"
@@ -148,7 +149,12 @@ resource g_motion_vk = {0};
 resource g_depth_vk = {0};
 // What one motion vector texel is in UV, for DLSS-G, from this frame towards the previous one (Streamline's mvecScale; 0 = unknown).
 float g_dlssg_motion_scale[2] = {};
-uint32_t g_dlssg_frames = 1;  // HSF.ini DlssgFrames: generated per real frame (1 = 2x)
+uint32_t g_dlssg_frames = 1;  // HSF.ini DlssgFrames: generated per real frame (1 = 2x), as the player picked it
+// What DLSS-G is really asked for: the player's number, held to what XeMFG can make while XeMFG runs (with Intel's own 2x model only one:
+// the rest would repeat it, and an FPS cap would count them). Everything but the menu's own row uses this one.
+uint32_t FramesInUse();
+// MfgKey: the next multiplier, back to 2x after the most that can be used here. dlssg_most: what DLSS-G says it can make.
+uint32_t NextFrames(uint32_t dlssg_most);
 // Direct3D 12: where DLSS-G's motion comes from. 0 auto: the game's own DLSS vectors and depth whenever they come, else optical; 1 always optical, HSF's flow and depth;
 // 2 the game's DLSS data only. HSF.ini MotionFrom=auto|optical|game, and HSF's panel, which changes it in play. The menu shows them as AUTO / DLSS / FLOW.
 int g_motion_from = 0;
@@ -815,7 +821,7 @@ constexpr size_t FRAME_HISTORY = 300;
 uint32_t CapWithoutReflex() {
   const uint32_t cap = CapInForce();
   if (g_reflex_sleep || cap == 0) return 0;
-  uint32_t generated = g_extra_enabled ? std::max(g_dlssg_frames, 1u) : 0;
+  uint32_t generated = g_extra_enabled ? FramesInUse() : 0;
   if (g_dlssg_stats.max_frames != 0) generated = std::min(generated, g_dlssg_stats.max_frames);
   return std::max(cap / (generated + 1), 1u);
 }
@@ -1021,7 +1027,7 @@ void UpdateStats() {
     std::snprintf(text, sizeof(text), "game presents %.1f/s; DLSS-G presenter: real %.1f/s, shown %.1f/s (x%.2f, %u generated per real set), "
                   "generating %s, skipped %u, paced %u (%.1f ms each), waited at the frame start %u (%.1f ms each), copies %.2f ms on the GPU, status 0x%x; Reflex %s, game thread slept %.2f ms/frame, FPS cap %u; latency: HSF timer %.1f ms "
                   "(worst %.1f), Reflex report %.1f ms over %u frames%s%s", g_stats.game_fps, d.real_fps,
-                  d.shown_fps, d.real_fps > 0 ? d.shown_fps / d.real_fps : 0.f, g_dlssg_frames, d.generating ? "yes" : "no", d.skipped, d.paced, d.paced_ms, d.early, d.early_ms, d.copy_ms, d.status,
+                  d.shown_fps, d.real_fps > 0 ? d.shown_fps / d.real_fps : 0.f, FramesInUse(), d.generating ? "yes" : "no", d.skipped, d.paced, d.paced_ms, d.early, d.early_ms, d.copy_ms, d.status,
                   d.reflex_game_paced ? "on the game's frame" : "not pacing", d.reflex_sleep_ms, g_fps_cap, d.latency_ms, d.latency_max_ms,
                   d.report_total_ms, d.report_frames, d.note[0] != '\0' ? "; " : "", d.note);
     Log(text);
@@ -1259,6 +1265,7 @@ void OnPresentColorSpace(command_queue*, swapchain* swap, const rect*, const rec
 #ifdef HSF_SL_GAME
   // Accept newly discovered XeFG generator copies on the frame thread.
   hsf::xmx::Poll();
+  hsf::unlock::Poll();
 #endif
   if (swap == nullptr) return;
   uint32_t space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -2694,7 +2701,18 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
   ID3D11Texture2D* fitted = nullptr;
   if (use) {
     const float to_pixels[2] = {f.to_pixels[0], f.to_pixels[1]};
-    fitted = hsf::depth::FitMotion(native, f.motion, f.x, f.y, f.width, f.height, to_pixels, out_width, out_height);
+    // The game's DLSS depth goes through HSF's depth copy, which finds (or HSF.ini says) whether it is upside down and turns it right way up. Its vectors are drawn
+    // the same way, so they are turned with it. Unity on D3D (Arknights: Endfield, GitHub issue 11) draws both flipped; before 0.10.3 the depth was turned
+    // and the vectors were not, so DLSS-G got motion upside down.
+    const hsf::depth::Status depth_now = hsf::depth::Current();
+    const bool flip = depth_now.source && depth_now.upside_down;
+    static bool s_flip_said = false;
+    if (flip != s_flip_said) {
+      s_flip_said = flip;
+      Log(flip ? "the game's DLSS data is upside down (as its depth): its vectors are turned right way up for DLSS-G"
+               : "the game's DLSS data is upright: its vectors go to DLSS-G as they are");
+    }
+    fitted = hsf::depth::FitMotion(native, f.motion, f.x, f.y, f.width, f.height, to_pixels, out_width, out_height, false, flip);
     use = fitted != nullptr;
   }
   if (use && !full) {
@@ -3051,7 +3069,7 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
 
 void BringFrame(effect_runtime* runtime, device* dev, resource target) {
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
-    g_dlssg_frames = g_dlssg_frames >= std::max(hsf::slbring::GetStats().max_frames, 1u) ? 1 : g_dlssg_frames + 1;
+    g_dlssg_frames = NextFrames(hsf::slbring::GetStats().max_frames);
     SaveIni();
   }
   HandleToggleKeys(runtime);
@@ -3096,7 +3114,7 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target) {
     feed.back_buffer = reinterpret_cast<ID3D12Resource*>(target.handle);
     feed.back_buffer_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     feed.on = FgNow();
-    feed.frames = g_dlssg_frames;
+    feed.frames = FramesInUse();
     feed.view = static_cast<unsigned>(g_bring_view);
     feed.colour_space = GameColorSpace();
     hsf::slbring::Frame(feed);
@@ -3836,11 +3854,11 @@ void Dx9Frame(effect_runtime* runtime, device* dev) {
   g_depth_inverted = g_depth_inverted_setting >= 0 ? g_depth_inverted_setting != 0 : g_d9.inverted;
   UpdateDlssgMotionScale();
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
-    g_dlssg_frames = g_dlssg_frames >= std::max(g_dlssg_stats.max_frames, 1u) ? 1 : g_dlssg_frames + 1;
+    g_dlssg_frames = NextFrames(g_dlssg_stats.max_frames);
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(FgNow(), g_dlssg_frames);
+  hsf::dlssg::SetOptions(FgNow(), FramesInUse());
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
@@ -4219,11 +4237,11 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target) {
     g_score_view = static_cast<hsf::score::View>((static_cast<int>(g_score_view) + 1) % hsf::score::VIEW_COUNT);
   UpdateDlssgMotionScale();
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
-    g_dlssg_frames = g_dlssg_frames >= std::max(g_dlssg_stats.max_frames, 1u) ? 1 : g_dlssg_frames + 1;
+    g_dlssg_frames = NextFrames(g_dlssg_stats.max_frames);
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(FgNow(), g_dlssg_frames);
+  hsf::dlssg::SetOptions(FgNow(), FramesInUse());
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
@@ -5032,11 +5050,11 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
   UpdateDlssgMotionScale();
   // MfgKey cycles 2x, 3x ... up to what DLSS-G says this machine can do, then back to 2x (saved to HSF.ini like a panel change).
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
-    g_dlssg_frames = g_dlssg_frames >= std::max(g_dlssg_stats.max_frames, 1u) ? 1 : g_dlssg_frames + 1;
+    g_dlssg_frames = NextFrames(g_dlssg_stats.max_frames);
     SaveIni();
   }
   HandleToggleKeys(runtime);
-  hsf::dlssg::SetOptions(FgNow(), g_dlssg_frames);
+  hsf::dlssg::SetOptions(FgNow(), FramesInUse());
   hsf::dlssg::SetMenuOpen(g_menu_open);
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
@@ -5069,11 +5087,14 @@ void RunSlChecks(effect_runtime* runtime) {
 
 // Every frame: ReShade's effect events do not fire in a game with no effects loaded, as Shadows showed.
 void OnReshadePresent(effect_runtime* runtime) {
+  // Every route, every frame: a safe-try mark clears after 30 s of play. Before 0.10.3 only the NGX paths ticked it, so a mark set elsewhere (XeMFG's hook on the
+  // bring-in route) stayed until a normal unload, and a game that ends without one (killed, or its own TerminateProcess) turned that way off for good.
+  hsf::safetry::Tick();
   if (g_sl_drive && D3d12Run()) {
     PollIni();
     // MfgKey cycles 2x, 3x ... up to what DLSS-G says this machine can do, then back to 2x (saved to HSF.ini like a panel change).
     if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
-      g_dlssg_frames = g_dlssg_frames >= std::max(hsf::slgame::GetStats().max_frames, 1u) ? 1 : g_dlssg_frames + 1;
+      g_dlssg_frames = NextFrames(hsf::slgame::GetStats().max_frames);
       SaveIni();
     }
     HandleToggleKeys(runtime);
@@ -5085,7 +5106,7 @@ void OnReshadePresent(effect_runtime* runtime) {
     hsf::slgame::SetCutCheck(g_sl_cut_check);
     hsf::slgame::SetQuickOff(g_sl_quick_off);
     hsf::slgame::SetScoreGuard(g_sl_score_guard);
-    hsf::slgame::SetGeneration(FgNow(), g_dlssg_frames);
+    hsf::slgame::SetGeneration(FgNow(), FramesInUse());
     // Generation off while another program's window is in front, and for FOCUS_BACK_MS after the game's comes back: Crimson Desert drops its device when its window gets focus
     // back with frame generation on. Nobody looks at a game behind another window, so this costs nothing anywhere else.
     {
@@ -5640,7 +5661,8 @@ const OldStreamline& OldStreamlineNow(uint32_t max_frames, const OlderCardMod& o
   old = OldStreamline{};
 #ifdef HSF_SL_GAME
   const char* const gpu = GpuName();
-  const bool card_mfg = std::strstr(gpu, "RTX 50") != nullptr || std::strstr(gpu, "BLACKWELL") != nullptr || (older.live && older.family == 1 && older.safe_max > 2);
+  const bool card_mfg = std::strstr(gpu, "RTX 50") != nullptr || std::strstr(gpu, "BLACKWELL") != nullptr || (older.live && older.family == 1 && older.safe_max > 2) ||
+                        hsf::unlock::Snapshot().wanted;
   hsf::slgame::Interposer copy;
   if (max_frames != 1 || !card_mfg || !D3d12Run() || !hsf::slgame::GameCopy(&copy)) return old;
   const uint32_t limit = hsf::slgame::MultiplierLimit(copy.version);
@@ -5694,7 +5716,7 @@ void DrawDetails(effect_runtime* runtime) {
   if (g_sl_bring && D3d12Run()) {
     const hsf::slbring::Stats stats = hsf::slbring::GetStats();
     ImGui::Text("Streamline brought in by HSF: %s", stats.swap_chains != 0 ? "running" : "no swap chain yet");
-    ImGui::Text("DLSS-G %s, asked for %ux, really showing %ux. Status 0x%x, up to %ux", stats.generating ? "generating" : "not generating", g_dlssg_frames + 1, stats.shown_per_real, stats.status, stats.max_frames + 1);
+    ImGui::Text("DLSS-G %s, asked for %ux, really showing %ux. Status 0x%x, up to %ux", stats.generating ? "generating" : "not generating", FramesInUse() + 1, stats.shown_per_real, stats.status, stats.max_frames + 1);
     DrawD3d12Controls(stats.max_frames, g_bring_using_game ? "the game's own DLSS vectors and depth" : MotionFrom() != 1 ? "optical (this game sends no DLSS data now)" : "optical", true);
     DrawLaunchPadTune(runtime);
     DrawOlderCardMod();
@@ -6843,7 +6865,7 @@ void DrawModStack(const MenuView& now, const StackScan& scan) {
   if (!g_extra_enabled) ui::StackRow("HSF", c::TEXT, "FRAME GEN OFF", c::DIM);
   else if (now.generating) {
     char status[48];
-    std::snprintf(status, sizeof(status), "GENERATING %uX", g_dlssg_frames + 1);
+    std::snprintf(status, sizeof(status), "GENERATING %uX", FramesInUse() + 1);
     ui::StackRow("HSF", c::TEXT, status, c::GREEN);
   } else if (now.problem != nullptr) ui::StackRow("HSF", c::TEXT, "PROBLEM", c::RED);
   else ui::StackRow("HSF", c::TEXT, "WAITING", c::AMBER);
@@ -7078,7 +7100,7 @@ void OnReserveFrame(effect_runtime*) {
   in.generating = g_extra_enabled && v.generating;
   in.hold = g_menu_open;
   in.out_fps = v.out_fps;
-  in.multiplier = g_dlssg_frames + 1;  // the player's setting: a ratio of measured rates jitters, and each change starts the reserve again
+  in.multiplier = FramesInUse() + 1;  // what is asked for: a ratio of measured rates jitters, and each change starts the reserve again
   in.user_cap = g_fps_cap;
   in.on = g_gpu_reserve;
   const bool was_full = g_reserve.Full();
@@ -7413,6 +7435,7 @@ void DrawSafeTry() {
   const auto applies = [&](const char* path) {
     if (std::strcmp(path, "H3_decoder") == 0) return true;
 #ifdef HSF_SL_GAME
+    if (std::strcmp(path, "H4_unaligned") == 0) return hsf::xmx::Snapshot().wanted;
     if (std::strcmp(path, "H2_load_notify") == 0) return g_sl_game && g_native9 == nullptr;
     return s_game_sl;
 #else
@@ -7622,6 +7645,13 @@ hsf::xmx::Status XmxNow() {
 #endif
 }
 
+uint32_t FramesInUse() { return FgEngine().running ? hsf::xmx::FramesToAsk(g_dlssg_frames, XmxNow()) : g_dlssg_frames; }
+
+uint32_t NextFrames(uint32_t dlssg_most) {
+  const uint32_t most = FgEngine().running ? hsf::xmx::FramesToAsk(std::max(dlssg_most, 1u), XmxNow()) : dlssg_most;
+  return g_dlssg_frames >= std::max(most, 1u) ? 1 : g_dlssg_frames + 1;
+}
+
 // `text` cut to `limit` characters with "..." for one menu line; a path keeps only its file name.
 std::string MenuShort(const char* text, size_t limit, bool file_name = false) {
   std::string s = text;
@@ -7654,7 +7684,7 @@ std::string FgEngineReport(const FgEngineState& engine, const hsf::xmx::Status& 
   text += "\nIntel files: found (libxess_fg.dll 1.3.1.78, libxell.dll).";
   if (!xmx.published) text += "\n3x to 6x: looked for when the first frame is generated.";
   else if (xmx.max_frames > 1) text += std::string("\n3x to ") + std::to_string(xmx.max_frames + 1) + "x: programs from " + xmx.model + ".";
-  else text += std::string("\n2x only: ") + xmx.model + ".\nFor 3x to 6x add MFG-Unlocker or the RenoDX MFG unlock add-on.";
+  else text += std::string("\n2x only: ") + xmx.model + ".\nHSF makes 3x to 6x itself. When it cannot, MFG-Unlocker or the RenoDX MFG unlock add-on in the game's folder helps.";
   if (xmx.failure[0] != '\0') text += std::string(xmx.hooked == 0 ? "\nNot running, plain DLSS-G: " : "\nStopped: ") + xmx.failure + ".";
   else if (xmx.generating) text += "\nGenerating frames.";
   else text += "\nNo frames generated yet.";
@@ -7666,7 +7696,7 @@ std::string FgEngineProblem(const FgEngineState& engine, const hsf::xmx::Status&
   if (!engine.running || engine.pick != 1) return {};
   if (!xmx.preflight) return "INTEL FILES: " + MenuShort(xmx.failure[0] != '\0' ? xmx.failure : "not checked yet", 60);
   if (xmx.failure[0] != '\0') return (xmx.hooked == 0 ? "PLAIN DLSS-G: " : "STOPPED: ") + MenuShort(xmx.failure, 60);
-  if (xmx.published && xmx.max_frames == 1) return "2X ONLY: NO MFG-UNLOCKER OR RENODX MFG UNLOCK ADD-ON FOUND";
+  if (xmx.published && xmx.max_frames == 1) return "2X ONLY: " + MenuShort(xmx.model, 60);
   return {};
 }
 
@@ -7799,13 +7829,15 @@ void DrawPanel(effect_runtime* runtime) {
       for (int i = 0; i < 5; ++i)
         if (static_cast<uint32_t>(i) + 1 > now.max_frames) above |= 1u << i;
     // XeMFG running on Intel's own 2x model: 3X and up would only show the real frame again.
-    if (engine.running && xmx.hooked > 0 && xmx.published && xmx.max_frames == 1) above |= 0x1Eu;
+    const bool xemfg_2x = engine.running && hsf::xmx::FramesToAsk(5, xmx) == 1;
+    if (xemfg_2x) above |= 0x1Eu;
     // The game's own Streamline too old for MFG: the crossed-out boxes say why.
     const OldStreamline& old_sl = OldStreamlineNow(now.max_frames, older);
     const char* tips[5] = {};
     for (int i = 0; old_sl.show && i < 5; ++i)
       if (above & (1u << i)) tips[i] = old_sl.tip;
-    if (ui::Choice("##mult", MODES, 5, &mode, above, old_sl.show ? tips : nullptr)) {
+    for (int i = 1; xemfg_2x && i < 5; ++i) tips[i] = "XeMFG makes 2x only in this run: hover FG ENGINE to see why.\nFrames are made and capped at 2x, whatever is picked here.";
+    if (ui::Choice("##mult", MODES, 5, &mode, above, old_sl.show || xemfg_2x ? tips : nullptr)) {
       g_dlssg_frames = static_cast<uint32_t>(mode) + 1;
       changed = true;
     }
@@ -8130,7 +8162,7 @@ void DrawPanel(effect_runtime* runtime) {
   } else {
     // What the cap leaves the game itself, with frame generation on: the cap counts generated frames too, so a low cap at a high multiplier
     // starves the game. Amber below 30.
-    const uint32_t multiplier = !g_extra_enabled ? 1u : mod_sets_multiplier ? (older.fg_on ? older.applied : 1u) : g_dlssg_frames + 1;
+    const uint32_t multiplier = !g_extra_enabled ? 1u : mod_sets_multiplier ? (older.fg_on ? older.applied : 1u) : FramesInUse() + 1;
     if (multiplier > 1) {
       const uint32_t game = g_fps_cap / multiplier;
       char text[96];
@@ -8238,14 +8270,14 @@ void DrawPanel(effect_runtime* runtime) {
       if (ImGui::IsItemHovered()) ImGui::SetTooltip("Whether frames reach DLSS-G on the GPU (D3D9Ex, almost no cost)\nor through CPU copies, in this launch.\n\nThe switch is in CRASH PROTECTION below (DX9 9EX).");
     }
     // A game that chose windowed mode keeps its window unless the player asks for borderless fullscreen here (saved per game, live both ways;
-    // WINDOWED puts back the game's own style and size).
+    // GAME'S OWN puts back the game's own style and size; renamed from WINDOWED, which players in borderless read as the wrong mode).
     ui::SettingLabel("WINDOW");
     if (g_borderless_window != nullptr && g_borderless) {
       ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + (ImGui::GetFrameHeight() - ImGui::GetFontSize() * 0.8f) * 0.5f));
       ui::Caps("BORDERLESS FULLSCREEN (THE GAME ASKED FOR FULLSCREEN)", c::GREEN, 0.8f);
     } else {
-      static const char* const WINDOW_BOXES[] = {"WINDOWED", "BORDERLESS"};
-      static const char* const WINDOW_TIPS[] = {"The game's own window, as the game made it.",
+      static const char* const WINDOW_BOXES[] = {"GAME'S OWN", "BORDERLESS"};
+      static const char* const WINDOW_TIPS[] = {"The game's own window, as the game made it\n(windowed, borderless or fullscreen: whatever the game chose).",
                                                 "Borderless fullscreen over the game's monitor, live, no restart.\nFor games running in a window. Some games crash when their window changes size."};
       int box = g_force_borderless ? 1 : 0;
       if (ui::Choice("##winmode", WINDOW_BOXES, 2, &box, 0, WINDOW_TIPS)) SetForceBorderless(box == 1);
@@ -8658,7 +8690,7 @@ void DrawOverlay(bool advanced) {
   for (size_t i = 0; i < count; ++i) frames[i] = g_menu_ms[(g_menu_write - count + i) % MENU_HISTORY];
   const PaceVerdict pace = ReadPace(frames, count);
   const float latency = OverlayLatency();
-  const uint32_t per_real = v.generating ? g_dlssg_frames + 1 : 1;
+  const uint32_t per_real = v.generating ? FramesInUse() + 1 : 1;
   const float target_ms = g_fps_cap != 0 ? 1000.f * static_cast<float>(per_real) / static_cast<float>(g_fps_cap) : 0.f;
 
   const char* tag = "WAITING";
@@ -8837,7 +8869,8 @@ void DrawOverlay(bool advanced) {
     // XeMFG took its 3x-6x programs from MFG-Unlocker's file (not from the RenoDX unlock add-on).
     std::string model_lower = xmx.model;
     for (char& ch : model_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    const bool xmx_uses_mod = fg_engine.running && xmx.hooked > 0 && xmx.published && xmx.max_frames > 1 && model_lower.find("renodx") == std::string::npos;
+    const bool xmx_uses_mod = fg_engine.running && xmx.hooked > 0 && xmx.published && xmx.max_frames > 1 && model_lower.find("renodx") == std::string::npos &&
+                              model_lower.rfind("hsf itself", 0) != 0;
     if (older.live && older.family != 5) {
       if (older.safe_max != 0) std::snprintf(value, sizeof(value), "UP TO %uX", older.safe_max);
       else std::snprintf(value, sizeof(value), "LOADED");
@@ -8845,6 +8878,11 @@ void DrawOverlay(bool advanced) {
     } else if (older.live || xmx_uses_mod) {
       // RTX 50 has MFG of its own, so MFG-Unlocker unlocks nothing there; it is loaded all the same, and XeMFG may run on its programs.
       line(x, w, y1, "MFG-UNLOCKER", c::DIM, xmx_uses_mod ? "LOADED // XEMFG 3X-6X" : "LOADED // NOT NEEDED ON RTX 50", c::TEXT);
+#ifdef HSF_SL_GAME
+    } else if (hsf::unlock::Snapshot().wanted) {
+      // HSF's own unlock (mfg_unlock.h), in this process or the helper: what DLSS-G offers says whether it took.
+      line(x, w, y1, "MFG UNLOCK", c::DIM, v.max_frames > 1 ? "BUILT IN" : "BUILT IN // 2X SO FAR", v.max_frames > 1 ? c::TEXT : c::AMBER);
+#endif
     } else {
       line(x, w, y1, "MFG-UNLOCKER", c::DIM, "NOT IN USE", c::DIM);
     }
@@ -9139,6 +9177,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         std::wstring folder = g_ini_path;
         folder.resize(folder.find_last_of(L'\\'));
         hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(), &Log);
+        // Before anything loads DLSS-G: an RTX 40 gets 3x to 6x (mfg_unlock.h).
+        hsf::unlock::Start(g_ini_path, hsf::xmx::WantedFromIni(g_ini_path), &Log);
       }
 #endif
       {
@@ -9221,6 +9261,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
       }
 #ifdef HSF_SL_GAME
       hsf::xmx::StopDiscovery();
+      hsf::unlock::Stop();
       if (g_sl_game) hsf::slgame::Stop(reserved != nullptr);
       if ((g_sl_bring && g_ngx_input) || g_sl_ngx) hsf::ngx::Stop(reserved != nullptr);
       hsf::ngx::Stop11(reserved != nullptr);

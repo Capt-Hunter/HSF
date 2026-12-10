@@ -42,6 +42,14 @@ struct Status {
 };
 Status Snapshot();
 
+// Generated frames per real frame to ask DLSS-G for when the player picked `picked`: never more than XeMFG's model makes, once XeMFG runs and
+// its model is known. Extra ones would only repeat the last frame and take their share of the FPS cap.
+constexpr uint32_t FramesToAsk(uint32_t picked, const Status& status) {
+  if (picked == 0) picked = 1;
+  const uint32_t most = status.max_frames == 0 ? 1 : status.max_frames;
+  return status.hooked > 0 && status.published && picked > most ? most : picked;
+}
+
 // The D3D12 state each resource had when it was tagged for Streamline (from MFGAdaUnlock's tag_states.hpp). DLSS-G hands NGX a tag valid
 // until present in that state; a resource Streamline copied (a tag valid only now) arrives in COPY_DEST. Filled by HSF's own tags and the
 // game's (sl_game.cpp), read by XeMFG's copies. Header-only, so every target that tags can record without linking xmx.cpp.

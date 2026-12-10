@@ -15,7 +15,7 @@ Start with the menu's status box. It names the route and gives the reason under 
 | "This game's Streamline is too old for HSF (1.x)" | The game ships Streamline 1.x (Returnal) | Not supported in version 1. Use the game's own frame generation. |
 | Red box "THIS GAME HAS ITS OWN FRAME GENERATION" | In-game route | Turn the game's own FG off in its settings, then press OK. |
 | Orange box "5X AND 6X ARE NOT RECOMMENDED WITH FLOW" | D3D12 game with DLSS, flow at 5x or 6x | Set MOTION to DLSS, or go to 4X or below. |
-| MULTIPLIER boxes crossed out above 2X | DLSS-G reports only 2x on this card | RTX 20/30/40: install MFG-Unlocker yourself. RTX 50 has 6x. |
+| MULTIPLIER boxes crossed out above 2X | DLSS-G reports only 2x on this card | RTX 40: HSF unlocks 3x to 6x itself (EXPERIMENTAL); look for "MFG unlock" in `HSF.log` to see why it did not. RTX 20/30: install MFG-Unlocker yourself. RTX 50 has 6x. |
 | Smearing on the HUD | The HUD is in the generated frames | Turn PROTECT GAME HUD on (ADVANCED). |
 | RTSS or Steam counter flickers or ghosts | The overlays are generated (D3D11/DX9) | Turn KEEP OVERLAYS OUT on. |
 | Ghosting at object edges with flow | Flat or wrong depth | DEBUG > VIEW > DEPTH: near should be white. Fix DEPTH DIRECTION or WAY UP, or pick a quality in the LAUNCHPAD row. If depth is flat, try ReShade's "Copy depth before clears" (ALL DETAILS), which needs a restart. |
@@ -29,7 +29,7 @@ Start with the menu's status box. It names the route and gives the reason under 
 | Depth flickers between real and flat | ReShade jumps between the depth and a square shadow map | HSF takes a square depth under a non-square picture as a shadow map and sends constant depth for those frames. Saving the depth size (above) stops it. |
 | DX9 game crashes before its first frame, once | D3D9Ex does not suit this game (MGR) | Start it again. HSF switches that game to plain D3D9 by itself (ADVANCED > DX9 GPU ROUTE). |
 | DX9 game runs out of memory compiling LaunchPad | A 32-bit exe that is not large-address-aware (Dragon Age: Origins) | Set the exe's 4 GB flag, keeping a copy of the original. |
-| Game crashes when its window changes | The game's own limit (The Darkness II) | Leave WINDOW on WINDOWED, and use a tool like Borderless Gaming. |
+| Game crashes when its window changes | The game's own limit (The Darkness II) | Leave WINDOW on GAME'S OWN, and use a tool like Borderless Gaming. |
 | Game freezes on start with other mods | A clash with OptiScaler, REFramework or similar | Move the other mods into `_mods_off`, then try HSF alone. |
 | Memory climbs fast | ShortFuse's NR mod build of 11 Sep (also with HSF off) | Use the 25 Oct build or newer. |
 | Jusant (or similar) crashes when Streamline starts | Streamline's own logging | Keep `SlLog=0` (the default). |

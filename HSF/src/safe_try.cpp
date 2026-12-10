@@ -185,6 +185,13 @@ const Step STEPS[] = {
      "OFF: HSF hooks only function starts on its own short list. Unknown ones are left\n"
      "alone, and the feature that needed that hook may not work in this game.\n\n"
      "Applies after a game restart."},
+    {"H4_unaligned", "UNALIGNED HOOK",
+     "XeMFG with MFG-Unlocker (and any hook on a function not 8 bytes aligned).\n\n"
+     "ON: HSF can hook a function that does not start on an 8-byte boundary.\n"
+     "XeMFG needs this to sit behind MFG-Unlocker's hook in DLSS-G's generator.\n\n"
+     "OFF: such functions are left alone. XeMFG then falls back to plain DLSS-G\n"
+     "while MFG-Unlocker is loaded.\n\n"
+     "Applies after a game restart."},
 };
 }  // namespace
 

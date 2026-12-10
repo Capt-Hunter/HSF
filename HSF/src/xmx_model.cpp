@@ -32,7 +32,8 @@ using Programs = std::map<std::string, Bytes>;
 
 // ---- The 54 programs (runtime_payload.cpp, prepare_xemfg_inputs.py) ----
 // The program list: decoder key and SHA-256 of each program, from the 54-row manifest MFGAdaUnlock embeds (its SHA-256 d74bd783...).
-// 30 distinct programs: some keys share one. Hashes only; the programs themselves come from the user's own mod (FindPrograms).
+// 30 distinct programs: some keys share one. Hashes only: they check the programs read from the user's own mod (FindPrograms), the fallback
+// for the ones HSF makes itself (MakePrograms).
 struct ProgramRow {
   const char* key;
   const char* sha256;
@@ -266,7 +267,8 @@ std::vector<std::wstring> LoadedWithExport(const char* name) {
 
 // The programs come from either mod the user already has: MFGAdaUnlock's add-on (renodx-mfgunlock.addon64) or dashdogy's MFG Unlocker
 // (MFGUnlocker.dll, or version.dll in D3D12 games). The loaded copies first, then copies in the game's folder or HSF_streamline\mods
-// (where nothing loads them). Files are read, never loaded.
+// (where nothing loads them). Files are read, never loaded. The fallback
+// for MakePrograms.
 Programs FindPrograms(const wchar_t* folder, std::string& source) {
   std::vector<std::wstring> paths;
   wchar_t loaded[MAX_PATH] = L"";
@@ -307,12 +309,107 @@ bool Peek(uintptr_t address, void* out, size_t size) {
   return address != 0 && size <= 1'000'000 && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out, size, &got) && got == size;
 }
 
+// ---- The 54 programs without any other mod ----
+// 46 of them differ from programs inside Intel's own libxess_fg.dll only by a few numbers (clamp limits, zeroed padding values) or by
+// where the result goes (a texture array instead of a buffer). Each is asked from Intel's decoder by its key, changed in this process's
+// memory, and used only when its SHA-256 is the expected one. The DLL on disk is never touched and none of Intel's programs is in HSF.
+// The other eight are HSF's own (shaders/xemfg.hlsl).
+#include "xmx_programs.inc"
+#include "xmx_shaders.inc"
+static_assert(std::size(kMadeTable) + std::size(kOwnTable) == kProgramCount);
+
+constexpr uint32_t kProgramStore = 0xFEE0;  // returns XeFG's program store, the decoder's first argument
+constexpr uint32_t kDecode = 0x19FDA0;
+constexpr unsigned char kProgramStoreStart[]{0xE9, 0x9B, 0x02, 0x19, 0x00, 0xCC};
+constexpr unsigned char kDecodeStart[]{0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0xB0, 0, 0, 0};
+
+// The changed program. changes: its size, then steps until it is full: new bits (count, the bits), then a run of `from`'s bits (how far to
+// move in `from`, signed, and the length). Numbers are 7 bits a byte, low bits first; everything counts in bits, because a DXIL program's
+// code is not laid out in whole bytes. Throws when a step leaves either side.
+Bytes ApplyChanges(const Bytes& from, const unsigned char* changes, size_t size) {
+  const auto bad = [] { throw std::runtime_error("a program's change list does not fit"); };
+  size_t at = 0;
+  const auto number = [&] {
+    uint64_t value = 0;
+    for (unsigned shift = 0;; shift += 7) {
+      if (at >= size || shift > 35) bad();
+      const unsigned char byte = changes[at++];
+      value |= uint64_t{byte & 127u} << shift;
+      if (byte < 128) return value;
+    }
+  };
+  const uint64_t bytes = number();
+  if (bytes == 0 || bytes > 1'000'000) bad();
+  Bytes to(static_cast<size_t>(bytes));
+  const uint64_t to_bits = bytes * 8, from_bits = from.size() * 8;
+  uint64_t done = 0;
+  int64_t place = 0;
+  const auto copy = [&](const unsigned char* source, uint64_t first, uint64_t count) {
+    if (count > to_bits - done) bad();
+    for (uint64_t i = 0; i < count; ++i, ++done) to[done >> 3] |= static_cast<unsigned char>(((source[(first + i) >> 3] >> ((first + i) & 7)) & 1) << (done & 7));
+  };
+  while (done < to_bits) {
+    const uint64_t fresh = number();
+    if ((fresh + 7) / 8 > size - at) bad();
+    copy(changes + at, 0, fresh);
+    at += static_cast<size_t>((fresh + 7) / 8);
+    const uint64_t move = number();
+    place += (move & 1) ? -static_cast<int64_t>(move >> 1) : static_cast<int64_t>(move >> 1);
+    const uint64_t run = number();
+    if (place < 0 || static_cast<uint64_t>(place) > from_bits || run > from_bits - place) bad();
+    copy(from.data(), static_cast<uint64_t>(place), run);
+    place += static_cast<int64_t>(run);
+  }
+  return to;
+}
+
+// MSVC's std::vector<unsigned char> as XeFG fills it. Its memory is the DLL's: never freed here.
+struct DllVector {
+  const unsigned char* begin = nullptr;
+  const unsigned char* end = nullptr;
+  const unsigned char* capacity = nullptr;
+};
+// False when the decoder threw or faulted (both end up here, so the game goes on without it).
+bool AskDecoder(uintptr_t base, const void* key, DllVector* out) {
+  __try {
+    void* const store = reinterpret_cast<void* (*)()>(base + kProgramStore)();
+    if (store == nullptr) return false;
+    reinterpret_cast<void (*)(void*, const void*, void*)>(base + kDecode)(store, key, out);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+// All 54, or an exception saying why not. Only DirectX programs may be asked for: the decoder keeps the first dictionary it opens.
+Programs MakePrograms(HMODULE fg) {
+  const auto base = reinterpret_cast<uintptr_t>(fg);
+  if (memcmp(reinterpret_cast<const void*>(base + kProgramStore), kProgramStoreStart, sizeof(kProgramStoreStart)) != 0 ||
+      memcmp(reinterpret_cast<const void*>(base + kDecode), kDecodeStart, sizeof(kDecodeStart)) != 0)
+    throw std::runtime_error("libxess_fg.dll's program decoder is not the expected one");
+  std::vector<Bytes> changed;
+  DllVector buffer;  // one for every call, so only the last one's memory stays behind
+  for (const auto& row : kChangeTable) {
+    const std::string key(row.parent);
+    if (!AskDecoder(base, &key, &buffer) || buffer.begin == nullptr || buffer.end <= buffer.begin)
+      throw std::runtime_error("Intel's program " + key + " could not be read");
+    changed.push_back(ApplyChanges(Bytes(buffer.begin, buffer.end), kChangeBytes + row.at, row.size));
+    if (Sha256(changed.back().data(), changed.back().size()) != row.sha256) throw std::runtime_error("the program made from " + key + " is not the expected one");
+  }
+  Programs programs;
+  for (const auto& row : kMadeTable) programs.emplace(row.key, changed[row.change]);
+  const auto* own = reinterpret_cast<const unsigned char*>(kOwnPrograms);
+  for (const auto& row : kOwnTable) programs.emplace(row.key, Bytes(own + row.at, own + row.at + row.size));
+  for (const auto& row : kProgramTable)
+    if (!programs.contains(row.key)) throw std::runtime_error(std::string("program ") + row.key + " is missing");
+  return programs;
+}
+
 // ---- The program decoder relay (shader_port.h) ----
 // XeFG builds each compute pipeline from a program its decoder looks up by a numeric key. One call to the decoder (fg 0x1AD217) goes to
 // Dispatch through a relay near the module: a key in the 54 gets that program, every other key Intel's own decoder, unchanged.
 constexpr uint32_t kDecoderCall = 0x1AD217;
 constexpr uint32_t kDecoderCallTarget = 0x11230;
-constexpr uint32_t kDecode = 0x19FDA0;
 constexpr uint32_t kResize = 0x1A09C0;
 
 struct Relay {
@@ -380,7 +477,6 @@ DecoderCall CheckDecoderCall(HMODULE fg) {
 }
 
 void InstallRelay(HMODULE fg, Programs programs) {
-  static constexpr unsigned char kDecodeStart[]{0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0xB0, 0, 0, 0};
   static constexpr unsigned char kResizeStart[]{0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8B, 0x49, 0x08};
   const auto base = reinterpret_cast<uintptr_t>(fg);
   if (memcmp(reinterpret_cast<const void*>(base + kDecode), kDecodeStart, sizeof(kDecodeStart)) != 0 ||
@@ -757,7 +853,25 @@ Result Publish(HMODULE fg, HMODULE ll, const wchar_t* folder) {
       result.source = "the multi-frame model another mod already published";
     } else {
       if (CheckDecoderCall(fg) == DecoderCall::Foreign) throw std::runtime_error("another mod redirected XeFG's program decoder without publishing model 16");
-      Programs programs = FindPrograms(folder, result.source);
+      // HSF's own way first; the user's MFG Unlocker or RenoDX unlock add-on when that fails, or with HSF.ini XemfgOwnPrograms=0.
+      Programs programs;
+      std::string own_why = "XemfgOwnPrograms=0 in HSF.ini";
+      if (GetPrivateProfileIntW(L"HSF", L"XemfgOwnPrograms", 1, (std::wstring(folder) + L"\\HSF.ini").c_str()) != 0) {
+        try {
+          programs = MakePrograms(fg);
+          result.source = "HSF itself";
+        } catch (const std::exception& e) {
+          own_why = e.what();
+        }
+      }
+      if (programs.empty()) {
+        try {
+          programs = FindPrograms(folder, result.source);
+          result.source += " (not HSF's own: " + own_why + ")";
+        } catch (const std::exception& e) {
+          throw std::runtime_error(own_why + "; " + e.what());
+        }
+      }
       InstallRelay(fg, std::move(programs));
       new ModelPort(fg);  // never destroyed: XeFG's catalog points into it
     }

@@ -1,9 +1,31 @@
 // Inert DLLs exercise discovery and the handoff to the frame loop without a GPU or generator.
+#include <windows.h>
+
+#include "../src/xmx.h"
 #include "../src/xmx_discovery.h"
 
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
+
+// The frames asked for (xmx.h): the menu at 5X with Intel's 2x model is one generated frame, so a cap of 144 leaves the game 72.
+namespace {
+hsf::xmx::Status Running(uint32_t most, int hooked, bool published) {
+  hsf::xmx::Status s;
+  s.max_frames = most;
+  s.hooked = hooked;
+  s.published = published;
+  return s;
+}
+bool FramesAskedRight() {
+  using hsf::xmx::FramesToAsk;
+  return 144 / (FramesToAsk(4, Running(1, 1, true)) + 1) == 72 &&
+         FramesToAsk(4, Running(5, 1, true)) == 4 &&   // the multi-frame model: as picked
+         FramesToAsk(4, Running(1, 0, true)) == 4 &&   // XeMFG not hooked: DLSS-G makes them all
+         FramesToAsk(4, Running(1, 1, false)) == 4 &&  // model not known yet
+         FramesToAsk(0, Running(5, 1, true)) == 1;
+}
+}  // namespace
 
 namespace {
 using namespace hsf::xmx::discovery;
@@ -41,6 +63,7 @@ bool PumpFor(DWORD ms, bool until_found = false) {
 }  // namespace
 
 int main() {
+  if (!FramesAskedRight()) return 9;
   frame_thread = GetCurrentThreadId();
   wchar_t exe[MAX_PATH]{}, temp[MAX_PATH]{}, copy[MAX_PATH]{};
   if (!GetModuleFileNameW(nullptr, exe, MAX_PATH) || !GetTempPathW(MAX_PATH, temp) || !GetTempFileNameW(temp, L"hsf", 0, copy)) return 1;

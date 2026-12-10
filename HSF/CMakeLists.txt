@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
-project(hsf VERSION 0.10 LANGUAGES C CXX)
+project(hsf VERSION 0.10.3 LANGUAGES C CXX)
+# Shown after the number in the menu and the logs. Empty for a release.
+set(HSF_VERSION_LABEL " beta 2")
 
 # HSF (Hunter's Sloppy Frames) by Capt-Hunter. DLSS Frame Generation for ReShade.
 # One ReShade add-on, built twice: a 32-bit configure makes hsf.addon32, a 64-bit one makes hsf.addon64. See ../docs/.
@@ -42,7 +44,7 @@ else()
   set(HSF_STREAMLINE "${CMAKE_SOURCE_DIR}/../Streamline SDK")
   # NVIDIA Optical Flow SDK 5.0 interface headers (NVIDIA's permissive licence, in each file). The engine itself is the driver's nvofapi64.dll.
   set(HSF_NVOF "${CMAKE_SOURCE_DIR}/third_party/nvof")
-  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/lzma_dec.cpp)
+  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/lzma_dec.cpp src/mfg_unlock.cpp)
   target_compile_definitions(hsf_addon PRIVATE HSF_SL_GAME)
   target_include_directories(hsf_addon SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
   target_link_libraries(hsf_addon PRIVATE "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version)
@@ -50,7 +52,7 @@ else()
   # DLSS-G for D3D11 and DX9 games: this 64-bit helper runs next to Streamline's DLLs in <game>\HSF_streamline; the add-on starts it
   # (dlssg_remote.cpp, dlssg_link.h). A Windows-subsystem exe, so no console window ever takes the foreground (DLSS-G stops without focus).
   add_executable(hsf_dlssg_helper WIN32 src/dlssg_helper.cpp src/dlssg_core.cpp src/hsf_log.cpp src/hdr_out.cpp src/compose.cpp src/frame_checks.cpp src/nvof_flow.cpp
-                 src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/lzma_dec.cpp src/hook_patch.cpp src/safe_try.cpp)
+                 src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp)
   set_target_properties(hsf_dlssg_helper PROPERTIES OUTPUT_NAME "hsf-dlssg-helper64")
   target_include_directories(hsf_dlssg_helper SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
   target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hsf_minhook)
@@ -74,6 +76,9 @@ else()
   target_link_libraries(sl_copies_test PRIVATE d3d12 dxgi hsf_minhook)
   target_link_options(sl_copies_test PRIVATE "/ENTRY:wmainCRTStartup")
   add_dependencies(sl_copies_test fake_interposer)
+  # The built-in MFG unlock on every DLSS-G file this PC has (HSF's, the NVIDIA App's): opened in memory, nothing runs, no GPU needed.
+  add_executable(mfg_unlock_test tests/mfg_unlock_test.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp)
+  target_link_libraries(mfg_unlock_test PRIVATE hsf_minhook)
   add_executable(xmx_discovery_test tests/xmx_discovery_test.cpp src/xmx_discovery.cpp)
   add_dependencies(xmx_discovery_test fake_interposer)
   # Offline test of the frame checks, no game needed.
