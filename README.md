@@ -26,7 +26,7 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 
 ## New in 0.10
 
-- **XeMFG, a second frame generation engine (EXPERIMENTAL).** Intel's XeSS frame generation makes the frames inside DLSS-G, and DLSS-G still presents, paces and runs Reflex. It works on every route, 2x to 6x. Pick it in the new FG ENGINE row and restart the game. Intel's files now ship in the zip, in `HSF_streamline`. 3x to 6x also need MFG-Unlocker or MFGAdaUnlock's RenoDX add-on.
+- **XeMFG, a second frame generation engine (EXPERIMENTAL).** Intel's XeSS frame generation makes the frames inside DLSS-G, and DLSS-G still presents, paces and runs Reflex. It works on every route, 2x to 6x. Pick it in the new FG ENGINE row and restart the game. Intel's files now ship in the zip, in `HSF_streamline`. In 0.10, 3x to 6x also need MFG-Unlocker or MFGAdaUnlock's RenoDX add-on; the next version sets them up itself.
 - **ReLimiter support.** HSF works with [ReLimiter](https://github.com/RankFTW/ReLimiter) on every route, the helper route included. ReLimiter sees the generated frames and paces them.
 - **REFramework support.** Games with REFramework no longer hang on a black screen at start. Use a current REFramework nightly.
 - **MFG-Unlocker warning on RTX 20 and 30.** When it is missing or not loaded, the menu, the overlay and the DLSS finder say so in red and tell you what to do.
