@@ -1,4 +1,4 @@
-// Made by CMake from version.h.in (project VERSION in CMakeLists.txt). Do not edit the generated copy.
+// Made by CMake from version.h.in (project VERSION and HSF_VERSION_LABEL in CMakeLists.txt). Do not edit the generated copy.
 #pragma once
 
-#define HSF_VERSION "@PROJECT_VERSION@"
+#define HSF_VERSION "@PROJECT_VERSION@@HSF_VERSION_LABEL@"

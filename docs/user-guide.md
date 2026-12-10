@@ -17,7 +17,7 @@ HSF then sends the motion through its own clean-up (the compose pass), which use
 
 | Need | Notes |
 |---|---|
-| NVIDIA RTX GPU | DLSS-G needs RTX 40 or newer. RTX 50 can do 6x by itself. RTX 20, 30 and 40 can get multi-frame generation through **MFG-Unlocker** by dashdogy (MIT licence), which you download and install yourself. HSF never ships it. |
+| NVIDIA RTX GPU | DLSS-G needs RTX 40 or newer. RTX 50 can do 6x by itself. On RTX 40, HSF unlocks 3x to 6x by itself (EXPERIMENTAL). RTX 20 and 30 can get frame generation through **MFG-Unlocker** by dashdogy (MIT licence), which you download and install yourself. HSF never ships it. |
 | Windows 10 or 11 | Tested on Windows 11. |
 | ReShade 6.8 with add-on support | The "with full add-on support" build. DirectX 9 needs ReShade 6.5 or newer. ReShade 6.8.0 is what everything was tested with. |
 | HSF files | `hsf.addon64` or `hsf.addon32`, the `HSF_streamline` folder, `HSF.fx`. |

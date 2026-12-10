@@ -11,6 +11,7 @@
 #include "dlssg_core.h"
 #include "dlssg_link.h"
 #include "hsf_log.h"
+#include "mfg_unlock.h"
 #include "version.h"
 #include "xmx.h"
 
@@ -382,6 +383,8 @@ int wmain(int argc, wchar_t** argv) {
     // FgEngine (EXPERIMENTAL XeMFG, xmx.h) from the game's HSF.ini, beside this exe's folder; the Intel files are looked for there too.
     const std::wstring game_folder = g_folder.substr(0, g_folder.find_last_of(L'\\'));
     hsf::xmx::Configure(hsf::xmx::WantedFromIni((game_folder + L"\\HSF.ini").c_str()), game_folder.c_str(), [](const char* text) { Log("%s", text); });
+    // Before Streamline loads DLSS-G: an RTX 40 gets 3x to 6x (mfg_unlock.h).
+    hsf::unlock::Start((game_folder + L"\\HSF.ini").c_str(), hsf::xmx::WantedFromIni((game_folder + L"\\HSF.ini").c_str()), [](const char* text) { Log("%s", text); });
   }
   const bool system_dxgi = LoadSystemGraphicsDlls();
   if (argc < 2) {

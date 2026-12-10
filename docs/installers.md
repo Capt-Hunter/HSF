@@ -60,7 +60,7 @@ HSF passes the game's HDR on to DLSS-G: HDR10 output (from RenoDX, for example) 
 
 ### Frame generation unlockers
 
-On RTX 20, 30 and 40 cards, MFG-Unlocker by dashdogy adds multi-frame generation. HSF never ships it. Where it goes:
+On RTX 40 cards HSF unlocks 3x to 6x itself (EXPERIMENTAL, `MfgUnlock`). On RTX 20 and 30 cards, MFG-Unlocker by dashdogy adds frame generation and multi-frame generation. HSF never ships it. Where it goes:
 
 - **64-bit games**: next to the game's exe, as its own guide says. The helper finds it there by its product name, whatever the file is called.
 - **32-bit games**: in `HSF_streamline\mods`, never next to the 32-bit exe. The helper loads every DLL in that folder.

@@ -10,7 +10,7 @@
 // (slDLSSSetOptions + slEvaluateFeature, as Shadows and Village do; needs --sl) or straight through NGX (as Unreal games such as Gothic do, with or
 // without --sl). That wakes what hooks NGX: RenoDX DLSS (SF's NR mod), GITC Uplift and HSF's NGX route. nvngx_dlss.dll goes next to the exe or Streamline.
 // Options: --size WxH (1280x720), --borderless, --hdr10, --fp16, --flags 0xNNN (swap chain flags, e.g. 0x842 as Resident Evil 7 asks), --fps N (60),
-// --frames-gen N (frames DLSS-G makes per real frame, default its most), --seconds N (20), --log <path> (d3d12_scene.log next to the exe).
+// --sl-log (what Streamline and NGX say, in the log), --frames-gen N (frames DLSS-G makes per real frame, default its most), --seconds N (20), --log <path> (d3d12_scene.log next to the exe).
 // Once a second it logs what DLSS-G says. Exit code 0 when it ran to the end, 3 when it could not start.
 #include <windows.h>
 #include <d3d12.h>
@@ -43,6 +43,7 @@ constexpr UINT BUFFERS = 3;
 constexpr UINT BOXES = 4;
 
 FILE* g_log = nullptr;
+bool g_sl_log = false;  // --sl-log
 
 void Line(const char* format, ...) {
   char text[1024];
@@ -80,6 +81,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--size" && more) {
       if (swscanf_s(argv[++i], L"%ux%u", &o.width, &o.height) != 2) return false;
     } else if (a == L"--borderless") o.borderless = true;
+    else if (a == L"--sl-log") g_sl_log = true;
     else if (a == L"--hdr10") o.hdr10 = true;
     else if (a == L"--fp16") o.fp16 = true;
     else if (a == L"--flags" && more) o.flags = static_cast<UINT>(wcstoul(argv[++i], nullptr, 0));
@@ -143,6 +145,12 @@ bool LoadStreamline(const std::wstring& path) {
          Export(g_sl.module, g_sl.native, "slGetNativeInterface");
 }
 
+void StreamlineLine(sl::LogType, const char* text) {
+  std::string line = text != nullptr ? text : "";
+  while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+  Line("SL %s", line.c_str());
+}
+
 bool StartStreamline(const std::wstring& path, bool dlss) {
   static std::wstring folder;
   folder = path.substr(0, path.find_last_of(L"\\/"));
@@ -150,7 +158,8 @@ bool StartStreamline(const std::wstring& path, bool dlss) {
   const sl::Feature features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL, sl::kFeatureDLSS};
   sl::Preferences pref{};
   pref.showConsole = false;
-  pref.logLevel = sl::LogLevel::eOff;
+  pref.logLevel = g_sl_log ? sl::LogLevel::eVerbose : sl::LogLevel::eOff;
+  if (g_sl_log) pref.logMessageCallback = StreamlineLine;
   pref.pathsToPlugins = paths;
   pref.numPathsToPlugins = 1;
   pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;

@@ -91,6 +91,19 @@ Intel's own model makes 2x. `xmx_model.cpp` sets up the multi-frame model (3x to
 
 Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT), whose model set-up came from dashdogy's MFG-Unlocker (MIT). HSF uses its own hook patcher (`hook_patch.cpp`) in place of Detours.
 
+### 3.4b The built-in MFG unlock (RTX 40)
+
+EXPERIMENTAL (`MfgUnlock=1`). NVIDIA's generator file gives more than 2x only to an RTX 50. `mfg_unlock.cpp` changes the copy in memory, never the file on disk, whose signature NGX checks as it loads:
+
+- **The checks.** Each compare of the card's architecture number with the RTX 50's (0x1b0) becomes a compare with the RTX 40's (0x190). Only known sets of compares are used: two in 310.6 and newer, three in 310.5, four in 310.3.
+- **The motion program.** The RTX 40 version of one GPU program mixes the two real frames with a fixed 0.5, so every generated frame above 2x would be the same halfway picture. HSF rewrites its text to use each frame's own time and drops the ready-made versions behind it, so the driver compiles the new text. A file whose program HSF does not know stays at 2x, unless XeMFG makes the frames.
+
+NGX asks the file what the card can do right after loading it, so the work is done from Windows' DLL load notification, before any of the file's code runs. It runs in the game and in the helper. Nothing happens on an RTX 50, 30 or 20.
+
+`PretendRtx40` tests this on an RTX 50. DLSS-G then runs NVIDIA's RTX 40 code, in the version the driver compiles, because an RTX 50 cannot run the ready-made one. `6` rebuilds it as RTX 30 code.
+
+Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT). The motion fix is dashdogy's (RTX40MFG-Unlock, MIT).
+
 ### 3.5 Alongside ReLimiter
 
 ReLimiter hooks NVIDIA's NGX only as it starts, which on the bring-in route is before Streamline has loaded it, so HSF loads `_nvngx.dll` early when ReLimiter is next to the add-on (`SlPreloadNgx`). On the helper route DLSS-G runs in the helper, where ReLimiter cannot see the multiplier, so the game side states it each frame through NvAPI's `NvAPI_D3D_SetReflexSync` on the game's device (`dlssg_remote.cpp`): the driver refuses the call, and only ReLimiter's hook reads it. ReLimiter copies a swap chain's method table to control VSync; the FP16 path (`fp16_swap.cpp`) therefore hooks Streamline's class table too, and matches such copies to it by the class locator at index -1. On the bring-in route ReLimiter itself also needs two fixes (its proxy check and DLSS-G's worker Presents under Streamline); they are in its own code, not HSF's.

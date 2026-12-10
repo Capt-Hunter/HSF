@@ -35,6 +35,7 @@
 #include "sl_bring.h"
 #include "fp16_swap.h"
 #include "hook_patch.h"
+#include "mfg_unlock.h"
 #include "ngx_input.h"
 #include "frame_checks.h"
 #include "sl_game.h"
@@ -1259,6 +1260,7 @@ void OnPresentColorSpace(command_queue*, swapchain* swap, const rect*, const rec
 #ifdef HSF_SL_GAME
   // Accept newly discovered XeFG generator copies on the frame thread.
   hsf::xmx::Poll();
+  hsf::unlock::Poll();
 #endif
   if (swap == nullptr) return;
   uint32_t space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -5654,7 +5656,8 @@ const OldStreamline& OldStreamlineNow(uint32_t max_frames, const OlderCardMod& o
   old = OldStreamline{};
 #ifdef HSF_SL_GAME
   const char* const gpu = GpuName();
-  const bool card_mfg = std::strstr(gpu, "RTX 50") != nullptr || std::strstr(gpu, "BLACKWELL") != nullptr || (older.live && older.family == 1 && older.safe_max > 2);
+  const bool card_mfg = std::strstr(gpu, "RTX 50") != nullptr || std::strstr(gpu, "BLACKWELL") != nullptr || (older.live && older.family == 1 && older.safe_max > 2) ||
+                        hsf::unlock::Snapshot().wanted;
   hsf::slgame::Interposer copy;
   if (max_frames != 1 || !card_mfg || !D3d12Run() || !hsf::slgame::GameCopy(&copy)) return old;
   const uint32_t limit = hsf::slgame::MultiplierLimit(copy.version);
@@ -8860,6 +8863,11 @@ void DrawOverlay(bool advanced) {
     } else if (older.live || xmx_uses_mod) {
       // RTX 50 has MFG of its own, so MFG-Unlocker unlocks nothing there; it is loaded all the same, and XeMFG may run on its programs.
       line(x, w, y1, "MFG-UNLOCKER", c::DIM, xmx_uses_mod ? "LOADED // XEMFG 3X-6X" : "LOADED // NOT NEEDED ON RTX 50", c::TEXT);
+#ifdef HSF_SL_GAME
+    } else if (hsf::unlock::Snapshot().wanted) {
+      // HSF's own unlock (mfg_unlock.h), in this process or the helper: what DLSS-G offers says whether it took.
+      line(x, w, y1, "MFG UNLOCK", c::DIM, v.max_frames > 1 ? "BUILT IN" : "BUILT IN // 2X SO FAR", v.max_frames > 1 ? c::TEXT : c::AMBER);
+#endif
     } else {
       line(x, w, y1, "MFG-UNLOCKER", c::DIM, "NOT IN USE", c::DIM);
     }
@@ -9154,6 +9162,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         std::wstring folder = g_ini_path;
         folder.resize(folder.find_last_of(L'\\'));
         hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(), &Log);
+        // Before anything loads DLSS-G: an RTX 40 gets 3x to 6x (mfg_unlock.h).
+        hsf::unlock::Start(g_ini_path, hsf::xmx::WantedFromIni(g_ini_path), &Log);
       }
 #endif
       {
@@ -9236,6 +9246,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
       }
 #ifdef HSF_SL_GAME
       hsf::xmx::StopDiscovery();
+      hsf::unlock::Stop();
       if (g_sl_game) hsf::slgame::Stop(reserved != nullptr);
       if ((g_sl_bring && g_ngx_input) || g_sl_ngx) hsf::ngx::Stop(reserved != nullptr);
       hsf::ngx::Stop11(reserved != nullptr);

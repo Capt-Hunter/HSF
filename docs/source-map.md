@@ -75,6 +75,7 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `xmx.h`, `xmx.cpp` | XeMFG (EXPERIMENTAL, `FgEngine=xemfg`): the preflight of Intel's files, the hook on `nvngx_dlssg.dll`'s evaluate, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
 | `xmx_discovery.h`, `xmx_discovery.cpp` | Background generator discovery for the XeMFG add-on and helper. |
 | `xmx_model.h`, `xmx_model.cpp` | XeMFG's 3x to 6x: finds the 54 programs in the player's own MFGAdaUnlock add-on or MFG-Unlocker by SHA-256 and sets up the multi-frame model in `libxess_fg.dll`. Ported from MFGAdaUnlock-RenoDx and MFG-Unlocker (MIT). |
+| `mfg_unlock.h`, `mfg_unlock.cpp` | The built-in MFG unlock for RTX 40 (`MfgUnlock`): opens DLSS-G's card checks and rewrites its motion program in memory as the file loads. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT); the motion fix is dashdogy's (MIT). |
 | `lzma_dec.h`, `lzma_dec.cpp` | A small decoder for the LZMA-alone format, HSF's own code, for the programs MFG-Unlocker packs. |
 
 ### DX9
@@ -137,6 +138,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | `lzma_test.cpp`, `lzma_fixture.h` | the LZMA decoder on streams made by Python's `lzma` module |
 | `xmx_discovery_test.cpp` | Verifies startup and late DLL discovery and idle frame-loop behavior. |
 | `xmx_programs_test.cpp` | finds XeMFG's 54 programs in a mod file given on the command line (the mods are not in the repo; `test.ps1` leaves it out) |
+| `mfg_unlock_test.cpp` | the built-in MFG unlock on every DLSS-G file on the PC, mapped without running it; the driver compiles the rewritten program for an RTX 40 |
 | `vk_scene.cpp` | a small Vulkan program for bringing up the Vulkan route without a game (run by hand, not in the suite) |
 
 ## `HSF/tools`
