@@ -1,4 +1,4 @@
-# Installs the freshly built HSF add-on, HSF.fx (asks LaunchPad for its optical flow), Streamline's DLLs and the DLSS-G helper into a D3D11 or DX9 game.
+# Installs the freshly built HSF add-on, HSF.fx (asks LaunchPad for its optical flow), Streamline's DLLs, the DLSS-G helper and HSF Monitor into a D3D11 or DX9 game.
 # Refuses while the game (which locks the add-on) or an anti-cheat game is running.
 # 32-bit or 64-bit: -Bits 32|64, or found from the game folder (a *.addon32 there, e.g. gitc-uplift.addon32, means 32-bit).
 # The previous add-on is kept as _hsf_experimental\hsf.addon<bits>.prev.
@@ -18,6 +18,7 @@ Copy-Item -Force "$PSScriptRoot\..\shaders\HSF.fx" "$Game\reshade-shaders\Shader
 New-Item -ItemType Directory -Force "$Game\HSF_streamline" | Out-Null
 Copy-Item -Force "$PSScriptRoot\..\..\Streamline SDK\bin\x64\*.dll" "$Game\HSF_streamline"
 Copy-Item -Force "$PSScriptRoot\..\build\x64\hsf-dlssg-helper64.exe" "$Game\HSF_streamline"
+Copy-Item -Force "$PSScriptRoot\..\build\x64\hsf-monitor.exe" "$Game\HSF_streamline"
 $ini = "$Game\HSF.ini"
 if ($FreshIni -or -not (Test-Path $ini)) {
   [System.IO.File]::WriteAllLines($ini, [string[]]@("[HSF]", "Extra=1", "Motion=auto", "Source=auto", "Overlay=3", "DlssgFrames=$DlssgFrames"))

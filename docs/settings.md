@@ -31,6 +31,8 @@ Older files may still have `Presenter`, `Generated` and `Pacing`. They belonged 
 | `Overlay` | `3` | 0 off, 1 simple, 2 advanced, 3 mini | Live | All | The on-screen overlay. |
 | `UiPanel` | `141C17` | RRGGBB in hex | Live | All | The menu's and overlay's panel colour; its border and lines follow it. Set in the menu's COLOURS section. |
 | `UiAccent` | `FF6E28` | RRGGBB in hex | Live | All | The corner mark's colour. Set in COLOURS. |
+| `NumberFont` | `segment` | `segment`, `hud` | Live | All | How the big numbers look in the menu, the overlays and HSF Monitor. Set in COLOURS. |
+| `Monitor` | `0` | 0, 1 | Live | All | 1: HSF Monitor opens and closes with this game. The menu's MONITOR button sets it, and closing the window sets it to 0. One you started yourself is left open. |
 | `OverlayMiniLayout` | `0` | 0 line, 1 stacked | Live | All | Where the mini overlay has its frame graph: right of the numbers, or under them. |
 | `OverlaySimple`, `OverlayAdvanced`, `OverlayMini` | `100,59,0,28,28`, `100,96,0,28,28` and `100,59,0,28,28` | size %, opacity %, corner (0 top left, 1 top right, 2 bottom left, 3 bottom right), x, y | Live | All | Each overlay's look. The offsets are pixels at 1440 lines, scaled to the frame. |
 | `GameFgWarningOk` | `0` | 0, 1 | HSF writes | D3D12-G | 1 after you pressed OK on "THIS GAME HAS ITS OWN FRAME GENERATION". |

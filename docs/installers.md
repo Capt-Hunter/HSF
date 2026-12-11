@@ -16,7 +16,7 @@ The zip mirrors a game folder: its root is the folder HSF goes into.
 |---|---|---|
 | `hsf.addon64` | the add-on for 64-bit games | 64-bit games only |
 | `hsf.addon32` | the add-on for 32-bit games | 32-bit games only |
-| `HSF_streamline\` | NVIDIA Streamline 2.14 (`sl.*.dll`, `nvngx_dlssg.dll`) and `hsf-dlssg-helper64.exe` | always, the whole folder, for 32-bit games too |
+| `HSF_streamline\` | NVIDIA Streamline 2.14 (`sl.*.dll`, `nvngx_dlssg.dll`), `hsf-dlssg-helper64.exe` and `hsf-monitor.exe` (the pop-out stats window) | always, the whole folder, for 32-bit games too |
 | `reshade-shaders\Shaders\HSF.fx` | the effect that hands HSF the flow and the depth buffer | always |
 | `HSF.ini` | a clean settings file | always (see 5) |
 | `LICENSE.txt`, `licenses\`, `README.txt` | licence texts and a short readme | keep them with the files |

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
-project(hsf VERSION 0.10.3 LANGUAGES C CXX)
+project(hsf VERSION 0.10.3 LANGUAGES C CXX RC)
 # Shown after the number in the menu and the logs. Empty for a release.
 set(HSF_VERSION_LABEL " beta 2")
 
@@ -57,6 +57,10 @@ else()
   target_include_directories(hsf_dlssg_helper SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
   target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hsf_minhook)
   target_link_options(hsf_dlssg_helper PRIVATE "/ENTRY:wmainCRTStartup" "/DELAYLOAD:sl.interposer.dll")
+  # HSF Monitor, the pop-out stats window (src/monitor): a program of its own that reads what the add-on writes (monitor_link.h). Goes in HSF_streamline.
+  add_executable(hsf_monitor WIN32 src/monitor/monitor.cpp src/monitor/pc_stats.cpp src/monitor/monitor.rc)
+  set_target_properties(hsf_monitor PROPERTIES OUTPUT_NAME "hsf-monitor")
+  target_link_libraries(hsf_monitor PRIVATE d2d1 dwrite shcore pdh ntdll)
   # Offline check that XeMFG finds its 54 programs in either mod's file (build\x64\xmx_programs_test.exe <file>...).
   add_executable(xmx_programs_test tests/xmx_programs_test.cpp src/lzma_dec.cpp)
   # Offline test of the compose pass, no game needed (buildd\compose_test.exe).
@@ -154,6 +158,8 @@ add_executable(dx9_bridge_test tests/dx9_bridge_test.cpp src/dx9_bridge.cpp src/
 target_link_libraries(dx9_bridge_test PRIVATE hsf_minhook d3d9 d3d11 dxgi)
 # Offline test of the camera work, no game or GPU needed (build\<arch>\camera_test.exe).
 add_executable(camera_test tests/camera_test.cpp)
+# Offline test of what the add-on tells HSF Monitor, no game or GPU needed (build\<arch>\monitor_link_test.exe). With "feed" it plays a made-up game.
+add_executable(monitor_link_test tests/monitor_link_test.cpp)
 # Studies a recording of the camera work made in a game (build\<arch>\camera_replay.exe).
 add_executable(camera_replay tests/camera_replay.cpp)
 # Offline test of the motion quality score, no game needed (build\<arch>\score_test.exe).

@@ -70,6 +70,10 @@ void SmallWrapped(const char* text, ImU32 colour = colour::DIM);
 
 // Digits, '.', 'x' and spaces as segment shapes, `h` high, at `at`; returns their width. With `draw` null it only measures.
 float SegmentText(ImDrawList* draw, ImVec2 at, float h, const char* text, ImU32 colour);
+// The other number style (HSF.ini NumberFont, the menu's COLOURS section): Barlow Condensed, the font of HSF Monitor. Same use as SegmentText,
+// which draws in it while HudNumbers() is true. Also knows 'O', 'F' and '-'.
+float HudText(ImDrawList* draw, ImVec2 at, float h, const char* text, ImU32 colour);
+bool& HudNumbers();
 // A big number with two small lines beside it ("FPS OUT", "72 BASE // 13.9 MS") and, at the right, an outlined tag ("GENERATING").
 void BigReadout(const char* number, ImU32 number_colour, const char* line1, const char* line2, const char* tag, ImU32 tag_colour);
 

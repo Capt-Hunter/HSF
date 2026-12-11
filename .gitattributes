@@ -5,6 +5,8 @@
 *.bat text eol=crlf
 
 *.png binary
+*.ttf binary
+*.ico binary
 *.dll binary
 *.exe binary
 *.addon32 binary

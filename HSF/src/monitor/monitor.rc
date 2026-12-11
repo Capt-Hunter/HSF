@@ -1,0 +1,7 @@
+// hsf-monitor.exe: its icon, its font (Barlow Condensed, SIL Open Font License, third_party/barlow) and its version.
+#include <windows.h>
+#include "monitor_res.h"
+
+IDI_MONITOR ICON "monitor.ico"
+IDR_FONT_REGULAR RCDATA "../../third_party/barlow/BarlowCondensed-Regular.ttf"
+IDR_FONT_MEDIUM RCDATA "../../third_party/barlow/BarlowCondensed-Medium.ttf"

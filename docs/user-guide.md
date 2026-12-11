@@ -54,7 +54,7 @@ To install by hand, download the latest `HSF-<version>.zip` from the [releases p
 
 1. Install ReShade 6.8 with add-on support into `<game>`. Pick the game's API: DirectX 9 (`d3d9.dll`), DirectX 10/11/12 (`dxgi.dll`), or Vulkan (ReShade's Vulkan layer; `ReShade.ini` sits in `<game>`). In a Vulkan game, leave no `dxgi.dll` copy of ReShade in `<game>`: it keeps the Vulkan layer out.
 2. Copy `hsf.addon64` (64-bit game) or `hsf.addon32` (32-bit game) into `<game>`, next to ReShade's DLL.
-3. Copy the `HSF_streamline` folder into `<game>`. It holds Streamline 2.14 (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll` and the rest) and `hsf-dlssg-helper64.exe`. 32-bit games need it too: Streamline has no 32-bit build, so the 64-bit helper runs DLSS-G for them.
+3. Copy the `HSF_streamline` folder into `<game>`. It holds Streamline 2.14 (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll` and the rest), `hsf-dlssg-helper64.exe` and `hsf-monitor.exe`. 32-bit games need it too: Streamline has no 32-bit build, so the 64-bit helper runs DLSS-G for them.
 4. Copy `HSF.fx` into `<game>\reshade-shaders\Shaders`. It asks LaunchPad for its flow and hands HSF the depth buffer ReShade picked.
 5. Copy `HSF.ini` from the zip into `<game>`, replacing an old one. HSF sets itself up again with it, and the menu saves your choices to it. (Without a file, HSF uses its defaults and writes one.)
 
@@ -202,6 +202,8 @@ A key set here shows beside its row at the top of the menu, as F7 does beside MU
 
 The menu's and the overlay's colours. PANEL is the panel behind the text (its border and lines follow it), ACCENT the corner mark. Click the square to pick a colour; RESET puts the default back. PRESET (DEFAULT, CRIMSON, NAVY, VIOLET, MONO) sets both at once, as the swatches in the header do; none is lit while the colours are your own. A change fades in over 0.3 s. Saved to `HSF.ini` (`UiPanel`, `UiAccent`). Green, red and amber stay as they are, because they mean good, error and warning.
 
+NUMBERS picks how the big numbers look in the menu, the overlays and HSF Monitor: SEGMENT, a digital clock's digits, or HUD, a narrow font. Saved as `NumberFont`.
+
 ### 5.8 DEBUG, for testers
 
 | Setting | What it does |
@@ -224,6 +226,26 @@ The menu's and the overlay's colours. PANEL is the panel behind the text (its bo
 - **MINI** (the default): the frames on screen (FG), the game's own frames (BASE) and the frame graph. LINE puts them on one line; STACKED puts the graph under the numbers. While nothing is generated, FG says OFF: grey, or red when HSF has a problem. The menu then says which.
 - **SIMPLE**: a see-through panel in the style of RTSS. It shows FPS out, base FPS, latency (DirectX 11 helper route only), frame time and p99, and a pacing verdict: SMOOTH, UNEVEN (p99 over 1.3x the median) or HITCHING (a frame over 2x the median, in the last 120 frames). It also has an RTSS-style line graph: white frames, red hitches, green latency and the cap as an amber dashed line.
 - **ADVANCED**: a solid panel with generation (mode, route, motion, depth, HUD, MFG-Unlocker), Reflex, FPS cap, latency parts from the driver report, and base frames (frame time, p1/p99, 1% low, hitches, pacing).
+
+### 6.1 HSF Monitor, the pop-out window
+
+The game's numbers, your PC's load and HSF's main controls outside the game, best on a second monitor. Open it with OPEN HSF MONITOR in the menu's MONITOR row, under OVERLAY; while it is open, the button says CLOSE HSF MONITOR. One window serves every game: it shows the game in front, and says NO SIGNAL while no game with HSF runs.
+
+- **With the game**: opened from the menu, it closes about five seconds after the game and opens again with the game's next start (`Monitor`, kept per game). Closing it yourself, in the menu or with its X, ends that.
+- **On its own**: start `HSF_streamline\hsf-monitor.exe` yourself, before or after the game, and it stays open until you close it, whatever the games do.
+- **Game**: FG FPS (OFF while nothing is generated, red when HSF has a problem), BASE, 1% LOW, and the frame graph with hitches in red. When nothing is generated, the reason stands in the graph's place.
+- **PC**: GPU, CPU, VRAM and RAM, each with its load, the last minute as a graph, and what else is known: temperature, clock, power, fan, the busiest CPU thread (TOP CORE), and the game's share of the memory. A reading your PC does not have is left out. The CPU's temperature needs MSI Afterburner running.
+- **Controls**: multiplier, frame gen, engine, motion, Reflex, FPS cap, overlay, number style and colour preset. They are the same settings as in HSF's menu, and a change in one shows in the other. A choice the game or your PC cannot use is dark and cannot be clicked. The window lights what HSF really uses, so a click shows a moment later.
+- **Size**: drag it anywhere to move it, drag an edge or a corner to size it. Its shape picks the arrangement: one column when narrow, two by two nearer to a square, four panels side by side when wide, and the timeline when wide and large. A narrow window keeps all controls but the multiplier behind MORE CONTROLS.
+- **Full screen**: the four corners beside the pin, or a double click, fill the monitor the window is on and leave its taskbar free. Only the numbers show. Move the mouse to the bottom edge for the controls, and move it at all for EXIT FULL SCREEN. A wide window hides its controls in the same way.
+- **Timeline**: full screen and large wide windows show frame time, GPU, CPU, VRAM and RAM as rows of graphs over the same 60 seconds, so you see what the PC did at the moment of a hitch. The frame time line is the longest frame of each half second. The three worst hitches have a red dotted line through all rows, the worst one with its length; HITCHES counts all of them in that minute.
+- **Pin**: keeps it on top of other windows. Place, size, pin and full screen are kept in `%LOCALAPPDATA%\HSF\monitor.ini`.
+
+It has the colours and the number style of the game it shows (5.7).
+
+A click on the window leaves the focus with the game, so frame generation goes on. It is drawn by the processor, not the graphics card. It talks with HSF through shared memory and never touches the game.
+
+The first time, Windows may ask whether to run it, as with any program from a downloaded zip.
 
 ## 7. Hotkeys
 

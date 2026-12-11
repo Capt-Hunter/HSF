@@ -8,6 +8,7 @@ Every file tracked in `HSF/`, and what it is for.
 |---|---|---|
 | `hsf_addon` | `hsf.addon64` / `hsf.addon32` | `hsf_addon.cpp ui.cpp dlssg_remote.cpp dx9_bridge.cpp gpu_fence9.cpp vk_bridge.cpp vk_hook.cpp score.cpp depth.cpp hud.cpp dxgi_guard.cpp safe_try.cpp hsf_log.cpp`. The 64-bit build adds `dlssg_core.cpp hdr_out.cpp` and the D3D12 modules (`HSF_SL_GAME`): `sl_game.cpp sl_bring.cpp depth_fit.cpp ngx_input.cpp frame_checks.cpp compose.cpp debug_view.cpp`, and XeMFG's `xmx.cpp xmx_discovery.cpp xmx_model.cpp lzma_dec.cpp`, and delay-loads `sl.interposer.dll`. |
 | `hsf_dlssg_helper` | `hsf-dlssg-helper64.exe` (64-bit only) | `dlssg_helper.cpp dlssg_core.cpp hsf_log.cpp hdr_out.cpp compose.cpp frame_checks.cpp nvof_flow.cpp xmx.cpp xmx_discovery.cpp xmx_model.cpp lzma_dec.cpp hook_patch.cpp safe_try.cpp` |
+| `hsf_monitor` | `hsf-monitor.exe` (64-bit only) | `monitor/monitor.cpp monitor/pc_stats.cpp monitor/monitor.rc` |
 | `d3d12_scene` | `d3d12_scene.exe` (64-bit only, built only when the NGX SDK is in the Luma checkout next to HSF) | `tests/d3d12_scene.cpp` |
 | `hsf_vk_layer` | `hsf_vk_layer64.dll` and its manifest (64-bit only) | `vk_layer.cpp` |
 | `vk_scene` | `vk_scene.exe` (64-bit only) | `tests/vk_scene.cpp` |
@@ -22,7 +23,7 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | File | What it holds |
 |---|---|
 | `hsf_addon.cpp` (≈8,700 lines) | The add-on itself: the ReShade events, `HSF.ini` load and save, the flow sources, route choice, the D3D11 native Present hook and hand-off, all DX9 hooks (Present, Reset, window, 9Ex, crash rule), the Vulkan glue, the game's colour space for HDR, Luma's DLSS data, the D3D12 route glue, the menu (`DrawPanel`), the overlays (`DrawOsd`), the LaunchPad tune, MFG-Unlocker status, the log copy, and `DllMain`. |
-| `ui.h`, `ui.cpp` | The menu's look: panel, header, row labels, choice boxes with a crossed-out mask, toggles, bars, segment digits, status box, sparkline, alert boxes. |
+| `ui.h`, `ui.cpp` | The menu's look: panel, header, row labels, choice boxes with a crossed-out mask, toggles, bars, segment and HUD digits, status box, sparkline, alert boxes. |
 | `motion_convention.h` | What a flow source's numbers mean (`uv`, `mvpx`, `px` and their negatives) and how to scale them to frame pixels. |
 | `compute_state.h` | Saves and restores the game's D3D11 compute state around HSF's dispatches (score, depth). |
 | `gpu_reserve.h` | GPU RESERVE: lowers the FPS cap a step at a time only while the card is full and the game's real frames stutter, then gives the frames back. Reads the card's load from Windows. |
@@ -53,6 +54,10 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `dlssg.h` | The D3D11/DX9 presenter's public face: `Start`, `Submit`, `Stats`, `Running`. |
 | `dlssg_remote.cpp` | The game side of the helper route: makes the shared slots and fences, starts the helper, and sends the Reflex messages. |
 | `dlssg_link.h` | The shared block between the add-on and the helper, with fixed-size fields only. |
+| `monitor_link.h` | The shared block the add-on writes for HSF Monitor, how it is read without a torn copy, and the ring of settings that comes back. |
+| `monitor/monitor.cpp` | HSF Monitor, the pop-out window: its four arrangements, the minute of frame times, the controls, full screen, its saved place. |
+| `monitor/pc_stats.h`, `monitor/pc_stats.cpp` | The PC's load, temperatures, clocks, power and memory for HSF Monitor. |
+| `hud_digits.inc` | The HUD number style's digits as shapes, made by `tools/build_hud_digits.py` from Barlow Condensed. |
 | `dlssg_slots.h` | The rings of shared textures on the game's D3D11 device. |
 | `dlssg_core.h`, `dlssg_core.cpp` | The presenter side, in the helper: Streamline set-up, the swap chain, options, tags, constants, Present, and mod loading (MFG-Unlocker). |
 | `hdr_out.h`, `hdr_out.cpp` | DLSS-G takes no FP16 (scRGB): an FP16 game's frame and HUD-less image are converted to HDR10 (display in HDR mode) or sRGB, into an R10G10B10A2 swap chain. Colour maths from RenoDX (MIT). |
@@ -115,6 +120,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | File | What it checks |
 |---|---|
 | `compose_test.cpp` | the compose pass on made-up scenes |
+| `monitor_link_test.cpp` | what the add-on tells HSF Monitor: whole copies, several games, a game that closes, the settings that come back; `feed <state> <seconds>` plays a made-up game |
 | `frame_checks_test.cpp` | cut, still and HUD classification |
 | `hdr_out_test.cpp` | FP16 to HDR10 and sRGB codes against the ST.2084 and sRGB curves |
 | `depth_test.cpp` | the depth copy and its direction finding |
