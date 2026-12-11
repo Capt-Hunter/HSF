@@ -283,6 +283,8 @@ class HelperHost final : public core::Host {
   }
   bool On() override { return g_b->on != 0; }
   bool TakeMouse() override { return g_b->menu_open != 0; }
+  bool VSync() override { return g_b->vsync != 0; }
+  bool GSync() override { return g_b->gsync != 0; }
   void NvofState(int state) override { g_b->nvof_state = state; }
   uint32_t Frames() override { return static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(g_b->frames))); }
   void AfterPresent(UINT64 id) override {

@@ -112,6 +112,10 @@ void SetOverlayWindow(bool on);
 // Before Start, for that Start only: the game swap chain's colour space (DXGI_COLOR_SPACE_TYPE), which the helper's swap chain takes on
 // (dlssg_link.h, version 14). Without it, sRGB.
 void SetColorSpace(uint32_t dxgi_color_space);
+// Any thread. true while the game presents with V-Sync on: the helper's frames then wait for the screen too (dlssg_link.h, version 17).
+void SetVSync(bool on);
+// Any thread. false: the helper leaves G-Sync alone, so it stays off while the helper shows the frames (as before version 17).
+void SetGSync(bool on);
 // Any thread. Reflex's FPS cap (frames on screen per second, real + generated, as DLSS-G counts them; 0 = no cap) and boost. Applied on
 // the game thread's next FrameStart.
 void SetReflex(uint32_t fps_cap, bool boost);

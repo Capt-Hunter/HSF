@@ -92,6 +92,8 @@ uint32_t g_early = 0;  // game frames that waited at their start (FrameStart), a
 LONGLONG g_early_ticks = 0;
 uint32_t g_cap_fps = 0;
 bool g_boost = false;
+bool g_vsync = false;  // SetVSync
+bool g_gsync = true;   // SetGSync
 bool g_overlay_window = false;  // SetOverlayWindow, for the next Start only
 uint32_t g_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;  // SetColorSpace, for the next Start only
 uint32_t g_frame_counter = 0;  // Streamline frame indices of the game's frames: never repeated in this process
@@ -256,6 +258,8 @@ bool Create(Remote& r, ID3D11Device* game_device, HWND window, UINT width, UINT 
   r.b->color_space = static_cast<int32_t>(g_color_space);
   g_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   r.b->sleep_on = g_sleep_on ? 1 : 0;
+  r.b->vsync = g_vsync ? 1 : 0;
+  r.b->gsync = g_gsync ? 1 : 0;
   r.b->tensor_allowed = hsf::safetry::Allowed("X1_tensor") ? 1 : 0;
 
   // The helper, suspended until its handles are in the block. Its folder holds Streamline's 64-bit DLLs (and no 32-bit dxgi.dll).
@@ -636,6 +640,16 @@ void SetColorSpace(uint32_t dxgi_color_space) { g_color_space = dxgi_color_space
 
 void SetMenuOpen(bool open) {
   if (g_r) g_r->b->menu_open = open ? 1 : 0;
+}
+
+void SetVSync(bool on) {
+  g_vsync = on;
+  if (g_r) g_r->b->vsync = on ? 1 : 0;
+}
+
+void SetGSync(bool on) {
+  g_gsync = on;
+  if (g_r) g_r->b->gsync = on ? 1 : 0;
 }
 
 void SetReflex(uint32_t fps_cap, bool boost) {

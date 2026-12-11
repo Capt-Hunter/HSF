@@ -4,6 +4,8 @@
 // ends itself with TerminateProcess (like a crash: no clean-up code runs). Prints the helper's pid; tools/helper_exit_test.ps1 checks it is gone.
 // Usage: helper_exit_test <helper.exe> <ms> [nojob|stop]   (nojob = the helper's own watchdog only; stop = set the stop flag like the add-on's
 // Stop, keep the game alive 5 s more and report whether the helper ended by itself, then die)
+// V-Sync: `vsync` hands frames over as fast as the helper takes them and switches the game's V-Sync off, on and off again, a quarter of `ms` each. The
+// helper must present at the screen's rate while it is on and faster while it is off. Its window does not take the focus.
 // HDR10 eye test: `hdr10` hands over R10G10B10A2 frames in HDR10 (ST.2084), left half 100 nits, right half 400 nits, and tells the helper the
 // game's colour space is HDR10 (dlssg_link.h, version 14). With Windows HDR on, the right half must glow clearly brighter than the left.
 // `hdr10bug` sends the same frames as sRGB, as before version 14: both halves look like flat greys.
@@ -36,6 +38,7 @@ int wmain(int argc, wchar_t** argv) {
   if (argc < 3) return 1;
   const bool use_job = argc < 4 || wcscmp(argv[3], L"nojob") != 0;
   const bool stop_first = argc >= 4 && wcscmp(argv[3], L"stop") == 0;
+  const bool vsync = argc >= 4 && wcscmp(argv[3], L"vsync") == 0;
   const DWORD run_ms = static_cast<DWORD>(_wtoi(argv[2]));
   const bool hdr = argc >= 4 && wcsncmp(argv[3], L"hdr10", 5) == 0;
   const bool hdr_bug = hdr && wcscmp(argv[3], L"hdr10bug") == 0;
@@ -49,8 +52,9 @@ int wmain(int argc, wchar_t** argv) {
   RegisterClassW(&wc);
   RECT rect{0, 0, static_cast<LONG>(W), static_cast<LONG>(H)};
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
-  const HWND window = CreateWindowW(L"HSF_EXIT_TEST", L"HSF helper exit test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, rect.right - rect.left,
+  const HWND window = CreateWindowExW(vsync ? WS_EX_NOACTIVATE : 0, L"HSF_EXIT_TEST", L"HSF helper exit test", WS_OVERLAPPEDWINDOW | (vsync ? 0 : WS_VISIBLE), 100, 100, rect.right - rect.left,
                                     rect.bottom - rect.top, nullptr, nullptr, wc.hInstance, nullptr);
+  if (vsync) ShowWindow(window, SW_SHOWNOACTIVATE);
 
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> immediate;
@@ -125,7 +129,26 @@ int wmain(int argc, wchar_t** argv) {
   // Frames every 16 ms (a coloured clear, slot check like the add-on), window messages pumped.
   const ULONGLONG end = GetTickCount64() + run_ms;
   UINT64 id = 1;
+  // The V-Sync test's parts: the helper's frames in each, counted from a second after the switch.
+  int part = 0, counted_from = 0;
+  ULONGLONG part_start = GetTickCount64();
+  bool counting = false;
   while (GetTickCount64() < end) {
+    if (vsync) {
+      const ULONGLONG now = GetTickCount64();
+      // The first part starts once the helper presents.
+      if (part == 0 && b->real == 0) part_start = now;
+      if (!counting && now - part_start >= 1000) counting = true, counted_from = b->real;
+      if (now - part_start >= run_ms / 4) {
+        const double seconds = static_cast<double>(now - part_start - 1000) / 1000.0;
+        std::printf("V-Sync %s: helper presents %.1f/s\n", b->vsync != 0 ? "on" : "off", (b->real - counted_from) / seconds);
+        std::fflush(stdout);
+        if (++part == 3) break;
+        b->vsync = part == 1 ? 1 : 0;
+        part_start = now;
+        counting = false;
+      }
+    }
     MSG message;
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
     if (id <= hsf::dlssg_link::RING || consumed->GetCompletedValue() >= id - hsf::dlssg_link::RING) {
@@ -144,7 +167,7 @@ int wmain(int argc, wchar_t** argv) {
       context->Signal(ready.Get(), id++);
       context->Flush();
     }
-    Sleep(16);
+    if (!vsync) Sleep(16);
   }
   std::printf("helper state %d, frames handed over %llu, helper presented %d\n", b->state, static_cast<unsigned long long>(id - 1), b->real);
   if (stop_first) {

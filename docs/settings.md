@@ -66,6 +66,8 @@ Older files may still have `Presenter`, `Generated` and `Pacing`. They belonged 
 | `FpsCap` | `0` | 0 none, 30 to 1000 (1 to 29 read as 30) | Live | All | A cap on frames **shown** (real plus generated). With DLSS-G it is Reflex's frame limit, sent as 1000000/cap. Without DLSS-G, HSF's own limiter holds the game thread after its Present. |
 | `ReflexSleep` | `1` | 0, 1 | Live | D3D11, DX9, D3D12-B | The menu's REFLEX OFF/ON. 0 sends Reflex markers but never sleeps the game thread. |
 | `ReflexBoost` | `0` | 0, 1 | Live | All | Reflex low latency plus boost (keeps GPU clocks up). On D3D12-G HSF sends the game's Reflex options again with its cap and boost. |
+| `FollowVSync` | `1` | 0, 1 | Live | D3D11, DX9, Vulkan | DLSS-G's frames wait for the screen while the game's own V-Sync is on, so nothing tears. 0: they never wait, as before. |
+| `GSync` | `1` | 0, 1 | Live | D3D11, DX9, Vulkan | G-Sync keeps working while HSF shows the frames, if it is on for the game in NVIDIA's settings. 0: it stays off then, as before. |
 | `GameQueue1` | `1` | 0, 1 | Live | D3D11, DX9 | With DLSS-G, the game's device queues at most 1 frame (`SetMaximumFrameLatency`). |
 
 ## 4. D3D12 routes
