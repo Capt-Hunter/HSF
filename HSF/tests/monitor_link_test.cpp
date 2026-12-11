@@ -90,6 +90,7 @@ Stats Sample(const std::string& state, int frame) {
   s.low_fps = 54.f;
   if (state != "old") {
     s.controls = 1;
+    s.frames_total = static_cast<uint64_t>(frame) + FRAMES;
     s.fps_cap = g_set.fps_cap;
     s.multiplier_pick = state == "two" ? 2 : g_set.multiplier_pick;
     s.multiplier_off = state == "two" ? 0x1E : 0;

@@ -8,249 +8,42 @@
 //
 // hsf-monitor.exe                   opens the window, or brings the open one to the front
 // hsf-monitor.exe --picture <file>  writes the window as a .bmp and ends (for tests): [--width <pixels>] [--height <pixels>] [--full] [--more]
-//                                   [--controls] [--seconds <of graph>]
+//                                   [--controls] [--seconds <of graph>] [--page list|report|timeline|compare]
+// --sessions <folder>               recorded sessions from there instead of %LOCALAPPDATA%\HSF\Sessions (for tests)
 #include <windows.h>
 #include <windowsx.h>
 
-#include <d2d1.h>
-#include <dwrite_3.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
-#include <wrl/client.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "../monitor_link.h"
+#include "canvas.h"
 #include "monitor_res.h"
 #include "pc_stats.h"
+#include "recorder.h"
+#include "session_view.h"
 
 namespace {
 
-using Microsoft::WRL::ComPtr;
+using namespace hsf::canvas;
 namespace link = hsf::monitor;
+namespace pages = hsf::pages;
 
 constexpr const wchar_t* CLASS_NAME = hsf::monitor::WINDOW_CLASS;
 constexpr const wchar_t* TITLE = L"HSF Monitor";
 
-constexpr float PAD = 16.f;
 constexpr uint64_t QUIET_MS = 2000;  // no new numbers for this long: the game is paused, loading or minimised
-
-// The colours that carry meaning are HSF's menu's and stay as they are. The panel and the accent are the player's (HSF's COLOURS section).
-constexpr uint32_t TEXT = 0xE8ECE6, DIM = 0x9AA69F, RED = 0xF05246, AMBER = 0xFFB428;
-
-struct Look {
-  uint32_t panel = 0, accent = 0, border = 0, line = 0, lane = 0;
-  bool hud = true;  // the HUD digits, else the segment ones
-  void SetColours(uint32_t panel_rgb, uint32_t accent_rgb) {
-    panel = panel_rgb & 0xFFFFFF;
-    accent = accent_rgb & 0xFFFFFF;
-    // The same steps from the panel's colour as in HSF's menu (ui.cpp, ThemeApply).
-    const auto lighter = [&](uint32_t r, uint32_t g, uint32_t b) {
-      return std::min((panel >> 16) + r, 255u) << 16 | std::min((panel >> 8 & 255u) + g, 255u) << 8 | std::min((panel & 255u) + b, 255u);
-    };
-    border = lighter(54, 62, 56);
-    line = lighter(30, 36, 32);
-    lane = lighter(9, 11, 10);
-  }
-  Look() { SetColours(link::COLOURS[0][0], link::COLOURS[0][1]); }
-} g_look;
-
-// ---- Drawing ----
-
-struct Canvas {
-  ComPtr<ID2D1Factory> d2d;
-  ComPtr<IDWriteFactory5> dwrite;
-  ComPtr<IDWriteInMemoryFontFileLoader> loader;
-  ComPtr<IDWriteFontCollection1> fonts;
-  ComPtr<ID2D1DCRenderTarget> target;
-  ComPtr<ID2D1SolidColorBrush> brush;
-  ComPtr<ID2D1StrokeStyle> dots;
-  HDC dc = nullptr;
-  HBITMAP bitmap = nullptr;
-  void* pixels = nullptr;
-  int width = 0, height = 0;
-} g;
-
-bool AddFont(IDWriteFontSetBuilder1* builder, int id) {
-  const HRSRC found = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
-  if (found == nullptr) return false;
-  const void* const data = LockResource(LoadResource(nullptr, found));
-  ComPtr<IDWriteFontFile> file;
-  return SUCCEEDED(g.loader->CreateInMemoryFontFileReference(g.dwrite.Get(), data, SizeofResource(nullptr, found), nullptr, &file)) &&
-         SUCCEEDED(builder->AddFontFile(file.Get()));
-}
-
-bool StartDrawing() {
-  if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g.d2d.GetAddressOf()))) return false;
-  if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory5), reinterpret_cast<IUnknown**>(g.dwrite.GetAddressOf())))) return false;
-  // Barlow Condensed from this program's own resources. Without it the window still works, in a Windows font.
-  ComPtr<IDWriteFontSetBuilder1> builder;
-  ComPtr<IDWriteFontSet> set;
-  if (SUCCEEDED(g.dwrite->CreateInMemoryFontFileLoader(&g.loader)) && SUCCEEDED(g.dwrite->RegisterFontFileLoader(g.loader.Get())) &&
-      SUCCEEDED(g.dwrite->CreateFontSetBuilder(&builder)) && AddFont(builder.Get(), IDR_FONT_REGULAR) && AddFont(builder.Get(), IDR_FONT_MEDIUM) &&
-      SUCCEEDED(builder->CreateFontSet(&set)))
-    g.dwrite->CreateFontCollectionFromFontSet(set.Get(), &g.fonts);
-  const D2D1_RENDER_TARGET_PROPERTIES properties =
-      D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f);
-  if (FAILED(g.d2d->CreateDCRenderTarget(&properties, &g.target))) return false;
-  if (FAILED(g.target->CreateSolidColorBrush(D2D1::ColorF(0), &g.brush))) return false;
-  const float pattern[] = {1.f, 3.f};
-  g.d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10.f, D2D1_DASH_STYLE_CUSTOM),
-                           pattern, 2, &g.dots);
-  g.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-  g.dc = CreateCompatibleDC(nullptr);
-  return g.dc != nullptr;
-}
-
-// The picture the window is copied from, `width` x `height` pixels.
-bool SizeCanvas(int width, int height) {
-  if (g.bitmap != nullptr && g.width == width && g.height == height) return true;
-  BITMAPINFO info{};
-  info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
-  void* pixels = nullptr;
-  const HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-  if (bitmap == nullptr) return false;
-  SelectObject(g.dc, bitmap);
-  if (g.bitmap != nullptr) DeleteObject(g.bitmap);
-  g.bitmap = bitmap;
-  g.pixels = pixels;
-  g.width = width;
-  g.height = height;
-  return true;
-}
-
-ID2D1SolidColorBrush* Colour(uint32_t rgb, float alpha = 1.f) {
-  g.brush->SetColor(D2D1::ColorF(rgb, alpha));
-  return g.brush.Get();
-}
-
-void Line(float x0, float y0, float x1, float y1, uint32_t rgb, float thick = 1.f, float alpha = 1.f) {
-  g.target->DrawLine({x0, y0}, {x1, y1}, Colour(rgb, alpha), thick);
-}
-
-float Right();
-void Dotted(float y) { g.target->DrawLine({PAD, y}, {Right(), y}, Colour(g_look.border), 1.f, g.dots.Get()); }
-
-enum class At { left, centre, right };
-
-// One line of text, ready to draw. `limit`: the most width it may take (0 = any), then it is cut with "...".
-bool LayOut(const std::wstring& text, float size, bool medium, float limit, ComPtr<IDWriteTextLayout>* out, float* out_width, float* baseline) {
-  ComPtr<IDWriteTextLayout>& layout = *out;
-  ComPtr<IDWriteTextFormat> format;
-  if (FAILED(g.dwrite->CreateTextFormat(g.fonts ? L"Barlow" : L"Segoe UI", g.fonts.Get(), medium ? DWRITE_FONT_WEIGHT_MEDIUM : DWRITE_FONT_WEIGHT_NORMAL,
-                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_CONDENSED, size, L"en-us", &format)))
-    return false;
-  format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-  if (FAILED(g.dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format.Get(), 4000.f, 400.f, layout.ReleaseAndGetAddressOf()))) return false;
-  ComPtr<IDWriteTextLayout1> spaced;
-  if (SUCCEEDED(layout.As(&spaced))) spaced->SetCharacterSpacing(0.f, size > 24.f ? 0.f : 0.5f, 0.f, {0, static_cast<UINT32>(text.size())});
-  DWRITE_TEXT_METRICS metrics{};
-  layout->GetMetrics(&metrics);
-  float width = metrics.widthIncludingTrailingWhitespace;
-  if (limit > 0.f && width > limit) {
-    ComPtr<IDWriteInlineObject> sign;
-    g.dwrite->CreateEllipsisTrimmingSign(format.Get(), &sign);
-    const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-    layout->SetTrimming(&trimming, sign.Get());
-    layout->SetMaxWidth(limit);
-    layout->GetMetrics(&metrics);
-    width = std::min(metrics.widthIncludingTrailingWhitespace, limit);
-  }
-  DWRITE_LINE_METRICS line{};
-  UINT32 lines = 0;
-  layout->GetLineMetrics(&line, 1, &lines);
-  *out_width = width;
-  *baseline = line.baseline;
-  return true;
-}
-
-// Text with its baseline on `y`; returns its width. `limit`: the most width it may take, then it is cut with "...". `draw` false only measures.
-float Text(const std::wstring& text, float x, float y, float size, uint32_t rgb, bool medium = false, At at = At::left, float limit = 0.f, bool draw = true) {
-  if (text.empty()) return 0.f;
-  // Laid out once and kept: the same few texts are drawn 20 times a second.
-  struct Kept {
-    ComPtr<IDWriteTextLayout> layout;
-    float width = 0.f, baseline = 0.f;
-  };
-  static std::unordered_map<std::wstring, Kept> s_kept;
-  if (s_kept.size() > 1500) s_kept.clear();
-  wchar_t look[48];
-  swprintf_s(look, L"|%.1f|%d|%.1f", size, medium ? 1 : 0, limit);
-  Kept& kept = s_kept[text + look];
-  if (kept.layout == nullptr && !LayOut(text, size, medium, limit, &kept.layout, &kept.width, &kept.baseline)) return 0.f;
-  if (!draw) return kept.width;
-  const float left = at == At::left ? x : at == At::right ? x - kept.width : x - kept.width * 0.5f;
-  g.target->DrawTextLayout({left, y - kept.baseline}, kept.layout.Get(), Colour(rgb), D2D1_DRAW_TEXT_OPTIONS_NONE);
-  return kept.width;
-}
-
-float TextWidth(const std::wstring& text, float size, bool medium = false) { return Text(text, 0.f, 0.f, size, 0, medium, At::left, 0.f, false); }
-
-// Text in a thin outlined box, its left edge on `x` and its text's baseline on `y`; returns the box's width.
-float Box(const std::wstring& text, float x, float y, float size, uint32_t rgb, bool draw = true) {
-  const float side = size * 0.6f, width = TextWidth(text, size, true) + side * 2.f;
-  if (!draw) return width;
-  g.target->DrawRectangle({x + 0.5f, y - size * 0.95f, x + width - 0.5f, y + size * 0.26f}, Colour(rgb), 1.f);
-  Text(text, x + side, y, size, rgb, true);
-  return width;
-}
-
-// A big number whose digits stand `height` high on the baseline `y`; returns its width. In the player's number style: HSF's segment digits
-// (ui.cpp, SegmentText) or the HUD font's.
-float Number(const std::wstring& text, float x, float y, float height, uint32_t rgb, bool draw = true) {
-  if (g_look.hud || text.find_first_not_of(L"0123456789OF.") != std::wstring::npos) return Text(text, x, y, height / 0.7f, rgb, true, At::left, 0.f, draw);
-  static constexpr uint8_t SEGMENTS[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
-  const float w = height * 0.48f, t = height * 0.105f, gap = t * 0.18f, mid = height * 0.5f, top = y - height;
-  ID2D1SolidColorBrush* const brush = Colour(rgb);
-  const float start = x;
-  for (const wchar_t c : text) {
-    if (c == L'.') {
-      if (draw) g.target->FillRectangle({x, y - t, x + t, y}, brush);
-      x += t * 2.3f;
-      continue;
-    }
-    const uint8_t s = c == L'O' ? SEGMENTS[0] : c == L'F' ? 0x71 : SEGMENTS[c - L'0'];
-    const auto bar = [&](int bit, float x0, float y0, float x1, float y1) {
-      if (draw && (s >> bit & 1) != 0) g.target->FillRectangle({x + x0, top + y0, x + x1, top + y1}, brush);
-    };
-    bar(0, t + gap, 0.f, w - t - gap, t);
-    bar(1, w - t, t + gap, w, mid - gap);
-    bar(2, w - t, mid + gap, w, height - t - gap);
-    bar(3, t + gap, height - t, w - t - gap, height);
-    bar(4, 0.f, mid + gap, t, height - t - gap);
-    bar(5, 0.f, t + gap, t, mid - gap);
-    bar(6, t + gap, mid - t * 0.5f, w - t - gap, mid + t * 0.5f);
-    x += w + t * 1.3f;
-  }
-  return x - start;
-}
-
-std::wstring Wide(const char* text) {
-  wchar_t wide[256] = L"";
-  MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, 255);
-  return wide;
-}
-
-std::wstring Upper(std::wstring text) {
-  if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
-  return text;
-}
-
-template <typename... T>
-std::wstring Format(const wchar_t* format, T... values) {
-  wchar_t text[128];
-  _snwprintf_s(text, _TRUNCATE, format, values...);
-  return text;
-}
 
 // ---- What is shown ----
 
@@ -344,7 +137,7 @@ bool Controls() { return g_view.game && g_view.stats.controls != 0; }
 // ---- The window's contents ----
 
 // What the mouse can do, and where: filled while drawing, so a click always means what is on screen.
-enum class Act { none, pin, close, full, more, set, cap };
+enum class Act { none, pin, close, full, more, set, cap, record, sessions, live, page, saved_open, saved_delete, saved_away };
 struct Hot {
   D2D1_RECT_F at{};
   Act act = Act::none;
@@ -361,6 +154,65 @@ float g_reveal = 0.f;       // the hidden controls: 0 away, 1 up
 bool g_mouse_awake = false;  // the mouse moved over the window a moment ago
 int g_cap_drag = -1;        // the FPS cap under the mouse while its bar is dragged
 
+// ---- Recording ----
+
+hsf::session::Recorder g_recorder;
+// What the line at the bottom says after a recording.
+struct Saved {
+  ULONGLONG at = 0;         // 0: nothing to say
+  std::wstring path;        // empty: nothing was kept, and `title` says why
+  std::wstring title;
+  hsf::session::Summary numbers;
+} g_saved;
+constexpr ULONGLONG SAVED_MS = 20000;
+
+bool Paged() { return pages::Shown() != pages::Page::none; }
+// An older HSF does not count its frames, so it cannot be recorded.
+bool CanRecord() { return g_view.game && g_view.stats.frames_total != 0; }
+
+hsf::session::Pc ForSession(const hsf::pc::Reading& r) {
+  hsf::session::Pc pc;
+  pc.gpu_load = r.gpu_load;
+  pc.gpu_temp = r.gpu_temp;
+  pc.gpu_mhz = r.gpu_mhz;
+  pc.gpu_watts = r.gpu_watts;
+  pc.vram_used = r.vram_used;
+  pc.vram_total = r.vram_total;
+  pc.cpu_load = r.cpu_load;
+  pc.cpu_top = r.cpu_top;
+  pc.cpu_temp = r.cpu_temp;
+  pc.cpu_mhz = r.cpu_mhz;
+  pc.cpu_watts = r.cpu_watts;
+  pc.ram_used = r.ram_used;
+  pc.ram_total = r.ram_total;
+  return pc;
+}
+
+void StopRecording() {
+  if (!g_recorder.Running()) return;
+  const bool failed = g_recorder.Failed();
+  g_saved = {};
+  g_saved.at = GetTickCount64();
+  if (g_recorder.Stop(&g_saved.path, &g_saved.numbers)) g_saved.title = failed ? L"SAVED UP TO A DISK ERROR" : L"SESSION SAVED";
+  else g_saved.title = failed ? L"COULD NOT WRITE THE RECORDING" : L"TOO SHORT, NOT SAVED";
+  if (Paged()) pages::Reload();
+}
+
+void ToggleRecording() {
+  if (g_recorder.Running()) return StopRecording();
+  if (!CanRecord()) return;
+  g_saved = {};
+  const auto snapshot = std::make_shared<hsf::pc::Snapshot>();
+  const bool ok = g_recorder.Start(g_shown_pid, pages::Folder(), g_pc.now.gpu_name, g_pc.now.cpu_name, [snapshot](hsf::session::Pc* out) {
+    if (!hsf::pc::Get(snapshot.get())) return false;
+    *out = ForSession(snapshot->now);
+    return true;
+  });
+  if (ok) return;
+  g_saved.at = GetTickCount64();
+  g_saved.title = L"COULD NOT START THE RECORDING";
+}
+
 // Four arrangements, picked by the window's shape and size: one column, two by two, four across, and the timeline for a big wide window and full
 // screen. Each is laid out in units of its own and scaled to the window; room that is left over goes to the graphs.
 enum class Shape { narrow, square, wide, timeline };
@@ -373,31 +225,45 @@ struct Layout {
 constexpr float ROW = 23.f;        // one row of controls
 constexpr float HEAD = 38.f, FOOT = 34.f;
 constexpr int MORE_ROWS = 8;       // rows behind MORE CONTROLS
+constexpr int CONTROL_ROWS = MORE_ROWS + 1;
 
 bool Across(Shape shape) { return shape == Shape::wide || shape == Shape::timeline; }
-bool ControlsInside(Shape shape) { return !g_full && !Across(shape); }
+bool ControlsInside(Shape shape, bool full = g_full) { return !full && !Across(shape); }
 
-D2D1_SIZE_F LeastSize(Shape shape) {
-  if (shape == Shape::timeline) return {960.f, 510.f};
+D2D1_SIZE_F LeastSize(Shape shape, bool full = g_full) {
+  // As large as the pages, so both have the same scale and the header stays where it is.
+  if (shape == Shape::timeline) return {pages::WIDTH, pages::HEIGHT};
   if (shape == Shape::wide) return {640.f, 360.f};
-  if (shape == Shape::square) return {680.f, HEAD + 66.f + 232.f + 12.f + (ControlsInside(shape) ? ROW * 5.f + 12.f : 0.f) + FOOT};
-  return {400.f, HEAD + 112.f + 212.f + 8.f + (ControlsInside(shape) ? ROW * 2.f + 12.f + (g_more ? ROW * MORE_ROWS : 0.f) : 0.f) + FOOT};
+  if (shape == Shape::square) return {680.f, HEAD + 66.f + 232.f + 12.f + (ControlsInside(shape, full) ? ROW * 5.f + 12.f : 0.f) + FOOT};
+  return {400.f, HEAD + 112.f + 212.f + 8.f + (ControlsInside(shape, full) ? ROW * 2.f + 12.f + (g_more ? ROW * MORE_ROWS : 0.f) : 0.f) + FOOT};
 }
 
-Layout LayoutFor(int width, int height) {
+// The live numbers in a window of this size.
+Layout LiveLayout(int width, int height, bool full) {
   Layout l;
   const float shape = static_cast<float>(width) / static_cast<float>(std::max(height, 1));
   // The timeline's text is small: a window under its own size in pixels gets four across.
-  const bool big = g_full || (width >= 960 && height >= 510);
+  const bool big = full || (width >= 960 && height >= 540);
   l.shape = shape >= 1.5f ? (big ? Shape::timeline : Shape::wide) : shape >= 1.05f ? Shape::square : Shape::narrow;
-  const D2D1_SIZE_F least = LeastSize(l.shape);
+  const D2D1_SIZE_F least = LeastSize(l.shape, full);
   l.scale = std::min(static_cast<float>(width) / least.width, static_cast<float>(height) / least.height);
   l.w = static_cast<float>(width) / l.scale;
   l.h = static_cast<float>(height) / l.scale;
   return l;
 }
 
+Layout LayoutFor(int width, int height) {
+  if (!Paged()) return LiveLayout(width, height, g_full);
+  Layout l;
+  l.shape = Shape::timeline;
+  l.scale = std::min(static_cast<float>(width) / pages::WIDTH, static_cast<float>(height) / pages::HEIGHT);
+  l.w = static_cast<float>(width) / l.scale;
+  l.h = static_cast<float>(height) / l.scale;
+  return l;
+}
+
 float Right() { return g_at.w - PAD; }
+void Dotted(float y) { g.target->DrawLine({PAD, y}, {Right(), y}, Colour(g_look.border), 1.f, g.dots.Get()); }
 bool Inside(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
 bool Hovered(Act act, link::Set what = link::Set::enabled, int value = 0) {
   Hot hot;
@@ -414,7 +280,7 @@ float TwoLines(float x, float y, const std::wstring& upper, const std::wstring& 
 }
 
 struct GameNumbers {
-  std::wstring out, out_ms, base, base_ms, low;
+  std::wstring out, out_ms, times, base, base_ms, low;  // times: the multiplier, empty while nothing is generated
   uint32_t out_colour = DIM, colour = DIM;
 };
 
@@ -424,6 +290,7 @@ GameNumbers ReadNumbers() {
   const bool on = s.generating != 0;
   n.out = on ? Format(L"%.0f", s.out_fps) : L"OFF";
   n.out_ms = on && s.out_fps > 0.f ? Format(L"%.1f MS", 1000.f / s.out_fps) : L"-- MS";
+  if (on) n.times = Format(L"%uX", s.multiplier);
   n.base = Format(L"%.0f", s.base_fps);
   n.base_ms = s.base_fps > 0.f ? Format(L"%.1f MS", 1000.f / s.base_fps) : L"-- MS";
   n.low = s.low_fps > 0.f ? Format(L"%.0f", s.low_fps) : L"";
@@ -432,11 +299,13 @@ GameNumbers ReadNumbers() {
   return n;
 }
 
-// A number and its two small lines. Returns the room both take, the same for any number of as many digits, so nothing beside them shakes.
+// A number and its two small lines, with the multiplier over them when there is one. Returns the room all take, the same for any number of as many digits,
+// so nothing beside them shakes.
 float NumberWithLines(float x, float y, float height, const std::wstring& number, uint32_t rgb, const std::wstring& upper, const std::wstring& lower, float size,
-                      bool draw = true) {
+                      bool draw = true, const std::wstring& times = {}) {
   const float digits = Number(number, x, y, height, rgb, draw), least = Number(number.size() < 3 ? L"00" : L"000", 0.f, 0.f, height, 0, false);
   const float gap = height * 0.1f + 4.f;
+  if (draw && !times.empty()) Text(times, x + digits + gap, y - size * 2.34f, size * 1.1f, g_view.quiet ? DIM : g_look.accent, true);
   return std::max(digits, least) + gap + std::max(TwoLines(x + digits + gap, y, upper, lower, size, draw), TextWidth(L"00.0 MS", size));
 }
 
@@ -508,7 +377,7 @@ void DrawGame() {
     // The frames shown fill the height, the other two stand one over the other beside them.
     const float big = high * 0.60f, lesser = high * 0.25f, size = std::clamp(high * 0.125f, 12.f, 20.f);
     const float base = top + high * 0.5f + big * 0.5f;
-    float x = PAD + NumberWithLines(PAD, base, big, n.out, n.out_colour, L"FG FPS", n.out_ms, size) + 22.f;
+    float x = PAD + NumberWithLines(PAD, base, big, n.out, n.out_colour, L"FG FPS", n.out_ms, size, true, n.times) + 22.f;
     const float upper = base - big + lesser;
     float width = NumberWithLines(x, upper, lesser, n.base, n.colour, L"BASE", n.base_ms, size * 0.9f);
     if (!n.low.empty()) width = std::max(width, NumberWithLines(x, base, lesser, n.low, n.colour, L"1%", L"LOW", size * 0.9f));
@@ -518,14 +387,14 @@ void DrawGame() {
   }
   if (g_at.shape == Shape::square) {
     const float y = top + high * 0.5f + 17.f;
-    float x = PAD + NumberWithLines(PAD, y, 34.f, n.out, n.out_colour, L"FG FPS", n.out_ms, 12.f) + 16.f;
+    float x = PAD + NumberWithLines(PAD, y, 34.f, n.out, n.out_colour, L"FG FPS", n.out_ms, 12.f, true, n.times) + 16.f;
     x += NumberWithLines(x, y, 20.f, n.base, n.colour, L"BASE", n.base_ms, 12.f) + 14.f;
     if (!n.low.empty()) x += NumberWithLines(x, y, 20.f, n.low, n.colour, L"1%", L"LOW", 12.f);
     DrawFramesOrNote({x, top + 8.f, Right(), end - 8.f});
     return;
   }
   const float y = top + 46.f;
-  NumberWithLines(PAD, y, 36.f, n.out, n.out_colour, L"FG FPS", n.out_ms, 12.f);
+  NumberWithLines(PAD, y, 36.f, n.out, n.out_colour, L"FG FPS", n.out_ms, 12.f, true, n.times);
   const float base_width = NumberWithLines(0.f, 0.f, 22.f, n.base, 0, L"BASE", n.base_ms, 12.f, false);
   const float low_width = Number(n.low, 0.f, 0.f, 22.f, 0, false) + 6.f + TextWidth(L"LOW", 12.f);
   const float low_x = Right() - low_width;
@@ -575,34 +444,6 @@ std::vector<Panel> ReadPanels() {
   return all;
 }
 
-// The last minute of one load, filled under its line. `most` is the value at the top; where there is no reading the line has a gap.
-void DrawLoad(const std::vector<float>& line, const D2D1_RECT_F& at, uint32_t rgb, float most = 100.f, float fill = 0.16f) {
-  Line(at.left, at.bottom, at.right, at.bottom, g_look.line);
-  const float step = (at.right - at.left) / static_cast<float>(hsf::pc::HISTORY - 1), height = at.bottom - at.top;
-  const float x0 = at.right - step * static_cast<float>(line.size()) + step;
-  const auto point = [&](size_t i) { return D2D1_POINT_2F{x0 + step * static_cast<float>(i), at.bottom - std::clamp(line[i] / most, 0.f, 1.f) * height}; };
-  const auto shape = [&](size_t from, size_t to, bool closed) {
-    ComPtr<ID2D1PathGeometry> path;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(g.d2d->CreatePathGeometry(&path)) || FAILED(path->Open(&sink))) return ComPtr<ID2D1PathGeometry>();
-    sink->BeginFigure(closed ? D2D1_POINT_2F{point(from).x, at.bottom} : point(from), closed ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
-    for (size_t i = closed ? from : from + 1; i < to; ++i) sink->AddLine(point(i));
-    if (closed) sink->AddLine({point(to - 1).x, at.bottom});
-    sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
-    sink->Close();
-    return path;
-  };
-  for (size_t from = 0; from < line.size();) {
-    size_t to = from;
-    while (to < line.size() && line[to] >= 0.f) ++to;
-    if (to - from >= 2) {
-      if (const auto under = shape(from, to, true)) g.target->FillGeometry(under.Get(), Colour(rgb, fill));
-      if (const auto over = shape(from, to, false)) g.target->DrawGeometry(over.Get(), Colour(rgb), 1.2f);
-    }
-    from = to + 1;
-  }
-}
-
 void DrawPanel(const Panel& p, const D2D1_RECT_F& at) {
   const std::wstring load = p.load >= 0.f ? Format(L"%.0f", p.load) : L"--";
   const float width = at.right - at.left;
@@ -612,7 +453,7 @@ void DrawPanel(const Panel& p, const D2D1_RECT_F& at) {
     Text(p.name, at.left, mid, 15.f, p.rgb, true);
     const float sign = Text(L"%", graph - 10.f, mid, 12.f, p.rgb, false, At::right);
     Number(load, graph - 13.f - sign - Number(load, 0.f, 0.f, 14.f, 0, false), mid, 14.f, p.rgb);
-    DrawLoad(*p.line, {graph, at.top + 2.f, at.right, low}, p.rgb);
+    DrawLoad(*p.line, {graph, at.top + 2.f, at.right, low}, p.rgb, 100.f, 0.16f, hsf::pc::HISTORY);
     float x = at.left;
     for (const auto& [text, rgb] : p.readings) x += Text(text, x, at.bottom - 4.f, 12.5f, rgb) + 13.f;
     return;
@@ -629,7 +470,7 @@ void DrawPanel(const Panel& p, const D2D1_RECT_F& at) {
   if (!p.model.empty() && TextWidth(p.model, 11.5f) <= room) Text(p.model, at.left + name + 8.f, head, 11.5f, DIM);
   const float line = size * 1.35f;
   const float lines = wide ? 2.f : 1.f, low = at.bottom - line * lines - 3.f;
-  DrawLoad(*p.line, {at.left, head + 8.f, at.right, low}, p.rgb);
+  DrawLoad(*p.line, {at.left, head + 8.f, at.right, low}, p.rgb, 100.f, 0.16f, hsf::pc::HISTORY);
   float x = at.left;
   for (size_t i = 0; i < p.readings.size(); ++i) {
     const auto& [text, rgb] = p.readings[i];
@@ -659,7 +500,6 @@ void DrawPanels(const D2D1_RECT_F& at) {
 
 // ---- The timeline ----
 
-void Outline(const D2D1_RECT_F& at, uint32_t rgb) { g.target->DrawRectangle({at.left + 0.5f, at.top + 0.5f, at.right - 0.5f, at.bottom - 0.5f}, Colour(rgb), 1.f); }
 
 // The game's numbers in one outlined row: the frames shown, then a cell for each of the others.
 void DrawTimelineGame() {
@@ -673,6 +513,7 @@ void DrawTimelineGame() {
   const float digits = Number(n.out, at.left + 14.f, base, big, n.out_colour), room = std::max(digits, Number(L"000", 0.f, 0.f, big, 0, false));
   const float beside = at.left + 14.f + digits + 12.f;
   Text(L"FG FPS", beside, base - 25.f, 14.f, DIM);
+  Text(n.times, beside, base - 45.f, 30.f, g_view.quiet ? DIM : g_look.accent, true);
   Text(n.out_ms, beside, base, 20.f, n.out_colour, true);
   const float from = at.left + 14.f + room + 12.f + TextWidth(L"00.0 MS", 20.f, true) + 18.f;
 
@@ -785,7 +626,7 @@ void DrawTimeline(const D2D1_RECT_F& at) {
     for (const float y : {graph.top, middle}) g.target->DrawLine({left, y}, {right, y}, Colour(g_look.line), 1.f, g.dots.Get());
     Text(Format(L"%.0f", lane.most), left - 6.f, graph.top + 5.f, 10.f, DIM, false, At::right);
     Text(Format(L"%.0f", lane.most * 0.5f), left - 6.f, middle + 3.5f, 10.f, DIM, false, At::right);
-    DrawLoad(lane.line, graph, first ? g_look.accent : TEXT, lane.most, first ? 0.16f : 0.09f);
+    DrawLoad(lane.line, graph, first ? g_look.accent : TEXT, lane.most, first ? 0.16f : 0.09f, hsf::pc::HISTORY);
     Outline({at.left, top, at.right, end}, g_look.border);
     if (first) g.target->FillRectangle({at.left, top, at.left + 3.f, end}, Colour(g_look.accent));
     Text(lane.name, at.left + 14.f, top + high * 0.5f - 10.f, 14.f, DIM, true);
@@ -838,6 +679,22 @@ void Choices(float x, float y, std::initializer_list<const wchar_t*> names, int 
     x += WordBox(name, x, y, i + first == picked, (off >> i & 1u) != 0, Act::set, what, i + first) + 4.f;
     ++i;
   }
+}
+
+// REC, with the recording's length while it runs; its left edge on `x`. Returns its width.
+float RecordButton(float x, float y, bool draw = true) {
+  const bool on = g_recorder.Running(), can = on || CanRecord();
+  const std::wstring text = on ? L"REC " + hsf::session::Length(g_recorder.Seconds()) : std::wstring(L"REC");
+  const float width = TextWidth(text, SMALL, on) + 26.f;
+  if (!draw) return width;
+  const bool over = can && Hovered(Act::record);
+  const uint32_t rgb = on ? RED : !can ? g_look.border : over ? TEXT : DIM;
+  const float middle = y + ROW * 0.5f;
+  Outline({x, y + 2.f, x + width, y + ROW - 3.f}, on ? RED : !can ? g_look.line : over ? DIM : g_look.border);
+  g.target->FillEllipse({{x + 11.f, middle - 0.5f}, 3.6f, 3.6f}, Colour(can ? RED : g_look.border, on || over ? 1.f : 0.7f));
+  Text(text, x + 20.f, middle + SMALL * 0.36f, SMALL, rgb, on);
+  if (can) AddHot({x, y + 2.f, x + width, y + ROW - 3.f}, Act::record);
+  return width;
 }
 
 // The FPS cap's bar, remembered so a drag knows what each place on it means.
@@ -917,11 +774,11 @@ void DrawControl(int row, float x, float y, float width) {
   }
 }
 
-// All nine rows in one or two columns; returns the height they take.
+// All rows in one or two columns; returns the height they take.
 float DrawAllControls(float top, bool draw) {
-  const int columns = g_at.w >= 600.f ? 2 : 1, rows = (9 + columns - 1) / columns;
+  const int count = CONTROL_ROWS, columns = g_at.w >= 600.f ? 2 : 1, rows = (count + columns - 1) / columns;
   const float gap = 24.f, width = (Right() - PAD - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns);
-  for (int i = 0; draw && i < 9; ++i) DrawControl(i, PAD + (width + gap) * static_cast<float>(i % columns), top + ROW * static_cast<float>(i / columns), width);
+  for (int i = 0; draw && i < count; ++i) DrawControl(i, PAD + (width + gap) * static_cast<float>(i % columns), top + ROW * static_cast<float>(i / columns), width);
   return ROW * static_cast<float>(rows);
 }
 
@@ -931,7 +788,10 @@ void DrawNoControls(float top, float height) {
 }
 
 void DrawWindowControls(float top, float end) {
-  if (!Controls()) return DrawNoControls(top, end - top);
+  if (!Controls()) {
+    DrawNoControls(top, end - top);
+    return;
+  }
   if (g_at.shape == Shape::square) {
     DrawAllControls(top, true);
     return;
@@ -959,6 +819,30 @@ void DrawHiddenControls() {
   Line(0.f, top, g_at.w, top, g_look.accent);
   if (Controls()) DrawAllControls(top + 12.f, true);
   else DrawNoControls(top, height);
+}
+
+// After a recording: what was saved, to open or to throw away.
+void DrawSaved() {
+  if (g_saved.at == 0) return;
+  const float height = Across(g_at.shape) ? 52.f : 62.f, top = g_at.h - height;  // whole rows of the controls under it
+  std::erase_if(g_hot, [&](const Hot& hot) { return hot.at.bottom > top; });
+  g.target->FillRectangle({0.f, top, g_at.w, g_at.h}, Colour(g_look.panel));
+  Line(0.f, top, g_at.w, top, g_look.accent);
+  const bool kept = !g_saved.path.empty();
+  Text(g_saved.title, PAD, top + (kept ? 22.f : 31.f), 15.f, kept ? TEXT : AMBER, true);
+  float x = Right();
+  const auto button = [&](const wchar_t* text, Act act, bool lit) {
+    x -= TextWidth(text, SMALL) + 12.f;
+    WordBox(text, x, top + (kept ? 4.f : 15.f), lit, false, act, link::Set::enabled, 0);
+    x -= 5.f;
+  };
+  button(kept ? L"LATER" : L"OK", Act::saved_away, false);
+  if (!kept) return;
+  button(L"DELETE", Act::saved_delete, false);
+  button(L"OPEN", Act::saved_open, true);
+  const hsf::session::Summary& n = g_saved.numbers;
+  Text(hsf::session::Length(n.seconds) + Format(L" // %.0f FPS // 1%% LOW %.0f // ", n.base_fps, n.low_fps) + hsf::session::Hitches(n.hitches), PAD, top + 41.f, 12.5f, DIM, false, At::left,
+       Right() - PAD);
 }
 
 // ---- Around them ----
@@ -995,14 +879,7 @@ float DrawButtons(float y) {
     Line(c.x - 4.f, c.y - 4.f, c.x + 4.f, c.y + 4.f, rgb, 1.2f);
     Line(c.x - 4.f, c.y + 4.f, c.x + 4.f, c.y - 4.f, rgb, 1.2f);
   }
-  if (g_full) {
-    const std::wstring words = L"EXIT FULL SCREEN";
-    const float width = TextWidth(words, 12.f);
-    const D2D1_RECT_F at{x - width, y - 15.f, x + 2.f, y + 7.f};
-    Text(words, x, y, 12.f, Hovered(Act::full) ? TEXT : DIM, false, At::right);
-    AddHot(at, Act::full);
-    return x - width - 12.f;
-  }
+  if (g_full) return x - 4.f;
   {
     // A push pin, in the accent's colour while the window stays on top.
     const auto [c, rgb] = place(Act::pin, g_pinned);
@@ -1022,32 +899,73 @@ float DrawButtons(float y) {
   return x - 4.f;
 }
 
-void DrawHeader() {
-  const bool timeline = g_at.shape == Shape::timeline;
-  const float SIZE = timeline ? 14.f : 12.f;
-  const bool buttons = !g_full || g_mouse_awake;
-  const float y = Across(g_at.shape) ? 24.f : 26.f;
-  float end = Right();
-  if (buttons) end = DrawButtons(y) - 4.f;
-  const std::wstring api = g_view.game && g_view.stats.api[0] != '\0' ? L" // " + Wide(g_view.stats.api) : L"";
-  if (Across(g_at.shape) || g_full) {
-    // Game, state, clock.
-    end -= Text(Clock(), end, y, SIZE, g_look.accent, false, At::right) + 16.f;
-    const std::wstring game = g_view.game ? GameName() + api : L"HSF // MONITOR";
-    const float left = PAD + Text(game, PAD, y, SIZE, timeline ? TEXT : DIM, timeline, At::left, (end - PAD) * 0.45f) + 16.f;
-    const std::wstring state = StateText();
-    const float room = end - left, width = std::min(TextWidth(state, SIZE), room);
-    if (room > 40.f) Text(state, std::clamp(g_at.w * 0.5f - width * 0.5f, left, std::max(left, end - width)), y, SIZE, DIM, false, At::left, room);
-    if (!timeline) Dotted(y + 10.f);
-    return;
+// The clock, in room that fits any time of the day: what stands left of it keeps its place.
+float ClockWidth() {
+  SYSTEMTIME late{};
+  late.wYear = 2026, late.wMonth = late.wDay = 1, late.wHour = 22;
+  wchar_t clock[32] = L"";
+  GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &late, nullptr, clock, 32);
+  for (wchar_t& c : clock)
+    if (c >= L'0' && c <= L'9') c = L'0';
+  return std::max(TextWidth(Upper(clock), 14.f), TextWidth(Clock(), 14.f));
+}
+
+// The right end of the header, the same in every window and on every page so nothing in it moves: REC, LIVE, SESSIONS, the clock and the window's buttons.
+// What grows or comes and goes (REC's length, EXIT FULL SCREEN) does so on the left. Returns its left edge.
+constexpr float HEAD_Y = 24.f;
+float DrawStrip(bool clock) {
+  const float y = HEAD_Y - 16.f;
+  float x = Right() - 30.f;
+  if (!g_full || g_mouse_awake) x = DrawButtons(HEAD_Y) - 4.f;
+  if (clock) {
+    Text(Clock(), x, HEAD_Y, 14.f, g_look.accent, false, At::right);
+    x -= ClockWidth() + 12.f;
   }
-  const std::wstring left = L"HSF // MONITOR";
-  Text(left, PAD, y, SIZE, DIM);
-  // The game's name is cut before the API is.
-  const float room = end - PAD - TextWidth(left, SIZE) - 16.f, api_width = TextWidth(api, SIZE);
-  Text(api, end, y, SIZE, DIM, false, At::right);
-  Text(g_view.game ? GameName() : L"NO GAME", end - api_width, y, SIZE, DIM, false, At::right, room - api_width);
-  Dotted(HEAD);
+  const auto word = [&](const wchar_t* text, Act act, bool lit) {
+    x -= TextWidth(text, SMALL) + 12.f;
+    WordBox(text, x, y, lit, false, act, link::Set::enabled, 0);
+    x -= 5.f;
+  };
+  word(L"SESSIONS", Act::sessions, Paged());
+  word(L"LIVE", Act::live, !Paged());
+  x -= RecordButton(0.f, 0.f, false);
+  RecordButton(x, y);
+  x -= 12.f;
+  if (g_full) {
+    const std::wstring words = L"EXIT FULL SCREEN";
+    const float width = TextWidth(words, 12.f);
+    if (g_mouse_awake) {
+      Text(words, x, HEAD_Y, 12.f, Hovered(Act::full) ? TEXT : DIM, false, At::right);
+      AddHot({x - width, HEAD_Y - 15.f, x + 2.f, HEAD_Y + 7.f}, Act::full);
+    }
+    x -= width + 12.f;
+  }
+  return x;
+}
+
+// Small windows have their clock at the bottom, and a page opened from one has none.
+bool g_pages_clock = true;
+
+void DrawPagesHeader() {
+  const float end = DrawStrip(g_full || g_pages_clock);
+  Text(pages::Title(), PAD, HEAD_Y, 14.f, TEXT, true, At::left, end - PAD);
+}
+
+void DrawHeader() {
+  const bool timeline = g_at.shape == Shape::timeline, across = Across(g_at.shape);
+  const float size = timeline ? 14.f : 12.f, end = DrawStrip(across || g_full);
+  // The API only where there is room for it.
+  const std::wstring api = g_view.game && g_at.shape != Shape::narrow && g_view.stats.api[0] != '\0' ? L" // " + Wide(g_view.stats.api) : L"";
+  const std::wstring game = g_view.game ? GameName() + api : L"HSF // MONITOR";
+  if (across || g_full) {
+    const float left = PAD + Text(game, PAD, HEAD_Y, size, timeline ? TEXT : DIM, timeline, At::left, (end - PAD) * 0.55f) + 16.f;
+    const std::wstring state = StateText();
+    const float room = end - left, width = std::min(TextWidth(state, size), room);
+    if (room > 40.f) Text(state, std::clamp(g_at.w * 0.5f - width * 0.5f, left, std::max(left, end - width)), HEAD_Y, size, DIM, false, At::left, room);
+  } else {
+    Text(game, PAD, HEAD_Y, size, DIM, false, At::left, end - PAD);
+  }
+  if (!timeline) Dotted(across || g_full ? HEAD_Y + 10.f : HEAD);
 }
 
 // The state in words on the left, the clock on the right.
@@ -1083,8 +1001,22 @@ D2D1_RECT_F Place() {
   return {PAD, g_at.strip_end + 6.f, Right(), end - (ControlsInside(g_at.shape) ? ROW * 2.f + 12.f + (g_more ? ROW * MORE_ROWS : 0.f) : 0.f)};
 }
 
+// The window's edge, its top left corner in the accent's colour.
+void DrawEdge() {
+  g.target->DrawRectangle({0.5f, 0.5f, g_at.w - 0.5f, g_at.h - 0.5f}, Colour(g_look.border), 1.f);
+  Line(0.f, 0.5f, 10.f, 0.5f, g_look.accent);
+  Line(0.5f, 0.f, 0.5f, 10.f, g_look.accent);
+}
+
 void Contents(const D2D1_RECT_F& panels) {
   g_hot.clear();
+  if (Paged()) {
+    DrawPagesHeader();
+    pages::Draw(g_at.w, g_at.h, 38.f);
+    DrawSaved();
+    DrawEdge();
+    return;
+  }
   DrawHeader();
   DrawGame();
   if (g_at.shape != Shape::timeline) Dotted(g_at.strip_end);
@@ -1095,10 +1027,8 @@ void Contents(const D2D1_RECT_F& panels) {
   }
   if (!Across(g_at.shape) && !g_full) DrawFooter();
   if (!ControlsInside(g_at.shape)) DrawHiddenControls();
-  // The window's edge, its top left corner in the accent's colour.
-  g.target->DrawRectangle({0.5f, 0.5f, g_at.w - 0.5f, g_at.h - 0.5f}, Colour(g_look.border), 1.f);
-  Line(0.f, 0.5f, 10.f, 0.5f, g_look.accent);
-  Line(0.5f, 0.f, 0.5f, 10.f, g_look.accent);
+  DrawSaved();
+  DrawEdge();
 }
 
 // Draws into the canvas, `width` x `height` pixels. `part`: only the game's numbers and graph, the part that changes all the time; `drawn` is what
@@ -1161,11 +1091,14 @@ int ReadNumber(const wchar_t* key, int fallback) {
 void WriteNumber(const wchar_t* key, int value) { WritePrivateProfileStringW(L"Monitor", key, std::to_wstring(value).c_str(), g_ini); }
 
 RECT g_window_rect{};  // the window's own place, kept while it is full screen
+RECT g_live_rect{};    // the same for the live numbers, kept while the pages have a larger window
+bool g_grew = false;   // they do
 
 void SavePlace(HWND window) {
   RECT at{};
   if (IsIconic(window) || !GetWindowRect(window, &at)) return;
   if (g_full) at = g_window_rect;
+  if (g_grew) at = g_live_rect;
   WriteNumber(L"X", at.left);
   WriteNumber(L"Y", at.top);
   WriteNumber(L"Width", at.right - at.left);
@@ -1180,6 +1113,8 @@ void SavePlace(HWND window) {
 
 int LeastWidth(UINT dpi) { return MulDiv(260, dpi, 96); }
 int LeastHeight(UINT dpi) { return MulDiv(200, dpi, 96); }
+
+void SlideControls(HWND window, bool up);
 
 // Draws and puts the picture on the window. `part`: only the game's numbers, which change all the time.
 void Refresh(HWND window, bool part = false) {
@@ -1214,6 +1149,45 @@ void SetFull(HWND window, bool full) {
   const RECT to = full ? FullPlace(MonitorFromRect(&g_window_rect, MONITOR_DEFAULTTONEAREST)) : g_window_rect;
   SetWindowPos(window, g_pinned ? HWND_TOPMOST : HWND_NOTOPMOST, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOACTIVATE);
   SavePlace(window);
+  Refresh(window);
+}
+
+// The pages need a larger window than the small one the numbers fit in. It grows from its top right corner and keeps its scale, so the header's buttons
+// stay under the mouse, inside its monitor; after the pages it gets its place back.
+RECT PagesPlace(HWND window, const RECT& live) {
+  MONITORINFO info{sizeof(info)};
+  GetMonitorInfoW(MonitorFromRect(&live, MONITOR_DEFAULTTONEAREST), &info);
+  const RECT& work = info.rcWork;
+  const Layout now = LiveLayout(live.right - live.left, live.bottom - live.top, false);
+  g_pages_clock = Across(now.shape);
+  if (now.shape == Shape::timeline) return live;
+  const float scale = std::max(now.scale, static_cast<float>(GetDpiForWindow(window)) / 96.f);
+  const LONG width = std::min(std::lround(pages::WIDTH * scale), work.right - work.left), height = std::min(std::lround(pages::HEIGHT * scale), work.bottom - work.top);
+  const LONG x = std::clamp(live.right - width, work.left, work.right - width), y = std::clamp(live.top, work.top, work.bottom - height);
+  return {x, y, x + width, y + height};
+}
+
+// After a page was opened, or the last one closed.
+void PagesChanged(HWND window, bool before) {
+  if (before == Paged()) return Refresh(window);
+  static RECT s_grown{};
+  g_hover = {};
+  SlideControls(window, false);
+  if (!g_full) GetWindowRect(window, &g_window_rect);
+  if (Paged()) {
+    g_live_rect = g_window_rect;
+    g_window_rect = s_grown = PagesPlace(window, g_live_rect);
+    g_grew = std::memcmp(&g_window_rect, &g_live_rect, sizeof(RECT)) != 0;
+  } else {
+    if (g_grew) {
+      // Moved meanwhile: the small one goes along.
+      OffsetRect(&g_live_rect, g_window_rect.right - s_grown.right, g_window_rect.top - s_grown.top);
+      g_window_rect = g_live_rect;
+    }
+    g_grew = false;
+  }
+  const RECT& to = g_window_rect;
+  if (!g_full) SetWindowPos(window, nullptr, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
   Refresh(window);
 }
 
@@ -1276,10 +1250,23 @@ bool RestChanged() {
   const size_t from = offsetof(link::Stats, multiplier_pick);
   const bool changed = s_game != g_view.game || s_quiet != g_view.quiet || s.pid != s_before.pid || s.enabled != s_before.enabled || s.generating != s_before.generating ||
                        s.multiplier != s_before.multiplier || s.fps_cap != s_before.fps_cap || s.note_kind != s_before.note_kind ||
-                       std::memcmp(reinterpret_cast<const char*>(&s) + from, reinterpret_cast<const char*>(&s_before) + from, sizeof(s) - from) != 0;
+                       std::memcmp(reinterpret_cast<const char*>(&s) + from, reinterpret_cast<const char*>(&s_before) + from, offsetof(link::Stats, frames_total) - from) != 0;
   s_before = s;
   s_game = g_view.game;
   s_quiet = g_view.quiet;
+  return changed;
+}
+
+// The same for a recording: its clock, its end, and the line about it that goes away.
+bool RecordingChanged() {
+  static int s_second = -1;
+  static bool s_saved = false;
+  if (g_recorder.Running() && (g_recorder.GameGone() || g_recorder.Failed())) StopRecording();
+  if (g_saved.at != 0 && g_view.game && GetTickCount64() - g_saved.at > SAVED_MS) g_saved = {};
+  const int second = g_recorder.Running() ? static_cast<int>(g_recorder.Seconds()) : -1;
+  const bool saved = g_saved.at != 0, changed = second != s_second || saved != s_saved;
+  s_second = second;
+  s_saved = saved;
   return changed;
 }
 
@@ -1314,7 +1301,8 @@ bool GameGone() {
   static uint64_t s_wanted = 0;
   const uint64_t now = GetTickCount64();
   if (s_wanted == 0 || g_asked != 0) s_wanted = now;
-  return g_with_game && now - s_wanted > GAME_GONE_MS;
+  // A recording is ended first, and the line about it waits for the player.
+  return g_with_game && !g_recorder.Running() && g_saved.at == 0 && !Paged() && now - s_wanted > GAME_GONE_MS;
 }
 
 // Closed by the player, here or in HSF's menu: it does not come back with the next start of the game.
@@ -1341,6 +1329,36 @@ void Clicked(HWND window, const Hot& hot) {
     case Act::more:
       ToggleMore(window);
       return;
+    case Act::record:
+      ToggleRecording();
+      Refresh(window);
+      return;
+    case Act::sessions:
+    case Act::live:
+    case Act::page:
+    case Act::saved_open: {
+      const bool before = Paged();
+      if (hot.act == Act::sessions) pages::Open(pages::Page::list);
+      if (hot.act == Act::live) pages::Open(pages::Page::none);
+      if (hot.act == Act::page) pages::Click(hot.value);
+      if (hot.act == Act::saved_open) {
+        pages::Reload();
+        pages::OpenSession(std::exchange(g_saved, {}).path);
+      }
+      PagesChanged(window, before);
+      return;
+    }
+    case Act::saved_delete:
+      if (!pages::Delete(g_saved.path)) {
+        g_saved.title = L"COULD NOT DELETE IT";
+        Refresh(window);
+        return;
+      }
+      [[fallthrough]];
+    case Act::saved_away:
+      g_saved = {};
+      Refresh(window);
+      return;
     case Act::set:
       Send(hot.what, hot.value);  // what is shown changes when HSF says it did
       return;
@@ -1359,7 +1377,9 @@ void MouseMoved(HWND window, int x, int y) {
   g_mouse_over = true;
   bool redraw = false;
   if (!g_mouse_awake && GetTickCount64() - g_mouse_at < AWAKE_MS) g_mouse_awake = redraw = true;
-  if (!ControlsInside(g_at.shape)) {
+  if (Paged()) {
+    if (pages::Hover(static_cast<float>(x) / g_at.scale, static_cast<float>(y) / g_at.scale)) redraw = true;
+  } else if (!ControlsInside(g_at.shape)) {
     // Up when the mouse comes near the bottom, away when it leaves their panel.
     const float units = static_cast<float>(y) / g_at.scale;
     if (units > g_at.h - 46.f) SlideControls(window, true);
@@ -1374,6 +1394,8 @@ void MouseMoved(HWND window, int x, int y) {
   TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
   TrackMouseEvent(&track);
 }
+
+bool g_page_drag = false;  // the mouse moves something on a page
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   const int x = GET_X_LPARAM(lparam), y = GET_Y_LPARAM(lparam);
@@ -1409,9 +1431,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         }
         TakeFrames();
         if (RestChanged()) all = true;
-        else if (!slow && !all) Refresh(window, true);
+        else if (!slow && !all && !Paged()) Refresh(window, true);
       }
-      if (all) Refresh(window);
+      const bool recording = RecordingChanged();
+      if (Paged()) {
+        // Nothing moves on a page but its clock and what it says.
+        static std::wstring s_clock;
+        std::wstring clock = Clock();
+        all = pages::Tick() || clock != s_clock;
+        s_clock = std::move(clock);
+      }
+      if (all || recording) Refresh(window);
       return 0;
     }
     case WM_LBUTTONDOWN:
@@ -1419,11 +1449,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       g_pressed = HotAt(x, y);
       if (g_pressed.act == Act::cap) {
         DragCap(window, x, false);
+      } else if (g_pressed.act == Act::page && pages::Press(g_pressed.value, static_cast<float>(x) / g_at.scale, static_cast<float>(y) / g_at.scale)) {
+        g_page_drag = true;
+        Refresh(window);
       } else if (g_pressed.act == Act::none) {
         g_drag = DragAt(window, x, y);
         GetCursorPos(&g_drag_from);
         GetWindowRect(window, &g_drag_rect);
-        if (g_full) SlideControls(window, true);  // a tap, where there is no mouse to move
+        if (g_full && !Paged()) SlideControls(window, true);  // a tap, where there is no mouse to move
       }
       return 0;
     case WM_LBUTTONDBLCLK:
@@ -1433,33 +1466,56 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       return 0;
     case WM_MOUSEMOVE:
       if (g_cap_drag >= 0) DragCap(window, x, false);
-      else if (g_drag != 0) Dragged(window);
+      else if (g_page_drag) {
+        pages::Drag(static_cast<float>(x) / g_at.scale, static_cast<float>(y) / g_at.scale);
+        Refresh(window);
+      } else if (g_drag != 0) Dragged(window);
       else MouseMoved(window, x, y);
       return 0;
     case WM_MOUSELEAVE:
       g_hover = {};
       g_mouse_over = g_mouse_awake = false;
+      pages::Hover(-1.f, -1.f);
       SlideControls(window, false);
       Refresh(window);
       return 0;
     case WM_LBUTTONUP: {
       const Hot released = HotAt(x, y), pressed = g_pressed;
-      const bool moved = g_drag != 0;
+      const bool moved = g_drag != 0, page_drag = g_page_drag;
       if (g_cap_drag >= 0) DragCap(window, x, true);
       g_pressed = {};
       ReleaseCapture();  // ends the drag too, below
       if (moved) SavePlace(window);
-      if (pressed.act != Act::none && pressed.act != Act::cap && pressed.Same(released)) Clicked(window, pressed);
+      if (pressed.act != Act::none && pressed.act != Act::cap && !page_drag && pressed.Same(released)) Clicked(window, pressed);
       return 0;
     }
     case WM_CAPTURECHANGED:
       g_drag = 0;
       g_cap_drag = -1;
+      g_page_drag = false;
+      return 0;
+    case WM_MOUSEWHEEL: {
+      // Windows gives the wheel to the window under the mouse, with the focus or without.
+      if (!Paged()) return 0;
+      POINT at{x, y};
+      ScreenToClient(window, &at);
+      const float notches = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / static_cast<float>(WHEEL_DELTA);
+      if (pages::Wheel(notches, static_cast<float>(at.x) / g_at.scale, static_cast<float>(at.y) / g_at.scale)) Refresh(window);
+      return 0;
+    }
+    case WM_HOTKEY:
+      ToggleRecording();
+      Refresh(window);
       return 0;
     case WM_KEYDOWN:
       // Only when the window has the focus (Alt+Tab): a click never gives it.
       if (wparam == VK_F11) SetFull(window, !g_full);
-      if (wparam == VK_ESCAPE) SetFull(window, false);
+      if (wparam == VK_ESCAPE && Paged()) {
+        pages::Back();
+        PagesChanged(window, true);
+      } else if (wparam == VK_ESCAPE) {
+        SetFull(window, false);
+      }
       return 0;
     case WM_SETCURSOR:
       if (LOWORD(lparam) == HTCLIENT) {
@@ -1495,6 +1551,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       return 0;
     case WM_ERASEBKGND:
       return 1;
+    case WM_PRINTCLIENT:
+      BitBlt(reinterpret_cast<HDC>(wparam), 0, 0, g.width, g.height, g.dc, 0, 0, SRCCOPY);
+      return 0;
     case WM_PAINT: {
       PAINTSTRUCT paint{};
       const HDC dc = BeginPaint(window, &paint);
@@ -1510,6 +1569,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       TellClosed();
       break;
     case WM_DESTROY:
+      StopRecording();
       SavePlace(window);
       PostQuitMessage(0);
       return 0;
@@ -1552,9 +1612,12 @@ RECT StartPlace() {
 
 }  // namespace
 
+void hsf::pages::AddHot(const D2D1_RECT_F& at, int id) { ::AddHot(at, Act::page, link::Set::enabled, id); }
+bool hsf::pages::Over(int id) { return Hovered(Act::page, link::Set::enabled, id); }
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  const wchar_t* picture = nullptr;
+  const wchar_t *picture = nullptr, *page = L"", *sessions = nullptr;
   int picture_width = 400, picture_height = 0, picture_seconds = 4;
   int count = 0;
   LPWSTR* const args = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -1564,9 +1627,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (wcscmp(args[i], L"--width") == 0) picture_width = std::clamp(_wtoi(next()), 100, 8000);
     if (wcscmp(args[i], L"--height") == 0) picture_height = std::clamp(_wtoi(next()), 100, 8000);
     if (wcscmp(args[i], L"--seconds") == 0) picture_seconds = std::clamp(_wtoi(next()), 1, 120);
+    if (wcscmp(args[i], L"--page") == 0) page = next();
+    if (wcscmp(args[i], L"--sessions") == 0) sessions = next();
     if (wcscmp(args[i], L"--full") == 0) g_full = true;
     if (wcscmp(args[i], L"--more") == 0) g_more = true;
-    if (wcscmp(args[i], L"--controls") == 0) g_reveal = 1.f;
+    if (wcscmp(args[i], L"--controls") == 0) g_reveal = 1.f, g_mouse_awake = true;
   }
 
   if (picture == nullptr) {
@@ -1587,7 +1652,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (picture == nullptr) MessageBoxW(nullptr, L"HSF Monitor could not start Direct2D.", TITLE, MB_ICONERROR);
     return 1;
   }
+  pages::SetFolder(sessions != nullptr ? sessions : hsf::session::Folder());
   if (picture != nullptr) {
+    for (const auto& [name, which] : {std::pair{L"list", pages::Page::list}, {L"report", pages::Page::report}, {L"timeline", pages::Page::timeline}, {L"compare", pages::Page::compare}})
+      if (wcscmp(page, name) == 0) pages::Open(which);
     ReadGames();
     hsf::pc::Start(true);
     // A few readings, so the graphs have a line.
@@ -1604,6 +1672,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   FindIni();
+  if (sessions != nullptr) wcscpy_s(g_ini, (std::wstring(sessions) + L"\\monitor.ini").c_str());  // a test keeps off the player's own
   g_pinned = ReadNumber(L"OnTop", 1) != 0;
   g_more = ReadNumber(L"MoreControls", 0) != 0;
   g_look.SetColours(static_cast<uint32_t>(ReadNumber(L"Panel", link::COLOURS[0][0])), static_cast<uint32_t>(ReadNumber(L"Accent", link::COLOURS[0][1])));
@@ -1629,6 +1698,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   ShowWindow(window, SW_SHOWNOACTIVATE);
   if (was_full) SetFull(window, true);
   SetTimer(window, TICK_TIMER, 50, nullptr);
+  // For a game that has the mouse. Not when another program has these keys already.
+  if (ReadNumber(L"RecordKey", 1) != 0) RegisterHotKey(window, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9);
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
     TranslateMessage(&message);

@@ -68,6 +68,9 @@ struct Stats {
   uint32_t hud_numbers = 0;                          // 0 SEGMENT, 1 HUD
   // The monitor comes and goes with this game (HSF.ini Monitor): GetTickCount64 of when HSF started it, 1 when it was open already. 0 = it does not.
   uint64_t monitor_asked = 0;
+  // Every real frame since the game started: the newest is the last of `frames`. A recording (monitor/recorder.h) knows from it which ones are new,
+  // and whether any were lost. 0 from an older HSF, which cannot be recorded.
+  uint64_t frames_total = 0;
 };
 
 // A monitor is open, whoever started it.
@@ -85,7 +88,7 @@ struct Block {
   uint32_t reserved = 0;
   Stats stats;
 };
-static_assert(sizeof(wchar_t) == 2 && offsetof(Block, stats) == 16 && offsetof(Stats, frames) == 52 && offsetof(Stats, game) == 532 && offsetof(Stats, controls) == 1028 && sizeof(Stats) == 1112,
+static_assert(sizeof(wchar_t) == 2 && offsetof(Block, stats) == 16 && offsetof(Stats, frames) == 52 && offsetof(Stats, game) == 532 && offsetof(Stats, controls) == 1028 && offsetof(Stats, frames_total) == 1112 && sizeof(Stats) == 1120,
               "the shared layout changed: only add fields at the end of Stats, then update the size here");
 
 inline void BlockName(int index, wchar_t (&name)[32]) {

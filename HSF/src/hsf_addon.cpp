@@ -9507,6 +9507,7 @@ void OnMonitorFrame(effect_runtime* runtime) {
   m.base_fps = v.base_fps;
   static_assert(hsf::monitor::FRAMES == MENU_HISTORY);
   m.frame_count = static_cast<uint32_t>(ReadFrames(m.frames));
+  m.frames_total = g_menu_write;
   const PaceVerdict pace = ReadPace(m.frames, m.frame_count);
   m.pace = static_cast<hsf::monitor::Pace>(pace.level);
   m.low_fps = pace.low_fps;
