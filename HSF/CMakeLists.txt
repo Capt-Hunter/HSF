@@ -58,12 +58,14 @@ else()
   target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hsf_minhook)
   target_link_options(hsf_dlssg_helper PRIVATE "/ENTRY:wmainCRTStartup" "/DELAYLOAD:sl.interposer.dll")
   # HSF Monitor, the pop-out stats window (src/monitor): a program of its own that reads what the add-on writes (monitor_link.h). Goes in HSF_streamline.
-  add_executable(hsf_monitor WIN32 src/monitor/monitor.cpp src/monitor/pc_stats.cpp src/monitor/monitor.rc)
+  add_executable(hsf_monitor WIN32 src/monitor/monitor.cpp src/monitor/canvas.cpp src/monitor/session.cpp src/monitor/recorder.cpp src/monitor/session_view.cpp src/monitor/pc_stats.cpp src/monitor/monitor.rc)
   set_target_properties(hsf_monitor PROPERTIES OUTPUT_NAME "hsf-monitor")
   target_link_libraries(hsf_monitor PRIVATE d2d1 dwrite shcore pdh ntdll)
+  # Offline test of HSF Monitor's recordings, no game needed (build\x64\session_test.exe). With "sample" it writes made-up sessions.
+  add_executable(session_test tests/session_test.cpp src/monitor/session.cpp src/monitor/recorder.cpp)
   # Offline check that XeMFG finds its 54 programs in either mod's file (build\x64\xmx_programs_test.exe <file>...).
   add_executable(xmx_programs_test tests/xmx_programs_test.cpp src/lzma_dec.cpp)
-  # Offline test of the compose pass, no game needed (buildd\compose_test.exe).
+  # Offline test of the compose pass, no game needed (build\x64\compose_test.exe).
   add_executable(compose_test tests/compose_test.cpp src/compose.cpp src/frame_checks.cpp)
   target_link_libraries(compose_test PRIVATE d3d12 dxgi d3dcompiler)
   target_link_options(compose_test PRIVATE "/ENTRY:wmainCRTStartup")

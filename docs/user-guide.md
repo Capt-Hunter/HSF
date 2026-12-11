@@ -235,7 +235,7 @@ The game's numbers, your PC's load and HSF's main controls outside the game, bes
 
 - **With the game**: opened from the menu, it closes about five seconds after the game and opens again with the game's next start (`Monitor`, kept per game). Closing it yourself, in the menu or with its X, ends that.
 - **On its own**: start `HSF_streamline\hsf-monitor.exe` yourself, before or after the game, and it stays open until you close it, whatever the games do.
-- **Game**: FG FPS (OFF while nothing is generated, red when HSF has a problem), BASE, 1% LOW, and the frame graph with hitches in red. When nothing is generated, the reason stands in the graph's place.
+- **Game**: FG FPS (OFF while nothing is generated, red when HSF has a problem) with the multiplier beside it, such as 4X, BASE, 1% LOW, and the frame graph with hitches in red. When nothing is generated, the reason stands in the graph's place.
 - **PC**: GPU, CPU, VRAM and RAM, each with its load, the last minute as a graph, and what else is known: temperature, clock, power, fan, the busiest CPU thread (TOP CORE), and the game's share of the memory. A reading your PC does not have is left out. The CPU's temperature needs MSI Afterburner running.
 - **Controls**: multiplier, frame gen, engine, motion, Reflex, FPS cap, overlay, number style and colour preset. They are the same settings as in HSF's menu, and a change in one shows in the other. A choice the game or your PC cannot use is dark and cannot be clicked. The window lights what HSF really uses, so a click shows a moment later.
 - **Size**: drag it anywhere to move it, drag an edge or a corner to size it. Its shape picks the arrangement: one column when narrow, two by two nearer to a square, four panels side by side when wide, and the timeline when wide and large. A narrow window keeps all controls but the multiplier behind MORE CONTROLS.
@@ -244,6 +244,27 @@ The game's numbers, your PC's load and HSF's main controls outside the game, bes
 - **Pin**: keeps it on top of other windows. Place, size, pin and full screen are kept in `%LOCALAPPDATA%\HSF\monitor.ini`.
 
 It has the colours and the number style of the game it shows (5.7).
+
+#### Recording a session
+
+Press REC in HSF Monitor while a game runs, or Ctrl+Shift+F9 from inside the game. REC shows how long the recording runs. Nothing records on its own. It ends when you press REC or the keys again, when the game closes, or when you close HSF Monitor, and it is always kept. A line then says SESSION SAVED, with OPEN and DELETE.
+
+LIVE and SESSIONS, beside REC, switch between the running game's numbers and what you recorded; the one you are in is lit. The three stay at the top right in every window and on every page. A small window grows for the recordings and gets its size back with LIVE.
+
+- **Sessions**: every recording with its game, date, length, engine, FG FPS, BASE, 1% LOW and hitches. Click one to open its report.
+- **Report**: the numbers of the whole session, its frame times in one graph, and its hitches with the GPU's and the CPU's load at that moment. A high CPU load with a low GPU load there means the graphics card was waiting for the processor. Click a hitch to see it close up.
+- **Timeline**: frame time, GPU, CPU, VRAM and RAM over the same time. The strip on top is the whole session: drag the lit part to move. The mouse wheel zooms, dragging a graph moves it, < HITCH and HITCH > go from one to the next, and REPORT goes back to the report. With the mouse on the graphs, the big numbers are those of that moment; otherwise they are the average of what is shown.
+- **Compare**: tick two sessions to see their numbers side by side and their graphs over each other, for example XeMFG against DLSS-G in the same place of a game.
+
+SAVE CSV writes one line per frame to `Documents\HSF`, for a spreadsheet. DELETE asks once more and moves the recording to the Recycle Bin.
+
+What the numbers mean:
+
+- They count the frames the game itself makes. Generated frames are in FG FPS, but their timing on the screen is not measured.
+- 1% LOW, 0.1% LOW and 99TH FRAME TIME are counted as on HSF's overlays. A frame of a second or longer is a loading screen or a pause and is left out.
+- A hitch is a frame over twice as long as the usual one around it, and at least 4 ms longer. Several within half a second are one hitch.
+
+Recordings are in `%LOCALAPPDATA%\HSF\Sessions`, about 2 MB for an hour at 120 real frames a second. A crash does not lose one: it is finished the next time you open SESSIONS. The game needs this version of HSF or newer; with an older one REC stays dark. To free the keys for another program, set `RecordKey=0` under `[Monitor]` in `%LOCALAPPDATA%\HSF\monitor.ini`.
 
 A click on the window leaves the focus with the game, so frame generation goes on. It is drawn by the processor, not the graphics card. It talks with HSF through shared memory and never touches the game.
 

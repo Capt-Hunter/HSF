@@ -8,7 +8,7 @@ Every file tracked in `HSF/`, and what it is for.
 |---|---|---|
 | `hsf_addon` | `hsf.addon64` / `hsf.addon32` | `hsf_addon.cpp ui.cpp dlssg_remote.cpp dx9_bridge.cpp gpu_fence9.cpp vk_bridge.cpp vk_hook.cpp score.cpp depth.cpp hud.cpp dxgi_guard.cpp safe_try.cpp hsf_log.cpp`. The 64-bit build adds `dlssg_core.cpp hdr_out.cpp` and the D3D12 modules (`HSF_SL_GAME`): `sl_game.cpp sl_bring.cpp depth_fit.cpp ngx_input.cpp frame_checks.cpp compose.cpp debug_view.cpp`, and XeMFG's `xmx.cpp xmx_discovery.cpp xmx_model.cpp lzma_dec.cpp`, and delay-loads `sl.interposer.dll`. |
 | `hsf_dlssg_helper` | `hsf-dlssg-helper64.exe` (64-bit only) | `dlssg_helper.cpp dlssg_core.cpp hsf_log.cpp hdr_out.cpp compose.cpp frame_checks.cpp nvof_flow.cpp xmx.cpp xmx_discovery.cpp xmx_model.cpp lzma_dec.cpp hook_patch.cpp safe_try.cpp` |
-| `hsf_monitor` | `hsf-monitor.exe` (64-bit only) | `monitor/monitor.cpp monitor/pc_stats.cpp monitor/monitor.rc` |
+| `hsf_monitor` | `hsf-monitor.exe` (64-bit only) | `monitor/monitor.cpp monitor/canvas.cpp monitor/session.cpp monitor/recorder.cpp monitor/session_view.cpp monitor/pc_stats.cpp monitor/monitor.rc` |
 | `d3d12_scene` | `d3d12_scene.exe` (64-bit only, built only when the NGX SDK is in the Luma checkout next to HSF) | `tests/d3d12_scene.cpp` |
 | `hsf_vk_layer` | `hsf_vk_layer64.dll` and its manifest (64-bit only) | `vk_layer.cpp` |
 | `vk_scene` | `vk_scene.exe` (64-bit only) | `tests/vk_scene.cpp` |
@@ -56,6 +56,10 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `dlssg_link.h` | The shared block between the add-on and the helper, with fixed-size fields only. |
 | `monitor_link.h` | The shared block the add-on writes for HSF Monitor, how it is read without a torn copy, and the ring of settings that comes back. |
 | `monitor/monitor.cpp` | HSF Monitor, the pop-out window: its four arrangements, the minute of frame times, the controls, full screen, its saved place. |
+| `monitor/canvas.h`, `monitor/canvas.cpp` | What HSF Monitor draws with: Direct2D's software target, the colours, text, big numbers, graphs. |
+| `monitor/session.h`, `monitor/session.cpp` | A recorded session: its file, the numbers and hitches worked out from it, the CSV, the lines for the graphs. No window. |
+| `monitor/recorder.h`, `monitor/recorder.cpp` | The thread that writes a session while REC is on. |
+| `monitor/session_view.h`, `monitor/session_view.cpp` | The pages about recorded sessions: list, report, timeline, compare. |
 | `monitor/pc_stats.h`, `monitor/pc_stats.cpp` | The PC's load, temperatures, clocks, power and memory for HSF Monitor. |
 | `hud_digits.inc` | The HUD number style's digits as shapes, made by `tools/build_hud_digits.py` from Barlow Condensed. |
 | `dlssg_slots.h` | The rings of shared textures on the game's D3D11 device. |
@@ -123,6 +127,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | File | What it checks |
 |---|---|
 | `compose_test.cpp` | the compose pass on made-up scenes |
+| `session_test.cpp` | HSF Monitor's recordings: no frame missed or counted twice, the numbers, a file cut short, a game that closes; `sample <folder>` writes made-up sessions |
 | `monitor_link_test.cpp` | what the add-on tells HSF Monitor: whole copies, several games, a game that closes, the settings that come back; `feed <state> <seconds>` plays a made-up game |
 | `frame_checks_test.cpp` | cut, still and HUD classification |
 | `hdr_out_test.cpp` | FP16 to HDR10 and sRGB codes against the ST.2084 and sRGB curves |
