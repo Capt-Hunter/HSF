@@ -15,7 +15,8 @@ Start with the menu's status box. It names the route and gives the reason under 
 | "This game's Streamline is too old for HSF (1.x)" | The game ships Streamline 1.x (Returnal) | Not supported in version 1. Use the game's own frame generation. |
 | Red box "THIS GAME HAS ITS OWN FRAME GENERATION" | In-game route | Turn the game's own FG off in its settings, then press OK. |
 | Orange box "5X AND 6X ARE NOT RECOMMENDED WITH FLOW" | D3D12 game with DLSS, flow at 5x or 6x | Set MOTION to DLSS, or go to 4X or below. |
-| MULTIPLIER boxes crossed out above 2X | DLSS-G reports only 2x on this card | RTX 40: HSF unlocks 3x to 6x itself (EXPERIMENTAL); look for "MFG unlock" in `HSF.log` to see why it did not. RTX 20/30: install MFG-Unlocker yourself. RTX 50 has 6x. |
+| MULTIPLIER boxes crossed out above 2X | DLSS-G reports only 2x on this card | RTX 40: HSF unlocks 3x to 6x itself (EXPERIMENTAL); look for "MFG unlock" in `HSF.log` to see why it did not. RTX 30 and 20: the same line says whether the file was rewritten for the card, or why not. RTX 50 has 6x. |
+| RTX 30 or 20: the menu asks for one restart | The game starts its Streamline before ReShade loads HSF, and Streamline turned the card down | Restart the game once. HSF has put itself first in `ReShade.ini` (`LoadFromDllMain`). |
 | Smearing on the HUD | The HUD is in the generated frames | Turn PROTECT GAME HUD on (ADVANCED). |
 | RTSS or Steam counter flickers or ghosts | The overlays are generated (D3D11/DX9) | Turn KEEP OVERLAYS OUT on. |
 | Ghosting at object edges with flow | Flat or wrong depth | DEBUG > VIEW > DEPTH: near should be white. Fix DEPTH DIRECTION or WAY UP, or pick a quality in the LAUNCHPAD row. If depth is flat, try ReShade's "Copy depth before clears" (ALL DETAILS), which needs a restart. |

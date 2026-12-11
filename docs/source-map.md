@@ -89,7 +89,7 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `shaders/xemfg_tensor` | The kernels' source and the compiled file the add-on and the helper carry, made by `tools/build_xmx_tensor.cmd` (needs NVIDIA's CUDA Toolkit 13.2, only after a change). |
 | `xmx_programs.inc` | Generated: the changes that turn Intel's programs into the ones the model needs. |
 | `xmx_shaders.inc`, `shaders/xemfg.hlsl` | The model's eight programs that are HSF's own: the source, and the compiled result made by `tools/build_xmx_shaders.py`. |
-| `mfg_unlock.h`, `mfg_unlock.cpp` | The built-in MFG unlock for RTX 40 (`MfgUnlock`): opens DLSS-G's card checks and rewrites its motion program in memory as the file loads. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT); the motion fix is dashdogy's (MIT). |
+| `mfg_unlock.h`, `mfg_unlock.cpp` | The built-in MFG unlock for RTX 40, 30 and 20 (`MfgUnlock`): opens DLSS-G's card checks and rewrites its motion program in memory as the file loads; for RTX 30 and 20 it also rewrites every GPU program and answers NVIDIA's card checks. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT); the motion fix is dashdogy's (MIT). |
 | `lzma_dec.h`, `lzma_dec.cpp` | A small decoder for the LZMA-alone format, HSF's own code, for the programs MFG-Unlocker packs. |
 
 ### DX9
@@ -181,6 +181,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | `reshade/include` | ReShade add-on API headers, tag v6.0.0 (from before events 96 and 97, which HSF registers by number), BSD-3-Clause |
 | `imgui` | `imgui.h` and `imconfig.h` matching ReShade's ImGui, MIT |
 | `minhook` | MinHook, for the DX9 fence hooks and the Vulkan `vkCreateDevice` hook, BSD-2-Clause |
+| `mfgampereunlock` | nefh's rewriting of DLSS-G's GPU programs for RTX 30 and 20, from MFGAmpereUnlock-RenoDx (MIT), unchanged |
 | `nvof` | NVIDIA Optical Flow SDK 5.0 interface headers |
 | `vulkan-headers` | Khronos Vulkan-Headers (`VK_HEADER_VERSION` 296), only the C headers HSF includes, Apache-2.0 or MIT |
 | `renodx`, `kibblerz-aio`, `mfgadaunlock`, `mfg-unlocker` | the licences of code ported from RenoDX (MIT), DLSS5 ReShade AIO (Apache-2.0), MFGAdaUnlock-RenoDx (MIT) and MFG-Unlocker (MIT) |

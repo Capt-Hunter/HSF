@@ -10,7 +10,9 @@
 // (slDLSSSetOptions + slEvaluateFeature, as Shadows and Village do; needs --sl) or straight through NGX (as Unreal games such as Gothic do, with or
 // without --sl). That wakes what hooks NGX: RenoDX DLSS (SF's NR mod), GITC Uplift and HSF's NGX route. nvngx_dlss.dll goes next to the exe or Streamline.
 // Options: --size WxH (1280x720), --borderless, --hdr10, --fp16, --flags 0xNNN (swap chain flags, e.g. 0x842 as Resident Evil 7 asks), --fps N (60),
-// --sl-log (what Streamline and NGX say, in the log), --frames-gen N (frames DLSS-G makes per real frame, default its most), --seconds N (20), --log <path> (d3d12_scene.log next to the exe).
+// --sl-log (what Streamline and NGX say, in the log), --frames-gen N (frames DLSS-G makes per real frame, default its most), --seconds N (20), --log <path> (d3d12_scene.log next to the exe),
+// --fake-focus (this process is told its window has the focus: DLSS-G then also works on a hidden Windows desktop, where nothing shows on the screen),
+// --preload <dll> (loaded before anything else: sl.common.dll stands for a game whose Streamline is there before ReShade's add-ons).
 // Once a second it logs what DLSS-G says. Exit code 0 when it ran to the end, 3 when it could not start.
 #include <windows.h>
 #include <d3d12.h>
@@ -44,6 +46,8 @@ constexpr UINT BOXES = 4;
 
 FILE* g_log = nullptr;
 bool g_sl_log = false;  // --sl-log
+bool g_fake_focus = false;  // --fake-focus
+HWND g_window = nullptr;
 
 void Line(const char* format, ...) {
   char text[1024];
@@ -82,6 +86,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
       if (swscanf_s(argv[++i], L"%ux%u", &o.width, &o.height) != 2) return false;
     } else if (a == L"--borderless") o.borderless = true;
     else if (a == L"--sl-log") g_sl_log = true;
+    else if (a == L"--fake-focus") g_fake_focus = true;
+    else if (a == L"--preload" && more) LoadLibraryExW(argv[++i], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     else if (a == L"--hdr10") o.hdr10 = true;
     else if (a == L"--fp16") o.fp16 = true;
     else if (a == L"--flags" && more) o.flags = static_cast<UINT>(wcstoul(argv[++i], nullptr, 0));
@@ -194,6 +200,22 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
   return DefWindowProcW(window, message, w, l);
 }
 
+HWND WINAPI OwnWindow() { return g_window; }
+
+// GetForegroundWindow's first bytes become an absolute jump to OwnWindow, in this process only.
+void FakeFocus() {
+  const HMODULE user = GetModuleHandleW(L"user32.dll");
+  auto* const at = user != nullptr ? reinterpret_cast<BYTE*>(GetProcAddress(user, "GetForegroundWindow")) : nullptr;
+  DWORD old = 0;
+  if (at == nullptr || !VirtualProtect(at, 14, PAGE_EXECUTE_READWRITE, &old)) return;
+  BYTE jump[14] = {0xFF, 0x25, 0, 0, 0, 0};
+  const auto target = reinterpret_cast<ULONG_PTR>(&OwnWindow);
+  memcpy(jump + 6, &target, 8);
+  memcpy(at, jump, sizeof(jump));
+  VirtualProtect(at, 14, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), at, 14);
+}
+
 HWND MakeWindow(const Options& o) {
   WNDCLASSW wc{};
   wc.lpfnWndProc = WindowProc;
@@ -216,6 +238,8 @@ HWND MakeWindow(const Options& o) {
   if (window != nullptr) {
     SetForegroundWindow(window);
     SetFocus(window);
+    g_window = window;
+    if (g_fake_focus) FakeFocus();
   }
   return window;
 }

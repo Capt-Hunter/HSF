@@ -211,6 +211,12 @@ const Step STEPS[] = {
      "uses too. The XEMFG RUNS ON row picks between them and shaders.\n\n"
      "OFF: XeMFG runs on shaders, whatever that row says. Same picture.\n\n"
      "Applies after a game restart."},
+    {"U1_older_cards", "RTX 30/20 UNLOCK",
+     "RTX 30 and RTX 20 cards only. Nothing changes on other cards.\n\n"
+     "ON: HSF rewrites DLSS-G's GPU programs in memory so your card can run them, and\n"
+     "DLSS-G gives 2x to 6x. EXPERIMENTAL.\n\n"
+     "OFF: no DLSS-G on these cards, unless MFG-Unlocker is installed.\n\n"
+     "Applies after a game restart."},
 };
 }  // namespace
 
