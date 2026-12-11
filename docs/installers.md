@@ -83,8 +83,42 @@ Delete these and nothing else:
 - `reshade-shaders\Shaders\HSF.fx`
 - HSF's logs next to `HSF.ini`: `HSF.log`, `HSF.previous.log`
 
-HSF changes nothing else in the game folder. It may have changed LaunchPad's settings in ReShade's preset (AUTO), and the LAUNCHPAD row's UNDO puts them back.
+HSF changes nothing else in the game folder. HSF Monitor keeps a few files of its own outside the game folder, shared by every game: see 8. It may have changed LaunchPad's settings in ReShade's preset (AUTO), and the LAUNCHPAD row's UNDO puts them back.
 
 ## 7. Telling players what is going on
 
 The HSF tab in ReShade's menu shows the route, the motion source and, under WAITING or PROBLEM, the reason. COPY LOG TO CLIPBOARD (DEBUG section) collects HSF's log lines for a bug report. [troubleshooting.md](troubleshooting.md) lists the common messages and their fixes.
+
+## 8. HSF Monitor
+
+HSF Monitor is the pop-out stats window: `hsf-monitor.exe` in `HSF_streamline`. Players open it with OPEN HSF MONITOR in HSF's menu, or start the exe themselves. The [user guide](user-guide.md#61-hsf-monitor-the-pop-out-window) explains what it shows.
+
+### Files
+
+- Install it with the rest of `HSF_streamline`, for 32-bit games too. Do not rename it or move it: the menu starts it from `HSF_streamline` next to the add-on. When it is missing, the menu says HSF-MONITOR.EXE IS MISSING, and the game runs on as before.
+- It is a 64-bit program and needs nothing beyond Windows itself: no runtime to install, no DLL next to it.
+- It never opens the game's process. It reads HSF's numbers from shared memory and draws with the processor.
+
+### One window for every game
+
+Every game folder carries its own copy, but only one window runs at a time. The copy started first serves every game with HSF, and a second start only brings that window to the front. HSF Monitor and HSF from different releases work together, so a player can update one game and not the others.
+
+An installer may add a Start menu or desktop shortcut to any installed copy of `hsf-monitor.exe`. It needs no arguments. This is optional: the menu button is enough.
+
+### Updates
+
+A running `hsf-monitor.exe` is locked, like the add-on in a running game. The window HSF opened with the game closes about five seconds after the game. A window the player started stays open until they close it. If the file is locked, ask the player to close HSF Monitor, then replace it.
+
+### Files outside the game folder
+
+HSF Monitor keeps the player's own data in places shared by every game:
+
+| Path | What it is |
+|---|---|
+| `%LOCALAPPDATA%\HSF\monitor.ini` | the window's place, size, pin and full screen, and `RecordKey` |
+| `%LOCALAPPDATA%\HSF\Sessions` | the player's recorded sessions |
+| `Documents\HSF` | CSV files the player saved with SAVE CSV |
+
+Leave these alone when HSF is removed from one game: the other games still use them. Remove `monitor.ini` only when HSF leaves the last game. Never delete `Sessions` or `Documents\HSF` without asking the player, because these are their recordings.
+
+Whether HSF Monitor opens with a game is the `Monitor` key in that game's `HSF.ini`, so it goes with `HSF.ini`.
