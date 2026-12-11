@@ -1325,6 +1325,56 @@ void SyncOutputRuntime(command_queue*, swapchain* swap, const rect*, const rect*
 }
 #endif
 
+#ifdef HSF_SL_GAME
+// RTX 30 and 20 (mfg_unlock.h): HSF has to be in the game before Streamline starts, and ReShade loads add-ons later than that in many games that have their
+// own. Once such a game is met, HSF puts its file name in ReShade's list of add-ons to load first ([ADDON] LoadFromDllMain in ReShade.ini), for the next start.
+// 0 = not needed, 1 = added now: a restart is needed, 2 = it was in the list already and Streamline was still first, 3 = ReShade.ini could not be changed.
+int g_early_load = 0;
+void LoadEarlierNextTime() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  const hsf::unlock::Status unlock = hsf::unlock::Snapshot();
+  if (!unlock.older || !unlock.late) return;
+  HMODULE self = nullptr;
+  char path[MAX_PATH] = "";
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&LoadEarlierNextTime), &self) ||
+      GetModuleFileNameA(self, path, MAX_PATH) == 0)
+    return;
+  const char* const slash = std::strrchr(path, '\\');
+  const std::string name = slash != nullptr ? slash + 1 : path;
+  const auto read = [] {
+    std::vector<char> list(4096, '\0');
+    size_t size = list.size() - 1;
+    if (!reshade::get_config_value(nullptr, "ADDON", "LoadFromDllMain", list.data(), &size)) size = 0;
+    list.resize((std::min)(size, list.size()));
+    while (!list.empty() && list.back() == '\0') list.pop_back();
+    if (!list.empty()) list.push_back('\0');
+    return list;  // names, each with a null character after it
+  };
+  const auto holds = [&](const std::vector<char>& list) {
+    for (size_t at = 0; at < list.size(); at += std::strlen(list.data() + at) + 1)
+      if (_stricmp(list.data() + at, name.c_str()) == 0) return true;
+    return false;
+  };
+  std::vector<char> list = read();
+  if (holds(list)) {
+    g_early_load = 2;
+    Log("WARNING: RTX 30/20: Streamline started before HSF although ReShade loads HSF first, so the game's frame generation may stay off on this card");
+    return;
+  }
+  list.insert(list.end(), name.begin(), name.end());
+  list.push_back('\0');
+  // ReShade's call for a list (6.0 and newer); the one for a single value would escape it.
+  using SetList = void (*)(HMODULE, effect_runtime*, const char*, const char*, const char*, size_t);
+  const auto set_list = reinterpret_cast<SetList>(GetProcAddress(reshade::internal::get_reshade_module_handle(), "ReShadeSetConfigArray"));
+  if (set_list != nullptr) set_list(self, nullptr, "ADDON", "LoadFromDllMain", list.data(), list.size());
+  g_early_load = holds(read()) ? 1 : 3;
+  Log(g_early_load == 1 ? "RTX 30/20: Streamline started before HSF, so HSF is now in ReShade's list of add-ons to load first (ReShade.ini, LoadFromDllMain). Restart the game once"
+                        : "WARNING: RTX 30/20: Streamline started before HSF, and ReShade.ini could not be changed to load HSF first");
+}
+#endif
+
 // The game swap chain's colour space as DXGI names it, for the helper's swap chain (dlssg.h, SetColorSpace). ReShade keeps it from the game's
 // own SetColorSpace1 calls, a mod's (RenoDX's) included; it is read at each present, as the effect runtime in HSF's headers has no getter.
 // The mapping is RenoDX's (src/utils/swapchain.hpp, ChangeColorSpace).
@@ -1335,6 +1385,7 @@ void OnPresentColorSpace(command_queue*, swapchain* swap, const rect*, const rec
   // Accept newly discovered XeFG generator copies on the frame thread.
   hsf::xmx::Poll();
   hsf::unlock::Poll();
+  LoadEarlierNextTime();
 #endif
   if (swap == nullptr) return;
   uint32_t space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -6143,9 +6194,10 @@ struct MenuView {
 
 const char* FinderReason();
 
-// ---- RTX 30 and 20 without MFG-Unlocker ----
-// DLSS-G runs on RTX 40 and newer only. RTX 30 and 20 need MFG-Unlocker (dashdogy, MIT; users install it, HSF never ships it). Without it every
-// check can still pass while DLSS-G shows 1 frame per real frame, so the menu, the overlay, the finder and HSF.log say why, and what to do.
+// ---- RTX 30 and 20: why DLSS-G cannot run ----
+// NVIDIA's DLSS-G runs on RTX 40 and newer only. HSF's own unlock (mfg_unlock.h) brings it to RTX 30 and 20; with that off (MfgUnlock=0) they need
+// MFG-Unlocker (dashdogy, MIT; users install it, HSF never ships it). Without either every check can still pass while DLSS-G shows 1 frame per real frame,
+// so the menu, the overlay, the finder and HSF.log say why, and what to do.
 
 // RTX 30 (Ampere) or RTX 20 (Turing), from the card's name. The RTX 2000/3500 Ada cards are RTX 40 class.
 bool CardNeedsMfgUnlocker() {
@@ -6212,7 +6264,22 @@ const char* MfgUnlockerMissing() {
   if (needs && g_seen.have_api && first_frame == 0) first_frame = now;
   const bool d3d12 = g_seen.api == device_api::d3d12;
   const bool helper = !d3d12 || !D3d12Run();
-  if (needs && first_frame != 0 && now - first_frame >= 10000 && (!helper || hsf::dlssg::Running()) && !MfgUnlockerInThisProcess() && !OlderCardModNow().live) {
+  static const bool own_unlock = g_ini_path[0] == L'\0' || GetPrivateProfileIntW(L"HSF", L"MfgUnlock", 1, g_ini_path) != 0;
+#ifdef HSF_SL_GAME
+  // HSF's own unlock, in this process: the helper does its own and reports through the route's view.
+  if (own_unlock && !helper) {
+    const hsf::unlock::Status unlock = hsf::unlock::Snapshot();
+    const char* const why = unlock.stood_aside ? nullptr : unlock.trouble != nullptr ? unlock.trouble
+                            : g_early_load == 1 ? "RTX 30/20: HSF has set itself to load before the game's Streamline. Restart the game once."
+                            : g_early_load > 1  ? "RTX 30/20: the game's Streamline starts before HSF can, so its frame generation may stay off on this card."
+                                                : nullptr;
+    if (why != nullptr) {
+      missing = true;
+      std::snprintf(text, sizeof(text), "%s", why);
+    }
+  }
+#endif
+  if (!own_unlock && needs && first_frame != 0 && now - first_frame >= 10000 && (!helper || hsf::dlssg::Running()) && !MfgUnlockerInThisProcess() && !OlderCardModNow().live) {
     wchar_t exe[MAX_PATH] = L"";
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring game = exe;
@@ -6223,8 +6290,8 @@ const char* MfgUnlockerMissing() {
       if (file.empty()) file = MfgUnlockerFileIn(std::wstring(g_sl_folder) + L"\\mods");
       missing = true;
       if (file.empty())
-        std::snprintf(text, sizeof(text), "RTX 30 and 20 need MFG-Unlocker for DLSS-G, and it is not installed. Put it next to the game's exe%s, then restart the game.",
-                      d3d12 ? " as version.dll" : "");
+        std::snprintf(text, sizeof(text), "RTX 30 and 20: HSF's own unlock is off (MfgUnlock=0 in HSF.ini) and MFG-Unlocker is not installed%s. Turn one of them on, then restart the game.",
+                      d3d12 ? " (as version.dll)" : "");
       else if (d3d12 && _wcsicmp(file.c_str(), L"version.dll") != 0)
         std::snprintf(text, sizeof(text), "MFG-Unlocker is next to the game as %ls but did not load. In D3D12 games it loads only as version.dll: rename it to version.dll.", file.c_str());
       else
@@ -6236,7 +6303,7 @@ const char* MfgUnlockerMissing() {
     const std::string line = missing ? std::string("WARNING: ") + text : std::string();
     if (line != logged) {
       if (missing) Log(line.c_str());
-      else if (!logged.empty()) Log("MFG-Unlocker is running now");
+      else if (!logged.empty()) Log("RTX 30/20: that is solved now");
       logged = line;
     }
   }
@@ -6362,7 +6429,7 @@ MenuView ReadMenuViewOfRoute() {
   return v;
 }
 
-// The route's view, with MFG-Unlocker's absence first: on RTX 30 and 20 it is the cause of anything else that is wrong. ReShade's Generic Depth add-on
+// The route's view, with a missing RTX 30/20 unlock first: it is the cause of anything else that is wrong. ReShade's Generic Depth add-on
 // being off shows even while generating, since the frames then come with no depth.
 MenuView ReadMenuView() {
   MenuView v = ReadMenuViewOfRoute();
@@ -6523,7 +6590,7 @@ void ReadFinderD3d12(Finder& f) {
     else AddStep(f, "SWAP CHAIN", StepState::waiting, "the game has made none through Streamline yet. Switch the game's display mode once, or restart it");
     if (s.supported == 0) AddStep(f, "DLSS-G ON THIS CARD", StepState::ok, "supported");
     else if (s.supported < 0) AddStep(f, "DLSS-G ON THIS CARD", StepState::waiting, "not asked yet (Streamline asks once it has the device)");
-    else AddStep(f, "DLSS-G ON THIS CARD", StepState::failed, "Streamline says not supported (result %d). RTX 40 and newer; RTX 30 and 20 need MFG-Unlocker", s.supported);
+    else AddStep(f, "DLSS-G ON THIS CARD", StepState::failed, "Streamline says not supported (result %d). RTX 40 and newer, and RTX 30 and 20 through HSF's unlock: see \"MFG unlock\" in HSF.log", s.supported);
     if (s.plugin_loaded == 1) AddStep(f, "DLSS-G PLUGIN", StepState::ok, "loaded");
     else if (s.plugin_loaded == 0) AddStep(f, "DLSS-G PLUGIN", StepState::failed, "did not load (sl.dlss_g.dll missing or refused, see HSF.log)");
     else AddStep(f, "DLSS-G PLUGIN", StepState::waiting, "not known yet");
@@ -6609,7 +6676,7 @@ void ReadFinderD3d12(Finder& f) {
 
 Finder BuildFinder() {
   Finder f;
-  if (const char* const missing = MfgUnlockerMissing()) AddStep(f, "MFG-UNLOCKER", StepState::failed, "%s", missing);
+  if (const char* const missing = MfgUnlockerMissing()) AddStep(f, "RTX 30/20 UNLOCK", StepState::failed, "%s", missing);
 #ifdef HSF_SL_GAME
   if (D3d12Run()) {
     ReadFinderD3d12(f);
@@ -7651,6 +7718,7 @@ void DrawSafeTry() {
     if (std::strcmp(path, "X1_tensor") == 0) return XemfgThisRun();
 #ifdef HSF_SL_GAME
     if (std::strcmp(path, "H4_unaligned") == 0) return hsf::xmx::Snapshot().wanted;
+    if (std::strcmp(path, "U1_older_cards") == 0) return hsf::unlock::Snapshot().older;
     if (std::strcmp(path, "H2_load_notify") == 0) return g_sl_game && g_native9 == nullptr;
     return s_game_sl;
 #else
@@ -9269,7 +9337,7 @@ void DrawOverlay(bool advanced) {
 #ifdef HSF_SL_GAME
     } else if (hsf::unlock::Snapshot().wanted) {
       // HSF's own unlock (mfg_unlock.h), in this process or the helper: what DLSS-G offers says whether it took.
-      line(x, w, y1, "MFG UNLOCK", c::DIM, v.max_frames > 1 ? "BUILT IN" : "BUILT IN // 2X SO FAR", v.max_frames > 1 ? c::TEXT : c::AMBER);
+      line(x, w, y1, "MFG UNLOCK", c::DIM, hsf::unlock::Snapshot().older ? "BUILT IN // EXPERIMENTAL" : v.max_frames > 1 ? "BUILT IN" : "BUILT IN // 2X SO FAR", v.max_frames > 1 ? c::TEXT : c::AMBER);
 #endif
     } else {
       line(x, w, y1, "MFG-UNLOCKER", c::DIM, "NOT IN USE", c::DIM);
@@ -9789,8 +9857,6 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         folder.resize(folder.find_last_of(L'\\'));
         hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(),
                             {[] { return hsf::safetry::Allowed("X1_tensor"); }, [] { hsf::safetry::Begin("X1_tensor"); }}, &Log);
-        // Before anything loads DLSS-G: an RTX 40 gets 3x to 6x (mfg_unlock.h).
-        hsf::unlock::Start(g_ini_path, hsf::xmx::WantedFromIni(g_ini_path), &Log);
       }
 #endif
       {
@@ -9803,6 +9869,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         hsf::safetry::SetEnabled(GetPrivateProfileIntW(L"HSF", L"SafeTry", 1, g_ini_path) != 0);
         if (!hsf::safetry::Enabled()) Log("safe try is OFF (SafeTry=0): new ways are used even after a crash, and nothing is turned off");
       }
+#ifdef HSF_SL_GAME
+      // Before anything loads DLSS-G, and Streamline if it can be: an RTX 40 gets 3x to 6x, RTX 30 and 20 get DLSS-G (mfg_unlock.h).
+      if (g_ini_path[0] != L'\0') hsf::unlock::Start(g_ini_path, hsf::xmx::WantedFromIni(g_ini_path), &Log);
+#endif
       // Vulkan games: same-frame hand-off needs shared semaphores on the game's device, added at its vkCreateDevice (vk_hook.h).
       if (GetPrivateProfileIntW(L"HSF", L"VkDeviceHook", 1, g_ini_path) != 0)
         if (const char* const hooked = hsf::vk::HookCreateDevice()) Log(hooked);

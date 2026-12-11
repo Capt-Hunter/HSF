@@ -399,7 +399,7 @@ int wmain(int argc, wchar_t** argv) {
                             if (g_b != nullptr) g_b->tensor_trying = 1;
                           }},
                          [](const char* text) { Log("%s", text); });
-    // Before Streamline loads DLSS-G: an RTX 40 gets 3x to 6x (mfg_unlock.h).
+    // Before Streamline loads DLSS-G: an RTX 40 gets 3x to 6x, RTX 30 and 20 get DLSS-G (mfg_unlock.h).
     hsf::unlock::Start((game_folder + L"\\HSF.ini").c_str(), hsf::xmx::WantedFromIni((game_folder + L"\\HSF.ini").c_str()), [](const char* text) { Log("%s", text); });
   }
   const bool system_dxgi = LoadSystemGraphicsDlls();

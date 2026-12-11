@@ -76,7 +76,7 @@ int main() {
   Check(std::strcmp(st::Describe("T2_ngx_game_streamline"), "NGX MOTION") == 0 && std::strcmp(st::Describe("Z"), "Z") == 0, "plain names");
   const st::Step* steps = nullptr;
   const int step_count = st::Steps(&steps);
-  bool steps_ok = step_count == 6;
+  bool steps_ok = step_count == 7;
   for (int i = 0; i < step_count; ++i) steps_ok = steps_ok && steps[i].tip != nullptr && steps[i].tip[0] != 0;
   Check(steps_ok, "every step has a name and an explanation");
 

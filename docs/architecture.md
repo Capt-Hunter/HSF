@@ -99,18 +99,27 @@ While XeMFG runs, HSF asks DLSS-G only for as many frames as the model makes (`F
 
 Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT), whose model set-up came from dashdogy's MFG-Unlocker (MIT). HSF uses its own hook patcher (`hook_patch.cpp`) in place of Detours.
 
-### 3.4b The built-in MFG unlock (RTX 40)
+### 3.4b The built-in MFG unlock (RTX 40, 30 and 20)
 
 EXPERIMENTAL (`MfgUnlock=1`). NVIDIA's generator file gives more than 2x only to an RTX 50. `mfg_unlock.cpp` changes the copy in memory, never the file on disk, whose signature NGX checks as it loads:
 
 - **The checks.** Each compare of the card's architecture number with the RTX 50's (0x1b0) becomes a compare with the RTX 40's (0x190). Only known sets of compares are used: two in 310.6 and newer, three in 310.5, four in 310.3.
 - **The motion program.** The RTX 40 version of one GPU program mixes the two real frames with a fixed 0.5, so every generated frame above 2x would be the same halfway picture. HSF rewrites its text to use each frame's own time and drops the ready-made versions behind it, so the driver compiles the new text. A file whose program HSF does not know stays at 2x, unless XeMFG makes the frames.
 
-NGX asks the file what the card can do right after loading it, so the work is done from Windows' DLL load notification, before any of the file's code runs. It runs in the game and in the helper. Nothing happens on an RTX 50, 30 or 20.
+NGX asks the file what the card can do right after loading it, so the work is done from Windows' DLL load notification, before any of the file's code runs. It runs in the game and in the helper. Nothing happens on an RTX 50.
 
-`PretendRtx40` tests this on an RTX 50. DLSS-G then runs NVIDIA's RTX 40 code, in the version the driver compiles, because an RTX 50 cannot run the ready-made one. `6` rebuilds it as RTX 30 code.
+**RTX 30 and 20.** DLSS-G has no code for these cards, and Streamline, NGX and DLSS-G turn them down. On top of the two changes above:
 
-Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT). The motion fix is dashdogy's (RTX40MFG-Unlock, MIT).
+- **The programs.** Every GPU program in the file is rewritten from its RTX 40 text: for shader model 8.6 on an RTX 30, and for 7.5 on an RTX 20, where instructions the card lacks are written with ones it has. The driver compiles them. The rewriting is nefh's, in `third_party/mfgampereunlock`. The motion program is rewritten first, since it is recognised by NVIDIA's own text.
+- **The networks.** DLSS-G picks its networks by card: text for the driver, or machine code for an RTX 40. HSF makes it always pick the text.
+- **The answers.** `NvAPI_GPU_GetArchInfo` says RTX 40 when the caller is one of Streamline's files, NGX's core, DLSS-G or the NVIDIA App's copies of them. The game and everyone else get the truth. The lowest card the file asks for is lowered too, and when NGX fails Streamline's question about frame generation while a DLSS-G file is there, HSF answers yes.
+- **A file HSF cannot rewrite** is made to ask for a card that does not exist, so frame generation is turned down instead of running code the card cannot run. The driver's own old copy ends this way, which is harmless: NGX takes the newer one.
+- **The order.** Streamline asks once, as it starts. When it was in the process before HSF, HSF adds itself to `[ADDON] LoadFromDllMain` in `ReShade.ini`, and the menu asks for one restart.
+- **Crash protection.** `U1_older_cards` in `safe_try.h`, in the game's process only.
+
+`PretendRtx40` tests this on an RTX 50. DLSS-G then runs NVIDIA's RTX 40 code, in the version the driver compiles, because an RTX 50 cannot run the ready-made one. `30` and `20` make the card say RTX 30 or RTX 20 and run the whole path for it, with the programs as code for that card, which an RTX 50 runs too. `31` and `21` unlock nothing, to see NVIDIA's refusal. Speed on the real cards is not shown by this.
+
+Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT). The motion fix is dashdogy's (RTX40MFG-Unlock, MIT). The program rewriting for RTX 30 and 20 is nefh's (MFGAmpereUnlock-RenoDx, MIT).
 
 ### 3.5 Alongside ReLimiter
 

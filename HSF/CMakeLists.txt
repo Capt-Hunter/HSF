@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
 project(hsf VERSION 0.10.3 LANGUAGES C CXX RC)
 # Shown after the number in the menu and the logs. Empty for a release.
-set(HSF_VERSION_LABEL " beta 2")
+set(HSF_VERSION_LABEL " beta 3")
 
 # HSF (Hunter's Sloppy Frames) by Capt-Hunter. DLSS Frame Generation for ReShade.
 # One ReShade add-on, built twice: a 32-bit configure makes hsf.addon32, a 64-bit one makes hsf.addon64. See ../docs/.
