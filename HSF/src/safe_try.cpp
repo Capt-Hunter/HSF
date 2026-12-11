@@ -207,9 +207,9 @@ const Step STEPS[] = {
      "Applies after a game restart."},
     {"X1_tensor", "TENSOR CORES",
      "XeMFG only (FG ENGINE set to XEMFG).\n\n"
-     "ON: the heavy parts of XeMFG run on the AI part of your RTX card (the tensor\n"
-     "cores), which DLSS uses too. The picture is the same and XeMFG costs less GPU time.\n\n"
-     "OFF: XeMFG runs as normal shaders, the older way.\n\n"
+     "ON: XeMFG may use the AI part of your RTX card (the tensor cores), which DLSS\n"
+     "uses too. The XEMFG RUNS ON row picks between them and shaders.\n\n"
+     "OFF: XeMFG runs on shaders, whatever that row says. Same picture.\n\n"
      "Applies after a game restart."},
 };
 }  // namespace

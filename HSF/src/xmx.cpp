@@ -261,12 +261,18 @@ class GpuTimer {
     if (times_ == nullptr) return;
     if (used_ >= kSlots) {
       const uint64_t begin = times_[slot_ * 2], end = times_[slot_ * 2 + 1];
-      if (end > begin) g_gpu_ns.fetch_add(static_cast<uint64_t>(static_cast<double>(end - begin) * 1e9 / static_cast<double>(frequency_)), std::memory_order_relaxed), g_gpu_count.fetch_add(1, std::memory_order_relaxed);
+      if (end > begin) {
+        const uint64_t ns = static_cast<uint64_t>(static_cast<double>(end - begin) * 1e9 / static_cast<double>(frequency_));
+        g_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
+        g_gpu_count.fetch_add(1, std::memory_order_relaxed);
+        tensor::NoteTime(tags_[slot_], ns);
+      }
     }
     list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2);
   }
-  void End(ID3D12GraphicsCommandList* list) {
+  void End(ID3D12GraphicsCommandList* list, uint32_t tag) {
     if (times_ == nullptr) return;
+    tags_[slot_] = tag;
     list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2 + 1);
     list->ResolveQueryData(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2, 2, readback_.Get(), slot_ * 16);
     slot_ = (slot_ + 1) % kSlots;
@@ -311,6 +317,7 @@ class GpuTimer {
   const volatile uint64_t* times_ = nullptr;  // two per slot, mapped for good
   uint64_t frequency_ = 0, used_ = 0;
   uint32_t slot_ = 0;
+  uint32_t tags_[kSlots]{};  // tensor::ExecuteScope::TimeTag of the frame in each slot
 };
 
 struct State {
@@ -856,11 +863,13 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     execute.frameCount = 1;
     state.timer.Begin(device, list);
     int result = 0;
+    uint32_t tag = 0;
     {
-      tensor::ExecuteScope cores(state.device.Get(), list);
+      tensor::ExecuteScope cores(state.device.Get(), list, {state.width, state.height, frameIndex - 1, frameCount});
+      tag = cores.TimeTag();
       result = Guarded(reinterpret_cast<unsigned char*>(state.fg) + kExecuteRva, state.context, list, &execute);
     }
-    state.timer.End(list);
+    state.timer.End(list, tag);
     if (result < 0) {
       idle = policy::Idle::ExecuteError;
       g_refused.fetch_add(1, std::memory_order_relaxed);
@@ -1103,6 +1112,8 @@ bool WantedFromIni(const wchar_t* ini_path) {
   return _wcsicmp(value, L"xemfg") == 0;
 }
 
+void SetRunsOn(int runs_on) { tensor::SetMode(runs_on == tensor::SHADERS || runs_on == tensor::TENSOR ? static_cast<tensor::Mode>(runs_on) : tensor::AUTO); }
+
 void Configure(bool wanted, const wchar_t* intel_folder, const TensorGuard& tensor, LogFunction log) {
   static std::mutex configure_lock;
   std::lock_guard guard(configure_lock);
@@ -1116,7 +1127,7 @@ void Configure(bool wanted, const wchar_t* intel_folder, const TensorGuard& tens
   if (GetFileAttributesW((streamline + L"\\libxess_fg.dll").c_str()) != INVALID_FILE_ATTRIBUTES) wcsncpy_s(g_intel_folder, streamline.c_str(), _TRUNCATE);
   if (!wanted) return;
   Line("FgEngine=xemfg (EXPERIMENTAL): Intel's XeSS frame generation in place of NVIDIA's, inside DLSS-G");
-  tensor::Configure(GetPrivateProfileIntW(L"HSF", L"XemfgTensor", 1, (std::wstring(g_folder) + L"\\HSF.ini").c_str()) != 0, {tensor.allowed, tensor.begin}, &Line);
+  tensor::Configure(static_cast<tensor::Mode>(RunsOnFromIni((std::wstring(g_folder) + L"\\HSF.ini").c_str())), {tensor.allowed, tensor.begin}, &Line);
   if (!Preflight()) Line("plain DLSS-G for this run");
   else if (discovery::Start(IsGenerator)) Line("generator discovery: initial scan and DLL load notifications");
   else Line("generator discovery: DLL load notifications unavailable, using background polling");
@@ -1168,7 +1179,14 @@ Status Snapshot() {
   }
   strncpy_s(s.model, model.c_str(), _TRUNCATE);
   const tensor::Status cores = tensor::Snapshot();
-  s.tensor = cores.state == tensor::Status::State::on ? Status::TENSOR_ON : cores.state == tensor::Status::State::off ? Status::TENSOR_OFF : Status::TENSOR_WAITING;
+  const bool automatic = cores.mode == tensor::AUTO;
+  s.tensor = cores.mode == tensor::SHADERS                        ? Status::TENSOR_SHADERS
+             : cores.state == tensor::Status::State::off          ? Status::TENSOR_OFF
+             : cores.state == tensor::Status::State::waiting      ? Status::TENSOR_WAITING
+             : automatic && !cores.decided                        ? Status::TENSOR_MEASURING
+             : automatic && !cores.faster                         ? Status::TENSOR_SLOWER
+                                                                  : Status::TENSOR_ON;
+  if (automatic && cores.decided) s.shader_ms = cores.milliseconds[0], s.tensor_ms = cores.milliseconds[1];
   strncpy_s(s.tensor_why, cores.why, _TRUNCATE);
   // Only with no hook at all is this a failure to start; one hooked copy still generates.
   if (failure.empty() && s.hooked == 0 && g_hooks_failed.load() > 0) failure = "the hook on DLSS-G's generator could not be installed";

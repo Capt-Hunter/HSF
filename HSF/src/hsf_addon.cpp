@@ -247,6 +247,7 @@ uint32_t CapInForce() { return g_reserve.InForce(g_fps_cap != 0 ? g_fps_cap : Re
 bool g_reflex_boost = false;  // HSF.ini ReflexBoost: Reflex low latency + boost (keeps GPU clocks up)
 bool g_vk_overlay_window = true;  // HSF.ini VkOverlayWindow (default 1; 0 = the child window as before): on the Vulkan route the helper presents from a click-through window of its own (dlssg_link.h, version 13)
 bool g_overlay_window = true;  // HSF.ini OverlayWindow (default 1; 0 = the child window as before): the same click-through window on the D3D11 and DX9 routes. A child window shares the game thread's input queue and lost mouse moves with the pointer inside the window (FF7R)
+int g_xemfg_runs_on = hsf::xmx::RUNS_ON_AUTO;  // HSF.ini XemfgTensor, the menu's XEMFG RUNS ON: 0 shaders, 1 tensor cores, 2 AUTO (xmx.h)
 bool g_follow_vsync = true;   // HSF.ini FollowVSync (default 1; 0 = as before, the helper never waits for the screen): the helper's frames follow the game's V-Sync
 bool g_queue_one = true;      // HSF.ini GameQueue1: with DLSS-G, the game's device queues at most 1 frame (SetMaximumFrameLatency)
 bool g_reflex_sleep = true;   // HSF.ini ReflexSleep: 0 = the game thread does not sleep on Reflex (markers only), for an A/B latency test
@@ -759,6 +760,11 @@ void PollIni() {
   g_reflex_boost = GetPrivateProfileIntW(L"HSF", L"ReflexBoost", 0, g_ini_path) != 0;
   g_vk_overlay_window = GetPrivateProfileIntW(L"HSF", L"VkOverlayWindow", 1, g_ini_path) != 0;
   g_overlay_window = GetPrivateProfileIntW(L"HSF", L"OverlayWindow", 1, g_ini_path) != 0;
+  g_xemfg_runs_on = hsf::xmx::RunsOnFromIni(g_ini_path);
+  hsf::dlssg::SetXemfgRunsOn(g_xemfg_runs_on);
+#ifdef HSF_SL_GAME
+  hsf::xmx::SetRunsOn(g_xemfg_runs_on);
+#endif
   g_follow_vsync = GetPrivateProfileIntW(L"HSF", L"FollowVSync", 1, g_ini_path) != 0;
   hsf::dlssg::SetGSync(GetPrivateProfileIntW(L"HSF", L"GSync", 1, g_ini_path) != 0);
   g_queue_one = GetPrivateProfileIntW(L"HSF", L"GameQueue1", 1, g_ini_path) != 0;
@@ -7882,7 +7888,7 @@ const char* FgEngineName(const FgEngineState& engine, const hsf::xmx::Status& xm
 
 // FG ENGINE's hover text: XeMFG's whole state, in sentences.
 std::string FgEngineReport(const FgEngineState& engine, const hsf::xmx::Status& xmx) {
-  std::string text = "Who makes the generated frames.\nDLSS-G: NVIDIA's own. The default.\nXEMFG (EXPERIMENTAL): Intel's XeSS frame generation, run inside DLSS-G.\n"
+  std::string text = "Who makes the generated frames.\nDLSS-G: NVIDIA's own. The default.\nXEMFG: Intel's XeSS frame generation, run inside DLSS-G. Recommended.\n"
                      "A change applies when the game starts again.";
   if (!engine.running) {
     if (engine.pick == 1) text += "\n\nXeMFG starts at the next launch. The Intel files and 3x to 6x are checked then.";
@@ -7901,8 +7907,26 @@ std::string FgEngineReport(const FgEngineState& engine, const hsf::xmx::Status& 
   if (xmx.failure[0] != '\0') text += std::string(xmx.hooked == 0 ? "\nNot running, plain DLSS-G: " : "\nStopped: ") + xmx.failure + ".";
   else if (xmx.generating) text += "\nGenerating frames.";
   else text += "\nNo frames generated yet.";
-  if (xmx.tensor == hsf::xmx::Status::TENSOR_ON) text += "\nTensor cores: in use, for a lower GPU cost.";
-  else if (xmx.tensor == hsf::xmx::Status::TENSOR_OFF) text += std::string("\nTensor cores: not used (") + xmx.tensor_why + "). Same picture, a higher GPU cost.";
+  return text;
+}
+
+// XEMFG RUNS ON's hover text.
+std::string RunsOnReport(const hsf::xmx::Status& xmx) {
+  std::string text = "Which part of your card does XeMFG's heavy work.\nThe picture is exactly the same. Only the GPU cost differs.\nA change applies at once.\n\n";
+  using Status = hsf::xmx::Status;
+  switch (xmx.tensor) {
+    case Status::TENSOR_ON: text += "Now: tensor cores."; break;
+    case Status::TENSOR_OFF: text += std::string("Now: shaders. The tensor cores cannot be used: ") + xmx.tensor_why + "."; break;
+    case Status::TENSOR_MEASURING: text += "Now: timing both on your card. Takes a few seconds."; break;
+    case Status::TENSOR_SLOWER: text += "Now: shaders. They are faster on your card."; break;
+    case Status::TENSOR_SHADERS: text += "Now: shaders."; break;
+    default: text += "Starts with the first generated frame."; break;
+  }
+  if (xmx.tensor_ms > 0 && xmx.shader_ms > 0) {
+    char line[160];
+    std::snprintf(line, sizeof(line), "\nMeasured, GPU time of one generated frame:\ntensor cores %.2f ms, shaders %.2f ms.", xmx.tensor_ms, xmx.shader_ms);
+    text += line;
+  }
   return text;
 }
 
@@ -7942,6 +7966,17 @@ void PickFgEngine(int pick) {
   FgEngine().pick = pick;
   WritePrivateProfileStringW(L"HSF", L"FgEngine", pick == 1 ? L"xemfg" : L"dlssg", g_ini_path);
   Log(pick == 1 ? "FG ENGINE set to XEMFG (FgEngine=xemfg), from the next launch" : "FG ENGINE set to DLSS-G (FgEngine=dlssg), from the next launch");
+}
+
+// A pick of the XEMFG RUNS ON row (xmx.h SetRunsOn). Applies at once, in this process or in the helper.
+void PickXemfgRunsOn(int runs_on) {
+  g_xemfg_runs_on = runs_on;
+  WritePrivateProfileStringW(L"HSF", L"XemfgTensor", std::to_wstring(runs_on).c_str(), g_ini_path);
+  hsf::dlssg::SetXemfgRunsOn(runs_on);
+#ifdef HSF_SL_GAME
+  hsf::xmx::SetRunsOn(runs_on);
+#endif
+  Log(("XEMFG RUNS ON set to " + std::string(runs_on == 0 ? "SHADERS" : runs_on == 1 ? "TENSOR" : "AUTO") + " (XemfgTensor=" + std::to_string(runs_on) + ")").c_str());
 }
 
 void DrawPanel(effect_runtime* runtime) {
@@ -8004,22 +8039,25 @@ void DrawPanel(effect_runtime* runtime) {
       ImGui::SetTooltip("The DLSS-G helper is still running with frame gen off,\nso turning it back ON is instant.\n\nClose it for the game's full fps.\nTurning frame gen ON starts it again (about 10 s).");
   }
 
-  // ---- FG engine: DLSS-G (NVIDIA's own) or XeMFG (EXPERIMENTAL: Intel's XeSS frame generation run inside DLSS-G, xmx.h). A pick is written to
+  // ---- FG engine: DLSS-G (NVIDIA's own) or XeMFG (Intel's XeSS frame generation run inside DLSS-G, xmx.h). A pick is written to
   // HSF.ini and applies when the game starts again. The row stays one line: its note says the engine in use, hovering it gives XeMFG's full
   // state (FgEngineReport), and one amber line shows under it only when something is wrong (FgEngineProblem).
   FgEngineState& engine = FgEngine();
   const hsf::xmx::Status xmx = XmxNow();
+  const bool recommend = engine.pick == 0;  // the RECOMMENDED sign goes away once XeMFG is picked
+  if (recommend) ui::SignSpace();
   ui::RowLabel("FG ENGINE", c::GREEN);
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", FgEngineReport(engine, xmx).c_str());
   {
     static const char* const ENGINES[] = {"DLSS-G", "XEMFG"};
     static const char* const TIPS[] = {"NVIDIA's own frame generation. The default.",
-                                       "EXPERIMENTAL. Intel's XeSS frame generation, run inside DLSS-G.\n"
-                                       "Needs libxess_fg.dll 1.3.1.78 and libxell.dll in HSF_streamline.\n"
-                                       "3x to 6x also needs MFG-Unlocker or the RenoDX MFG unlock add-on.\n"
+                                       "Recommended. Intel's XeSS frame generation, run inside DLSS-G.\n"
+                                       "Needs libxess_fg.dll 1.3.1.78 and libxell.dll in HSF_streamline,\n"
+                                       "which come with HSF.\n"
                                        "Applies when the game starts again."};
     int pick = engine.pick;
     if (ui::Choice("##fgengine", ENGINES, 2, &pick, 0, TIPS) && pick != engine.pick) PickFgEngine(pick);
+    if (recommend) ui::SignAbove("RECOMMENDED", c::GREEN);
     char note[64];
     ImU32 note_colour = c::DIM;
     if (engine.pick != (engine.running ? 1 : 0)) {
@@ -8031,7 +8069,7 @@ void DrawPanel(effect_runtime* runtime) {
       std::snprintf(note, sizeof(note), "> DLSS-G (XEMFG FAILED)");
       note_colour = c::AMBER;
     } else {
-      std::snprintf(note, sizeof(note), "> XEMFG // EXPERIMENTAL // %uX", xmx.published ? xmx.max_frames + 1 : 2u);
+      std::snprintf(note, sizeof(note), "> XEMFG // %uX", xmx.published ? xmx.max_frames + 1 : 2u);
       note_colour = xmx.generating ? c::GREEN : c::DIM;
     }
     ui::RightNote(note, note_colour);
@@ -8040,6 +8078,24 @@ void DrawPanel(effect_runtime* runtime) {
     ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
     ui::Caps(problem.c_str(), c::AMBER, 0.75f);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", FgEngineReport(engine, xmx).c_str());
+  }
+
+  // ---- What XeMFG's network runs on (xmx_tensor.h). Only while XeMFG runs.
+  if (engine.running && !XmxFellBack(engine, xmx)) {
+    using Status = hsf::xmx::Status;
+    ui::RowLabel("XEMFG RUNS ON", c::GREEN);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", RunsOnReport(xmx).c_str());
+    static const char* const PARTS[] = {"AUTO", "TENSOR", "SHADERS"};
+    static const char* const TIPS[] = {"HSF times both on your card for a few seconds and keeps the faster one.\nThe default.",
+                                       "The AI part of your RTX card (the tensor cores), which DLSS uses too.",
+                                       "The normal part of your card, which also draws the game."};
+    int box = hsf::xmx::RUNS_ON_AUTO - g_xemfg_runs_on;  // AUTO is 2, TENSOR 1, SHADERS 0
+    if (ui::Choice("##runson", PARTS, 3, &box, 0, TIPS)) PickXemfgRunsOn(hsf::xmx::RUNS_ON_AUTO - box);
+    if (xmx.tensor == Status::TENSOR_OFF) ui::RightNote("> SHADERS, HOVER FOR WHY", g_xemfg_runs_on == 1 ? c::AMBER : c::DIM);
+    else if (xmx.tensor == Status::TENSOR_MEASURING) ui::RightNote("> TIMING BOTH", c::DIM);
+    else if (xmx.tensor == Status::TENSOR_SLOWER) ui::RightNote("> SHADERS, FASTER HERE", c::GREEN);
+    else if (xmx.tensor == Status::TENSOR_ON) ui::RightNote(g_xemfg_runs_on == 1 ? "> TENSOR CORES" : "> TENSOR, FASTER HERE", c::GREEN);
+    else if (xmx.tensor == Status::TENSOR_SHADERS) ui::RightNote("> SHADERS", c::GREEN);
   }
 
   // ---- Multiplier: only what DLSS-G says this machine can do, once it has said.
