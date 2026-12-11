@@ -80,6 +80,11 @@ The single tests:
 | `build\x64\sl_bring_test.exe` | HSF bringing Streamline into a small D3D12 program (needs Streamline's DLLs next to it) |
 | `build\x64\ngx_input_test.exe` | the NGX hook on this machine's `_nvngx.dll` |
 | `build\x64\depth_fit_test.exe` | depth fit: render-size depth brought up to the vectors' size |
+| `build\<arch>\monitor_link_test.exe` | what the add-on tells HSF Monitor: whole copies, several games, a game that closes, the settings that come back |
+| `build\x64\mfg_unlock_test.exe` | the built-in MFG unlock on every DLSS-G file on the PC, mapped without running it |
+| `build\x64\xmx_discovery_test.exe` | XeMFG finding its DLLs at start and later, and how many frames it asks DLSS-G for |
+| `build\<arch>\lzma_test.exe` | the LZMA decoder |
+| `build\x64\xmx_programs_test.exe <libxess_fg.dll>` | by hand, not in the suite: makes XeMFG's 54 programs from the Intel DLL given |
 | `build\<arch>\camera_test.exe` | camera scanner, chooser and fit, no GPU |
 | `build\<arch>\camera_replay.exe <recording>` | replays an F6 recording |
 | `build\<arch>\score_test.exe`, `hud_test.exe`, `depth_test.exe`, `launchpad_tune_test.exe` | score, HUD, depth, tune rules |
@@ -131,6 +136,6 @@ HSF's early in-house presenter (its code, `interp_test`, the PresentMon and smoo
 ## 7. Git
 
 - `main` is the only long-lived branch, on GitHub `Capt-Hunter/HSF`.
-- Work happens on a branch (`hsf-<topic>`), which is merged into `main` fast-forward only, pushed, then deleted locally and on GitHub.
+- Work happens on a branch (`hsf-<topic>`), which is merged into `main`, pushed, then deleted locally and on GitHub.
 - Only the maintainer (Capt-Hunter) merges into `main` and pushes it. Outside changes come in as pull requests (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
 - Git ignores `build/`, `*.addon32` and `*.addon64`, the `Streamline SDK` folder next to `HSF`, and local working folders and notes.

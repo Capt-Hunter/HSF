@@ -41,7 +41,7 @@ Thanks to nefh, ImDreamt and dashdogy, whose open-source work the unlocks and Xe
 - **XeMFG, a second frame generation engine (EXPERIMENTAL).** Intel's XeSS frame generation makes the frames inside DLSS-G, and DLSS-G still presents, paces and runs Reflex. It works on every route, 2x to 6x. Pick it in the new FG ENGINE row and restart the game. Intel's files now ship in the zip, in `HSF_streamline`. In 0.10, 3x to 6x also need MFG-Unlocker or MFGAdaUnlock's RenoDX add-on; the next version sets them up itself.
 - **ReLimiter support.** HSF works with [ReLimiter](https://github.com/RankFTW/ReLimiter) on every route, the helper route included. ReLimiter sees the generated frames and paces them.
 - **REFramework support.** Games with REFramework no longer hang on a black screen at start. Use a current REFramework nightly.
-- **DLSS-G on RTX 30 and 20 (EXPERIMENTAL).** HSF rewrites DLSS-G's GPU programs in memory so these cards can run them, with no other mod. If it cannot run, the menu, the overlay and the DLSS finder say why in red.
+- **MFG-Unlocker warning on RTX 20 and 30.** When it is missing or not loaded, the menu, the overlay and the DLSS finder say so in red and tell you what to do.
 - **Follows MFG-Unlocker's multiplier.** HSF uses the multiplier MFG-Unlocker sets, with no extra toggle.
 - **No-depth warning.** When ReShade's Generic Depth add-on is switched off, the menu and the overlay say so in red and tell you how to turn it back on.
 - **Fixes.** Motion stays right when the game's DLSS drops its render size. FP16 HDR games with ReLimiter no longer go black. HDR colours no longer drift back to SDR. Games where HSF brings its own Streamline no longer crash on exit with MFG-Unlocker. The menu says so when a game's own Streamline has no DLSS-G.

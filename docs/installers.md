@@ -16,7 +16,7 @@ The zip mirrors a game folder: its root is the folder HSF goes into.
 |---|---|---|
 | `hsf.addon64` | the add-on for 64-bit games | 64-bit games only |
 | `hsf.addon32` | the add-on for 32-bit games | 32-bit games only |
-| `HSF_streamline\` | NVIDIA Streamline 2.14 (`sl.*.dll`, `nvngx_dlssg.dll`), `hsf-dlssg-helper64.exe` and `hsf-monitor.exe` (the pop-out stats window) | always, the whole folder, for 32-bit games too |
+| `HSF_streamline\` | NVIDIA Streamline 2.14 (`sl.*.dll`, `nvngx_dlssg.dll`), Intel's `libxess_fg.dll` and `libxell.dll` (for XeMFG), `hsf-dlssg-helper64.exe` and `hsf-monitor.exe` (the pop-out stats window) | always, the whole folder, for 32-bit games too |
 | `reshade-shaders\Shaders\HSF.fx` | the effect that hands HSF the flow and the depth buffer | always |
 | `HSF.ini` | a clean settings file | always (see 5) |
 | `LICENSE.txt`, `licenses\`, `README.txt` | licence texts and a short readme | keep them with the files |
@@ -38,7 +38,7 @@ The add-on goes where ReShade loads add-ons from: the folder of ReShade's DLL by
 | Need | Notes |
 |---|---|
 | ReShade with full add-on support | Without add-on support (RHI's "No Addons" channel, for example) HSF does not load. ReShade 6.8 is what HSF is tested with. DirectX 9 needs 6.5 or newer. |
-| An NVIDIA RTX GPU | DLSS-G itself decides which cards and multipliers work. HSF crosses out what the card cannot do. |
+| An NVIDIA RTX GPU, RTX 20 or newer | RTX 50 runs DLSS-G as it is. HSF unlocks RTX 40, 30 and 20 by itself (EXPERIMENTAL, see below). HSF crosses out what the card cannot do. |
 | A flow source, for games that give HSF no DLSS data | iMMERSE LaunchPad (`MartysMods_LAUNCHPAD.fx`, its `MartysMods` folder and the `iMMERSE_bluenoise*.png` textures) or LumeniteFX Kernel (`lumenite_Kernel.fx` with its whole `include` folder). Install them from their official sources. HSF never ships them. Every DirectX 9, 11 and Vulkan game needs one, and so does a DirectX 12 game that does not run DLSS. |
 | No online anti-cheat | Never install HSF into a game with online anti-cheat. |
 
@@ -78,6 +78,7 @@ Delete these and nothing else:
 - `hsf.addon64` or `hsf.addon32`
 - `HSF.ini`
 - `HSF_safe_try.ini` (HSF writes it when CRASH PROTECTION turns a hook step off)
+- the `HSF_profiles` folder (D3D11 games: the camera matrix HSF found, for the next run)
 - the `HSF_streamline` folder, with its logs and any `mods` folder in it
 - `reshade-shaders\Shaders\HSF.fx`
 - HSF's logs next to `HSF.ini`: `HSF.log`, `HSF.previous.log`
