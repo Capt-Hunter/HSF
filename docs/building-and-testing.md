@@ -20,7 +20,7 @@ With no argument it builds both.
 
 | Output | Where |
 |---|---|
-| `hsf.addon64`, `hsf-dlssg-helper64.exe`, 64-bit tests | `HSF/build/x64` |
+| `hsf.addon64`, `hsf-dlssg-helper64.exe`, `hsf-monitor.exe`, 64-bit tests | `HSF/build/x64` |
 | `hsf.addon32`, 32-bit tests, `helper_exit_test` | `HSF/build/x86` |
 
 The 32-bit build has no D3D12 routes (`HSF_SL_GAME` is 64-bit only). 32-bit games use the 64-bit helper from the x64 build. **Build both** whenever shared code changes (the menu, `dlssg_link.h`, depth, overlays), or the 32-bit add-on falls behind.

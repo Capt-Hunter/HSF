@@ -41,6 +41,7 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 - **HDR stays HDR.** HDR10 goes to DLSS-G as HDR10, and FP16 (scRGB) is turned into HDR10. No setting needed.
 - **The best motion it can find.** When a game runs DLSS, HSF uses the game's own motion vectors and depth. In DirectX 11 games that a [Luma](https://github.com/Filoppi/Luma-Framework) mod adds DLSS to, it reads what Luma hands to DLSS. Every other game gets optical flow from a ReShade effect, which HSF combines with the game's depth and cleans up.
 - **Its own menu.** A tab in ReShade for the multiplier, FPS cap, Reflex, motion source, HUD protection and three overlays.
+- **HSF Monitor.** A pop-out window for a second monitor, full screen if you like: the game's numbers, your PC's load and temperatures, and HSF's controls.
 - **A second engine, EXPERIMENTAL.** XeMFG runs Intel's XeSS frame generation inside DLSS-G, on every route. Intel's files come with the zip; see the [user guide](docs/user-guide.md).
 
 ## What you need

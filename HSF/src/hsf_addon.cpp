@@ -23,6 +23,7 @@
 #include "gpu_spans.h"
 #include "hud.h"
 #include "launchpad_tune.h"
+#include "monitor_link.h"
 #include "score.h"
 #include "motion_convention.h"
 #include "ui.h"
@@ -145,6 +146,9 @@ int g_overlay_mini_layout = 0;  // HSF.ini OverlayMiniLayout: 0 line (the frame 
 const char* const MINI_LAYOUT_NAMES[] = {"LINE", "STACKED"};
 // The overlay choices in the order the menu shows them, mini first. The saved numbers (g_overlay_mode) keep their meaning.
 constexpr int OVERLAY_ORDER[] = {0, 3, 1, 2};
+bool g_monitor_on = false;        // HSF.ini Monitor: HSF Monitor comes and goes with this game
+bool g_monitor_open_now = false;  // start it at the next write (OnMonitorFrame)
+bool g_monitor_failed = false;    // its program is missing
 const char* const OVERLAY_MENU_NAMES[] = {"OFF", "MINI", "SIMPLE", "ADVANCED"};
 // The look of the overlay on screen (g_overlay_mode, not 0) in g_overlay_look.
 int OverlayLookIndex() { return std::clamp(g_overlay_mode - 1, 0, OVERLAY_LOOKS - 1); }
@@ -557,6 +561,7 @@ void SaveIni() {
   wchar_t overlay[8];
   swprintf(overlay, std::size(overlay), L"%d", g_overlay_mode);
   WritePrivateProfileStringW(L"HSF", L"Overlay", overlay, g_ini_path);
+  WritePrivateProfileStringW(L"HSF", L"Monitor", g_monitor_on ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"OverlayMiniLayout", g_overlay_mini_layout != 0 ? L"1" : L"0", g_ini_path);
   for (int i = 0; i < OVERLAY_LOOKS; ++i) {
     // "size,opacity,corner,x,y"
@@ -582,6 +587,7 @@ void SaveIni() {
   WritePrivateProfileStringW(L"HSF", L"UiPanel", rgb, g_ini_path);
   swprintf(rgb, std::size(rgb), L"%06X", g_ui_accent_rgb & 0xFFFFFF);
   WritePrivateProfileStringW(L"HSF", L"UiAccent", rgb, g_ini_path);
+  WritePrivateProfileStringW(L"HSF", L"NumberFont", hsf::ui::HudNumbers() ? L"hud" : L"segment", g_ini_path);
 #ifdef HSF_SL_GAME
   if (g_sl_drive) {
     WritePrivateProfileStringW(L"HSF", L"DlssgRebuildCamera", g_sl_camera_rebuild ? L"1" : L"0", g_ini_path);
@@ -670,6 +676,7 @@ void PollIni() {
     if (_wcsicmp(source, name) == 0) g_source_setting = i;
   }
   g_overlay_mode = std::clamp<int>(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Overlay", 3, g_ini_path)), 0, OVERLAY_LOOKS);
+  g_monitor_on = GetPrivateProfileIntW(L"HSF", L"Monitor", 0, g_ini_path) != 0;
   g_overlay_mini_layout = GetPrivateProfileIntW(L"HSF", L"OverlayMiniLayout", 0, g_ini_path) != 0 ? 1 : 0;
   for (int i = 0; i < OVERLAY_LOOKS; ++i) {
     wchar_t look[64] = {};
@@ -700,6 +707,9 @@ void PollIni() {
     g_ui_panel_rgb = read_rgb(L"UiPanel", hsf::ui::DEFAULT_PANEL_RGB);
     g_ui_accent_rgb = read_rgb(L"UiAccent", hsf::ui::DEFAULT_ACCENT_RGB);
     hsf::ui::SetTheme(g_ui_panel_rgb, g_ui_accent_rgb);
+    wchar_t numbers[16];
+    GetPrivateProfileStringW(L"HSF", L"NumberFont", L"segment", numbers, static_cast<DWORD>(std::size(numbers)), g_ini_path);
+    hsf::ui::HudNumbers() = _wcsicmp(numbers, L"hud") == 0;
   }
 #ifdef HSF_SL_GAME
   g_sl_camera_rebuild = GetPrivateProfileIntW(L"HSF", L"DlssgRebuildCamera", 1, g_ini_path) != 0;
@@ -7626,6 +7636,7 @@ void StartupToggle(const char* label, const wchar_t* key, int fallback, const ch
 }
 
 bool DrawOverlaySettings();
+void DrawMonitorRow();
 bool OverlayChoice(const char* id);
 
 #ifdef HSF_SL_GAME
@@ -7790,14 +7801,34 @@ std::string FgEngineProblem(const FgEngineState& engine, const hsf::xmx::Status&
   return {};
 }
 
-// The header's colour presets: a panel colour and an accent each. The first is HSF's default look.
+// The header's colour presets: a panel colour and an accent each (monitor_link.h, as HSF Monitor shows them too). The first is HSF's default look.
 constexpr hsf::ui::Preset COLOUR_PRESETS[] = {
-    {"Default: green-grey and orange", hsf::ui::DEFAULT_PANEL_RGB, hsf::ui::DEFAULT_ACCENT_RGB},
-    {"Crimson: dark red and amber", 0x2A0F10, 0xFF9A3C},
-    {"Navy: dark blue and cyan", 0x0E1626, 0x3CC8FF},
-    {"Violet: dark purple and pink", 0x1B1226, 0xE46CFF},
-    {"Mono: black and white", 0x111111, 0xE8E8E8},
+    {"Default: green-grey and orange", hsf::monitor::COLOURS[0][0], hsf::monitor::COLOURS[0][1]},
+    {"Crimson: dark red and amber", hsf::monitor::COLOURS[1][0], hsf::monitor::COLOURS[1][1]},
+    {"Navy: dark blue and cyan", hsf::monitor::COLOURS[2][0], hsf::monitor::COLOURS[2][1]},
+    {"Violet: dark purple and pink", hsf::monitor::COLOURS[3][0], hsf::monitor::COLOURS[3][1]},
+    {"Mono: black and white", hsf::monitor::COLOURS[4][0], hsf::monitor::COLOURS[4][1]},
 };
+static_assert(std::size(COLOUR_PRESETS) == hsf::monitor::COLOUR_COUNT && COLOUR_PRESETS[0].panel_rgb == hsf::ui::DEFAULT_PANEL_RGB &&
+              COLOUR_PRESETS[0].accent_rgb == hsf::ui::DEFAULT_ACCENT_RGB);
+
+// RTX 30 and 20: MFG-Unlocker runs its own frame generation and sets the multiplier itself, so HSF's choice does nothing there.
+bool ModSetsMultiplier(const OlderCardMod& older) { return older.live && (older.family == 2 || older.family == 4); }
+// XeMFG running on Intel's own 2x model: 3X and up would only show the real frame again.
+bool XemfgAt2x(const hsf::xmx::Status& xmx) { return FgEngine().running && hsf::xmx::FramesToAsk(5, xmx) == 1; }
+// The multiplier's boxes that cannot be picked here (bit 0 is 2X): above what DLSS-G says this machine can do, once it has said.
+uint32_t MultipliersOff(uint32_t max_frames, const hsf::xmx::Status& xmx) {
+  uint32_t off = 0;
+  for (uint32_t i = 0; max_frames != 0 && i < 5; ++i)
+    if (i + 1 > max_frames) off |= 1u << i;
+  return XemfgAt2x(xmx) ? off | 0x1Eu : off;
+}
+// A pick of the FG ENGINE row. Written at once; it applies when the game starts again.
+void PickFgEngine(int pick) {
+  FgEngine().pick = pick;
+  WritePrivateProfileStringW(L"HSF", L"FgEngine", pick == 1 ? L"xemfg" : L"dlssg", g_ini_path);
+  Log(pick == 1 ? "FG ENGINE set to XEMFG (FgEngine=xemfg), from the next launch" : "FG ENGINE set to DLSS-G (FgEngine=dlssg), from the next launch");
+}
 
 void DrawPanel(effect_runtime* runtime) {
   namespace ui = hsf::ui;
@@ -7874,11 +7905,7 @@ void DrawPanel(effect_runtime* runtime) {
                                        "3x to 6x also needs MFG-Unlocker or the RenoDX MFG unlock add-on.\n"
                                        "Applies when the game starts again."};
     int pick = engine.pick;
-    if (ui::Choice("##fgengine", ENGINES, 2, &pick, 0, TIPS) && pick != engine.pick) {
-      engine.pick = pick;
-      WritePrivateProfileStringW(L"HSF", L"FgEngine", pick == 1 ? L"xemfg" : L"dlssg", g_ini_path);
-      Log(pick == 1 ? "menu: FG ENGINE set to XEMFG (FgEngine=xemfg), from the next launch" : "menu: FG ENGINE set to DLSS-G (FgEngine=dlssg), from the next launch");
-    }
+    if (ui::Choice("##fgengine", ENGINES, 2, &pick, 0, TIPS) && pick != engine.pick) PickFgEngine(pick);
     char note[64];
     ImU32 note_colour = c::DIM;
     if (engine.pick != (engine.running ? 1 : 0)) {
@@ -7904,8 +7931,8 @@ void DrawPanel(effect_runtime* runtime) {
   // ---- Multiplier: only what DLSS-G says this machine can do, once it has said.
   ui::RowLabel("MULTIPLIER", c::RED);
   const OlderCardMod& older = OlderCardModNow();
-  // RTX 30 and 20: MFG-Unlocker runs its own frame generation and sets the multiplier itself, so HSF's choice does nothing there. Show its number and where to change it.
-  const bool mod_sets_multiplier = older.live && (older.family == 2 || older.family == 4);
+  // Show MFG-Unlocker's number and where to change it.
+  const bool mod_sets_multiplier = ModSetsMultiplier(older);
   if (mod_sets_multiplier) {
     char text[96];
     if (older.fg_on && older.applied != 0) std::snprintf(text, sizeof(text), "%uX // SET IN MFG-UNLOCKER (BACKSPACE)", older.applied);
@@ -7914,13 +7941,8 @@ void DrawPanel(effect_runtime* runtime) {
   } else {
     static const char* const MODES[] = {"2X", "3X", "4X", "5X", "6X"};
     int mode = static_cast<int>(g_dlssg_frames) - 1;
-    uint32_t above = 0;
-    if (now.max_frames != 0)
-      for (int i = 0; i < 5; ++i)
-        if (static_cast<uint32_t>(i) + 1 > now.max_frames) above |= 1u << i;
-    // XeMFG running on Intel's own 2x model: 3X and up would only show the real frame again.
-    const bool xemfg_2x = engine.running && hsf::xmx::FramesToAsk(5, xmx) == 1;
-    if (xemfg_2x) above |= 0x1Eu;
+    const uint32_t above = MultipliersOff(now.max_frames, xmx);
+    const bool xemfg_2x = XemfgAt2x(xmx);
     // The game's own Streamline too old for MFG: the crossed-out boxes say why.
     const OldStreamline& old_sl = OldStreamlineNow(now.max_frames, older);
     const char* tips[5] = {};
@@ -8289,6 +8311,7 @@ void DrawPanel(effect_runtime* runtime) {
     KeyName(g_osd_key, key, sizeof(key));
     ui::KeyChip(key);
   }
+  DrawMonitorRow();
 
   // ---- Status: the route, and a plain verdict.
   ImGui::Dummy(ImVec2(1.f, ImGui::GetFontSize() * 0.2f));
@@ -8397,7 +8420,9 @@ void DrawPanel(effect_runtime* runtime) {
   DrawModStack(now, stack);
 
   // ---- Overlay: size, opacity, place.
-  if (ui::Section("##overlaylook", "OVERLAY", "// SIZE, OPACITY, POSITION", &overlay)) changed |= DrawOverlaySettings();
+  if (ui::Section("##overlaylook", "OVERLAY", "// SIZE, OPACITY, POSITION", &overlay)) {
+    changed |= DrawOverlaySettings();
+  }
 
   // ---- Keybinds: the in-game hotkeys, set by clicking a key and pressing the new one.
   if (ui::Section("##keybinds", "KEYBINDS", "// CLICK, THEN PRESS A KEY", &keybinds)) {
@@ -8442,6 +8467,14 @@ void DrawPanel(effect_runtime* runtime) {
     if (ColourRow("##uipanel", &g_ui_panel_rgb, hsf::ui::DEFAULT_PANEL_RGB)) changed = true;
     ui::SettingLabel("ACCENT");
     if (ColourRow("##uiaccent", &g_ui_accent_rgb, hsf::ui::DEFAULT_ACCENT_RGB)) changed = true;
+    ui::SettingLabel("NUMBERS");
+    static const char* const NUMBERS[] = {"SEGMENT", "HUD"};
+    static const char* const NUMBER_TIPS[] = {"The big numbers as a digital clock's. The default.", "The big numbers in a narrow font, as HSF Monitor's."};
+    int numbers = ui::HudNumbers() ? 1 : 0;
+    if (ui::Choice("##uinumbers", NUMBERS, 2, &numbers, 0, NUMBER_TIPS)) {
+      ui::HudNumbers() = numbers == 1;
+      changed = true;
+    }
   }
 
   // ---- Debug, for testers.
@@ -8635,6 +8668,7 @@ constexpr uint8_t DIGIT_SEGMENTS[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D
 
 // Draws `text` (digits, '.', 'x', 'O', 'F' and spaces) `h` high from `at`; returns its width. With `draw` null it only measures.
 float SegmentText(ImDrawList* draw, ImVec2 at, float h, const char* text, ImU32 colour) {
+  if (hsf::ui::HudNumbers()) return hsf::ui::HudText(draw, at, h, text, colour);
   const float w = h * 0.55f, t = h * 0.12f, gap = t * 0.2f, mid = h * 0.5f;
   float x = at.x;
   for (const char* c = text; *c != '\0'; ++c) {
@@ -8709,6 +8743,7 @@ struct PaceVerdict {
   uint32_t hitches = 0;
   const char* verdict = "---";
   ImU32 colour = hsf::ui::colour::DIM;
+  int level = 0;  // 0 not known, 1 smooth, 2 uneven, 3 hitching (hsf::monitor::Pace)
 };
 
 PaceVerdict ReadPace(const float* frames, size_t count) {
@@ -8724,12 +8759,15 @@ PaceVerdict ReadPace(const float* frames, size_t count) {
   if (p.hitches != 0) {
     p.verdict = "HITCHING";
     p.colour = c::RED;
+    p.level = 3;
   } else if (p.p99 > p.median * 1.3f) {
     p.verdict = "UNEVEN";
     p.colour = c::AMBER;
+    p.level = 2;
   } else {
     p.verdict = "SMOOTH";
     p.colour = c::GREEN;
+    p.level = 1;
   }
   return p;
 }
@@ -9173,6 +9211,223 @@ void DrawOverlay(bool advanced) {
   panel = ImVec2(end.x - at.x, end.y - at.y);
 }
 
+// ---- HSF Monitor ----
+// The pop-out stats window (src/monitor/monitor.cpp) is a program of its own; this hands it the overlay's numbers (monitor_link.h), whether an
+// overlay is on or not.
+hsf::monitor::Writer g_monitor_writer;
+
+// The game's name: its window title, else its exe's name.
+void GameName(void* window, wchar_t (&name)[64]) {
+  name[0] = L'\0';
+  // Not GetWindowText: that sends a message to the window's thread and could wait for it.
+  if (window != nullptr) InternalGetWindowText(static_cast<HWND>(window), name, 64);
+  if (name[0] != L'\0') return;
+  wchar_t exe[MAX_PATH] = L"";
+  const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) return;
+  const wchar_t* const slash = wcsrchr(exe, L'\\');
+  wcsncpy_s(name, slash != nullptr ? slash + 1 : exe, _TRUNCATE);
+  if (wchar_t* const dot = wcsrchr(name, L'.')) *dot = L'\0';
+}
+
+// The MOTION row as HSF Monitor shows it: 0 AUTO, 1 DLSS (or LUMA), 2 FLOW, with the same boxes crossed out as in the menu.
+void MonitorMotion([[maybe_unused]] bool d3d12, hsf::monitor::Stats* m) {
+  m->motion_pick = 2;
+  m->motion_off = 3;
+#ifdef HSF_SL_GAME
+  const bool luma = LumaLoaded();
+  if (!d3d12 && !g_dlss_seen && !luma) return;
+  m->motion_pick = MotionFrom() == 2 ? 1 : MotionFrom() == 1 ? 2 : 0;
+  m->motion_off = g_flow_engine == 1 ? 3u : g_dlss_seen || g_motion_from == 2 ? 0u : 2u;
+  m->motion_luma = luma && !d3d12 ? 1 : 0;
+#endif
+}
+
+// A setting clicked in HSF Monitor. Each does what its row in the menu does, with the same limits; anything else is dropped.
+void TakeMonitorSetting(hsf::monitor::Set what, int value) {
+  using hsf::monitor::Set;
+  const auto is = [&](int least, int most) { return value >= least && value <= most; };
+  const auto off = [&](uint32_t mask) { return (mask >> value & 1u) != 0; };
+  const MenuView v = ReadMenuView();
+  const char* name = nullptr;
+  if (what == Set::enabled && is(0, 1)) {
+    g_extra_enabled = value == 1;
+    name = "FRAME GEN";
+  } else if (what == Set::multiplier && is(2, 6)) {
+    if (ModSetsMultiplier(OlderCardModNow()) || (MultipliersOff(v.max_frames, XmxNow()) >> (value - 2) & 1u) != 0) return;
+    g_dlssg_frames = static_cast<uint32_t>(value) - 1;
+    name = "MULTIPLIER";
+  } else if (what == Set::engine && is(0, 1)) {
+    if (value != FgEngine().pick) PickFgEngine(value);
+    return;
+#ifdef HSF_SL_GAME
+  } else if (what == Set::motion && is(0, 2)) {
+    hsf::monitor::Stats now;
+    MonitorMotion(v.d3d12, &now);
+    if (off(now.motion_off) || now.motion_off == 3) return;
+    static const int CHOICE_TO_FROM[] = {0, 2, 1};
+    g_motion_from = CHOICE_TO_FROM[value];
+    name = "MOTION";
+#endif
+  } else if (what == Set::reflex && is(0, 2)) {
+    if (v.drive && value == 0) return;
+    if (!v.drive) g_reflex_sleep = value != 0;
+    g_reflex_boost = value == 2;
+    name = "REFLEX";
+  } else if (what == Set::cap || what == Set::cap_keep) {
+    g_fps_cap = CapRule(value);
+    if (what == Set::cap) return;  // still dragging: used, not saved
+    name = "FPS CAP";
+  } else if (what == Set::overlay && is(0, OVERLAY_LOOKS)) {
+    g_overlay_mode = OVERLAY_ORDER[value];
+    name = "OVERLAY";
+  } else if (what == Set::colours && is(0, hsf::monitor::COLOUR_COUNT - 1)) {
+    g_ui_panel_rgb = COLOUR_PRESETS[value].panel_rgb;
+    g_ui_accent_rgb = COLOUR_PRESETS[value].accent_rgb;
+    hsf::ui::SetTheme(g_ui_panel_rgb, g_ui_accent_rgb);
+    name = "COLOURS";
+  } else if (what == Set::hud_numbers && is(0, 1)) {
+    hsf::ui::HudNumbers() = value == 1;
+    name = "NUMBERS";
+  } else if (what == Set::monitor && value == 0) {
+    if (!g_monitor_on) return;
+    g_monitor_on = false;
+    name = "MONITOR";
+  }
+  if (name == nullptr) return;
+  SaveIni();
+  char line[64];
+  std::snprintf(line, sizeof(line), "HSF Monitor: %s set to %d", name, value);
+  Log(line);
+}
+
+bool OpenMonitor();
+
+void OnMonitorFrame(effect_runtime* runtime) {
+  static hsf::monitor::SetReader s_settings;
+  s_settings.Read(TakeMonitorSetting);
+  static ULONGLONG s_at = 0;
+  const ULONGLONG tick = GetTickCount64();
+  if (tick - s_at < hsf::monitor::WRITE_EVERY_MS) return;
+  s_at = tick;
+  // Nothing measured yet: the first frames.
+  if (g_menu_write < 2) return;
+  // With Monitor=1 HSF Monitor comes with the game, once it has shown frames for a moment. One that is open already serves this game too.
+  static ULONGLONG s_first = tick;
+  static bool s_came = false;
+  static uint64_t s_asked = 1;
+  if (!s_came && tick - s_first > 3000) {
+    s_came = true;
+    g_monitor_open_now = g_monitor_open_now || g_monitor_on;
+  }
+  const bool open_now = g_monitor_open_now && !hsf::monitor::IsOpen();
+  g_monitor_open_now = false;
+  if (open_now) s_asked = tick;
+  const MenuView v = ReadMenuView();
+  hsf::monitor::Stats m;
+  m.tick = tick;
+  m.monitor_asked = g_monitor_on ? s_asked : 0;
+  m.pid = GetCurrentProcessId();
+  m.enabled = g_extra_enabled ? 1 : 0;
+  m.generating = v.generating ? 1 : 0;
+  m.multiplier = v.generating ? FramesInUse() + 1 : 1;
+  m.max_multiplier = v.max_frames != 0 ? v.max_frames + 1 : 0;
+  m.fps_cap = g_fps_cap;
+  m.out_fps = v.out_fps;
+  m.base_fps = v.base_fps;
+  static_assert(hsf::monitor::FRAMES == MENU_HISTORY);
+  m.frame_count = static_cast<uint32_t>(ReadFrames(m.frames));
+  const PaceVerdict pace = ReadPace(m.frames, m.frame_count);
+  m.pace = static_cast<hsf::monitor::Pace>(pace.level);
+  m.low_fps = pace.low_fps;
+  m.controls = 1;
+  m.multiplier_pick = g_dlssg_frames + 1;
+  m.multiplier_off = MultipliersOff(v.max_frames, XmxNow());
+  m.multiplier_elsewhere = ModSetsMultiplier(OlderCardModNow()) ? 1 : 0;
+  m.engine_pick = FgEngine().pick == 1 ? 1 : 0;
+  m.engine_running = FgEngine().running ? 1 : 0;
+  MonitorMotion(v.d3d12, &m);
+  m.reflex_pick = v.drive ? (g_reflex_boost ? 2 : 1) : !g_reflex_sleep ? 0 : g_reflex_boost ? 2 : 1;
+  m.reflex_off = v.drive ? 1 : 0;
+  m.overlay_pick = static_cast<uint32_t>(OverlayMenuIndex());
+  m.cap_min = FPS_CAP_MIN;
+  m.cap_max = static_cast<uint32_t>(FPS_CAP_BAR_MAX);
+  m.monitor_hz = MainMonitorHz();
+  m.panel_rgb = g_ui_panel_rgb;
+  m.accent_rgb = g_ui_accent_rgb;
+  m.hud_numbers = hsf::ui::HudNumbers() ? 1 : 0;
+  GameName(runtime->get_hwnd(), m.game);
+  strncpy_s(m.api, v.api, _TRUNCATE);
+  strncpy_s(m.route, v.route, _TRUNCATE);
+  strncpy_s(m.engine, FgEngineName(FgEngine(), XmxNow()), _TRUNCATE);
+  const char* motion = "FLOW, NO GAME DATA";
+#ifdef HSF_SL_GAME
+  motion = MotionSourceLabel(v.d3d12);
+#endif
+  strncpy_s(m.motion, motion, _TRUNCATE);
+  // As on the overlay: a problem always, a reason to wait only while frames should come and do not.
+  const bool waiting = v.waiting != nullptr && !v.generating && g_extra_enabled;
+  if (v.problem != nullptr || waiting) {
+    m.note_kind = v.problem != nullptr ? hsf::monitor::Note::problem : hsf::monitor::Note::waiting;
+    strncpy_s(m.note, v.problem != nullptr ? v.problem : v.waiting, _TRUNCATE);
+  }
+  g_monitor_writer.Write(m);
+  // After the write: the monitor reads monitor_asked to know that HSF started it.
+  if (open_now) {
+    g_monitor_failed = !OpenMonitor();
+    Log(g_monitor_failed ? "HSF Monitor: could not open HSF_streamline\\hsf-monitor.exe" : "HSF Monitor: opened");
+  }
+}
+
+// Starts HSF Monitor. Through Windows Explorer, so it is not the game's child:
+// Steam shows a game as running for as long as any program the game started is open.
+bool OpenMonitor() {
+  const std::wstring exe = std::wstring(g_sl_folder) + L"\\" + hsf::monitor::EXE;
+  wchar_t windows[MAX_PATH] = L"";
+  if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES || GetWindowsDirectoryW(windows, MAX_PATH) == 0) return false;
+  const std::wstring explorer = std::wstring(windows) + L"\\explorer.exe";
+  std::wstring line = L"\"" + explorer + L"\" \"" + exe + L"\"";
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(explorer.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, windows, &si, &pi)) return false;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
+// The MONITOR row, under the overlay's: opens HSF Monitor, or closes the open one, whoever started it. The choice is kept for the next start.
+void DrawMonitorRow() {
+  namespace ui = hsf::ui;
+  namespace c = hsf::ui::colour;
+  static ULONGLONG s_looked = 0, s_clicked = 0;
+  static bool s_open = false;
+  const ULONGLONG tick = GetTickCount64();
+  if (tick - s_looked > 200) {
+    s_looked = tick;
+    s_open = hsf::monitor::IsOpen();
+  }
+  const bool opening = !s_open && !g_monitor_failed && g_monitor_on && tick - s_clicked < 5000;
+  ui::RowLabel("MONITOR", c::AMBER);
+  if (ui::Button("##monitor", s_open ? "CLOSE HSF MONITOR" : opening ? "OPENING..." : "OPEN HSF MONITOR", c::TEXT) && !opening) {
+    g_monitor_on = !s_open;
+    SaveIni();
+    if (s_open) {
+      if (const HWND window = FindWindowW(hsf::monitor::WINDOW_CLASS, nullptr)) PostMessageW(window, WM_CLOSE, 0, 0);
+      Log("HSF Monitor: closed from the menu");
+    } else {
+      g_monitor_open_now = true;
+      g_monitor_failed = false;
+      s_clicked = tick;
+    }
+    s_looked = tick;
+  }
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("The same numbers, your PC's load and temperatures, and HSF's controls\nin a window of their own, outside the game. Best on a second monitor.\n"
+                      "It opens and closes with this game until you close it yourself.");
+  if (g_monitor_failed) ui::RightNote("> HSF-MONITOR.EXE IS MISSING", c::AMBER);
+}
+
 // The debug view (ViewKey) in the top right corner, whatever else is on screen. It updates a few times a second, with the score.
 void DrawScoreView() {
   const bool depth_view = g_score_view == hsf::score::View::depth;
@@ -9291,6 +9546,7 @@ void RegisterEvents() {
   reshade::register_event<reshade::addon_event::reshade_present>(OnSummaryFrame);
   reshade::register_event<reshade::addon_event::reshade_present>(OnMenuFrame);
   reshade::register_event<reshade::addon_event::reshade_present>(OnReserveFrame);
+  reshade::register_event<reshade::addon_event::reshade_present>(OnMonitorFrame);
   reshade::register_event<reshade::addon_event::reshade_present>(OnWindowFrame);
   reshade::register_event<reshade::addon_event::reshade_present>(KeepLaunchPadAuto);
   reshade::register_event<reshade::addon_event::reshade_present>(ReclipAfterMenu);

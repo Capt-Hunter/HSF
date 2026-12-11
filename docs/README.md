@@ -22,7 +22,7 @@ Download the latest `HSF-<version>.zip` from the [releases page](https://github.
 
 1. Install ReShade 6.8 with add-on support into the game.
 2. Copy `hsf.addon64` (64-bit games) or `hsf.addon32` (32-bit games) next to ReShade.
-3. Copy the `HSF_streamline` folder next to it: Streamline 2.14 and `hsf-dlssg-helper64.exe`.
+3. Copy the `HSF_streamline` folder next to it: Streamline 2.14, `hsf-dlssg-helper64.exe` and `hsf-monitor.exe`.
 4. Copy `HSF.fx` into `reshade-shaders\Shaders`.
 5. If the game has no DLSS of its own, add a flow source: iMMERSE LaunchPad (download it yourself from Marty's iMMERSE) or LumeniteFX Kernel, with its include folder.
 6. Start the game, open ReShade, then open the HSF tab. Turn FRAME GEN on and pick a MULTIPLIER.

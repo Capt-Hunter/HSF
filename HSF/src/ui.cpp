@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <iterator>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace hsf::ui {
@@ -18,6 +19,8 @@ namespace {
 
 // Segments a-g as bits 0-6 (a top, b top right, c bottom right, d bottom, e bottom left, f top left, g middle).
 constexpr uint8_t DIGIT_SEGMENTS[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+
+#include "hud_digits.inc"
 
 float Font() { return ImGui::GetFontSize(); }
 // Height of one control row: ReShade's frame height, so rows line up with any ImGui control drawn next to them.
@@ -296,7 +299,91 @@ void SmallWrapped(const char* text, ImU32 colour) {
   ImGui::PopStyleColor();
 }
 
+bool& HudNumbers() {
+  static bool s_hud = false;
+  return s_hud;
+}
+
+// One glyph at one size, as boxes of whole pixels: x0, y0, x1, y1 from its top left corner, and how much of them it covers (0-255). Smooth edges
+// without ImGui's own: those show as stripes between shapes this thin.
+struct HudBox {
+  int16_t x0, y0, x1, y1;
+  int alpha;
+};
+
+const std::vector<HudBox>& HudBoxes(const HudGlyph& glyph, int height) {
+  static std::unordered_map<int, std::vector<HudBox>> s_kept;
+  if (s_kept.size() > 200) s_kept.clear();  // the overlay's size bar was dragged
+  const auto [found, fresh] = s_kept.try_emplace(static_cast<int>(glyph.ch) << 16 | height);
+  std::vector<HudBox>& boxes = found->second;
+  if (!fresh) return boxes;
+  // Each row of pixels is looked at along LINES lines; a pixel's cover is the share of them the glyph fills. The round letters reach a little over
+  // and under the capitals' height.
+  constexpr int LINES = 8;
+  const float unit = static_cast<float>(height) / HUD_CAP;
+  const int width = static_cast<int>(static_cast<float>(glyph.advance) * unit) + 3;
+  std::vector<float> cover(static_cast<size_t>(width));
+  std::vector<size_t> above;  // the boxes that reach down to the row before this one
+  for (int y = -2; y < height + 2; ++y) {
+    std::fill(cover.begin(), cover.end(), 0.f);
+    for (int line = 0; line < LINES; ++line) {
+      const float at = (static_cast<float>(y) + (static_cast<float>(line) + 0.5f) / LINES) / unit;
+      for (int i = glyph.quad; i < glyph.quad + glyph.quads; ++i) {
+        const int16_t* const q = HUD_QUADS[i];
+        if (at < static_cast<float>(q[0]) || at >= static_cast<float>(q[1])) continue;
+        const float t = (at - static_cast<float>(q[0])) / static_cast<float>(q[1] - q[0]);
+        const float left = (static_cast<float>(q[2]) + static_cast<float>(q[4] - q[2]) * t) * unit, right = (static_cast<float>(q[3]) + static_cast<float>(q[5] - q[3]) * t) * unit;
+        for (int x = std::max(0, static_cast<int>(left)); x < width && static_cast<float>(x) < right; ++x)
+          cover[static_cast<size_t>(x)] += std::max(0.f, std::min(right, static_cast<float>(x + 1)) - std::max(left, static_cast<float>(x))) / LINES;
+      }
+    }
+    std::vector<size_t> row;
+    for (int x = 0; x < width;) {
+      const auto alpha_at = [&](int px) { return static_cast<int>(std::min(cover[static_cast<size_t>(px)], 1.f) * 255.f + 0.5f); };
+      const int from = x, alpha = alpha_at(x);
+      while (x < width && alpha_at(x) == alpha) ++x;
+      if (alpha == 0) continue;
+      // The same stretch as in the row above makes that box longer.
+      const auto same = std::find_if(above.begin(), above.end(), [&](size_t i) { return boxes[i].x0 == from && boxes[i].x1 == x && boxes[i].alpha == alpha; });
+      if (same != above.end()) {
+        boxes[*same].y1 = static_cast<int16_t>(y + 1);
+        row.push_back(*same);
+        continue;
+      }
+      row.push_back(boxes.size());
+      boxes.push_back({static_cast<int16_t>(from), static_cast<int16_t>(y), static_cast<int16_t>(x), static_cast<int16_t>(y + 1), alpha});
+    }
+    above = std::move(row);
+  }
+  return boxes;
+}
+
+float HudText(ImDrawList* draw, ImVec2 at, float h, const char* text, ImU32 colour) {
+  const int height = std::clamp(static_cast<int>(h + 0.5f), 6, 600);
+  const float unit = static_cast<float>(height) / HUD_CAP, top = std::floor(at.y + 0.5f);
+  float x = at.x;
+  for (const char* c = text; *c != '\0'; ++c) {
+    const HudGlyph* glyph = nullptr;
+    for (const HudGlyph& g : HUD_GLYPHS)
+      if (g.ch == (*c == 'X' ? 'x' : *c)) glyph = &g;
+    if (glyph == nullptr) {
+      x += h * 0.28f;
+      continue;
+    }
+    if (draw != nullptr) {
+      const float left = std::floor(x + 0.5f);
+      const int opacity = static_cast<int>(colour >> IM_COL32_A_SHIFT & 0xFF);
+      for (const HudBox& b : HudBoxes(*glyph, height))
+        draw->AddRectFilled(ImVec2(left + static_cast<float>(b.x0), top + static_cast<float>(b.y0)), ImVec2(left + static_cast<float>(b.x1), top + static_cast<float>(b.y1)),
+                            WithAlpha(colour, opacity * b.alpha / 255));
+    }
+    x += static_cast<float>(glyph->advance) * unit;
+  }
+  return x - at.x;
+}
+
 float SegmentText(ImDrawList* draw, ImVec2 at, float h, const char* text, ImU32 colour) {
+  if (HudNumbers()) return HudText(draw, at, h, text, colour);
   // Narrow and thin, closer to the condensed numbers of the HUDs this follows than a calculator's.
   const float w = h * 0.48f, t = h * 0.105f, gap = t * 0.18f, mid = h * 0.5f;
   float x = at.x;
