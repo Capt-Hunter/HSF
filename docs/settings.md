@@ -4,7 +4,7 @@
 
 Write it with a plain text editor, or with `[System.IO.File]::WriteAllLines` from a script. Never write it with `printf` or a bash heredoc: a `\r` in a path turns into a carriage return.
 
-Source of truth: `LoadIni` and `SaveIni` in `HSF/src/hsf_addon.cpp` (about line 317 to 490), and `DllMain` for the start-up-only keys (about line 5280).
+Source of truth: `SaveIni` and `PollIni` in `HSF/src/hsf_addon.cpp` (about line 578 to 800), and `DllMain` for the start-up-only keys (about line 9830).
 
 Legend:
 - **Live**: read again when the file changes.
