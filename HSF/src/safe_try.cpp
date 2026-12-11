@@ -144,6 +144,19 @@ void TurnOff(const char* name) {
   Say("safe try: %s turned off for this game from the panel", name);
 }
 
+void TurnOffAfterCrash(const char* name) {
+  Lock lock;
+  if (g_file[0] == 0 || !g_enabled) return;
+  wchar_t key[64];
+  Key(name, L"off", key, 64);
+  WritePrivateProfileStringW(g_section, key, L"1", g_file);
+  if (Path* const p = Find(name, true); p != nullptr) {
+    p->read = true;
+    p->allowed = false;
+  }
+  Say("safe try: the DLSS-G helper ended while trying %s, so %s stays off for this game from now on (the old way is used)", name, name);
+}
+
 int State(const char* name) {
   Lock lock;
   if (g_file[0] == 0) return ON;
@@ -191,6 +204,12 @@ const Step STEPS[] = {
      "XeMFG needs this to sit behind MFG-Unlocker's hook in DLSS-G's generator.\n\n"
      "OFF: such functions are left alone. XeMFG then falls back to plain DLSS-G\n"
      "while MFG-Unlocker is loaded.\n\n"
+     "Applies after a game restart."},
+    {"X1_tensor", "TENSOR CORES",
+     "XeMFG only (FG ENGINE set to XEMFG).\n\n"
+     "ON: the heavy parts of XeMFG run on the AI part of your RTX card (the tensor\n"
+     "cores), which DLSS uses too. The picture is the same and XeMFG costs less GPU time.\n\n"
+     "OFF: XeMFG runs as normal shaders, the older way.\n\n"
      "Applies after a game restart."},
 };
 }  // namespace

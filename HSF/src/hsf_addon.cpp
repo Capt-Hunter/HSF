@@ -7592,6 +7592,7 @@ void SetForceBorderless(bool on) {
 // Crash protection: every rule that switches something off by itself after a crash, in one list, and only the rows that apply to this game.
 // The SAFE TRY switch and its steps (safe_try.h), then the DX9 9Ex rule (Dx9ExCrash) and the borderless rule (BorderlessCrash), which keep their own
 // HSF.ini keys. Each row is an ON / OFF switch; a crash turns it OFF by itself (the row says so), and the player can turn it off or back on.
+bool XemfgThisRun();
 void DrawSafeTry() {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
@@ -7625,6 +7626,7 @@ void DrawSafeTry() {
   // (64-bit, not DX9); HOOK DECODER every route. A step that is off is always shown, so it can be turned back on.
   const auto applies = [&](const char* path) {
     if (std::strcmp(path, "H3_decoder") == 0) return true;
+    if (std::strcmp(path, "X1_tensor") == 0) return XemfgThisRun();
 #ifdef HSF_SL_GAME
     if (std::strcmp(path, "H4_unaligned") == 0) return hsf::xmx::Snapshot().wanted;
     if (std::strcmp(path, "H2_load_notify") == 0) return g_sl_game && g_native9 == nullptr;
@@ -7828,6 +7830,8 @@ FgEngineState& FgEngine() {
   return state;
 }
 
+bool XemfgThisRun() { return FgEngine().running; }
+
 // XeMFG's state where DLSS-G runs: the helper's (D3D11, DX9, 32-bit, Vulkan) once it has written it, else this process's (D3D12 routes).
 hsf::xmx::Status XmxNow() {
   if (hsf::dlssg::Running() && g_dlssg_stats.xmx_known) return g_dlssg_stats.xmx;
@@ -7881,6 +7885,8 @@ std::string FgEngineReport(const FgEngineState& engine, const hsf::xmx::Status& 
   if (xmx.failure[0] != '\0') text += std::string(xmx.hooked == 0 ? "\nNot running, plain DLSS-G: " : "\nStopped: ") + xmx.failure + ".";
   else if (xmx.generating) text += "\nGenerating frames.";
   else text += "\nNo frames generated yet.";
+  if (xmx.tensor == hsf::xmx::Status::TENSOR_ON) text += "\nTensor cores: in use, for a lower GPU cost.";
+  else if (xmx.tensor == hsf::xmx::Status::TENSOR_OFF) text += std::string("\nTensor cores: not used (") + xmx.tensor_why + "). Same picture, a higher GPU cost.";
   return text;
 }
 
@@ -9708,7 +9714,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
       if (g_ini_path[0] != L'\0') {
         std::wstring folder = g_ini_path;
         folder.resize(folder.find_last_of(L'\\'));
-        hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(), &Log);
+        hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(),
+                            {[] { return hsf::safetry::Allowed("X1_tensor"); }, [] { hsf::safetry::Begin("X1_tensor"); }}, &Log);
         // Before anything loads DLSS-G: an RTX 40 gets 3x to 6x (mfg_unlock.h).
         hsf::unlock::Start(g_ini_path, hsf::xmx::WantedFromIni(g_ini_path), &Log);
       }

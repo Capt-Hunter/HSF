@@ -11,6 +11,7 @@
 #include "dlssg_link.h"
 #include "dlssg_slots.h"
 #include "hsf_log.h"
+#include "safe_try.h"
 
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
@@ -140,6 +141,8 @@ void CheckHelper() {
     std::snprintf(g_failed, sizeof(g_failed), "the 64-bit DLSS-G helper exited (code 0x%08lx, see HSF.log)",
                   static_cast<unsigned long>(code));
   Log("%s", g_failed);
+  // It died by itself in the first 30 s of XeMFG on the tensor cores: off for this game from now on, and for the next helper of this run.
+  if (g_r->b->state != link::STATE_FAILED && g_r->b->stop == 0 && code != 0 && g_r->b->tensor_trying != 0) hsf::safetry::TurnOffAfterCrash("X1_tensor");
   Finish();
 }
 
@@ -253,6 +256,7 @@ bool Create(Remote& r, ID3D11Device* game_device, HWND window, UINT width, UINT 
   r.b->color_space = static_cast<int32_t>(g_color_space);
   g_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   r.b->sleep_on = g_sleep_on ? 1 : 0;
+  r.b->tensor_allowed = hsf::safetry::Allowed("X1_tensor") ? 1 : 0;
 
   // The helper, suspended until its handles are in the block. Its folder holds Streamline's 64-bit DLLs (and no 32-bit dxgi.dll).
   std::wstring command = L"\"" + exe + L"\" " + name;
@@ -708,6 +712,9 @@ Stats TakeStats() {
       stats.xmx.max_frames = static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(b->xmx_max_frames)));
       memcpy(stats.xmx.failure, b->xmx_failure, sizeof(stats.xmx.failure));
       memcpy(stats.xmx.model, b->xmx_model, sizeof(stats.xmx.model));
+      stats.xmx.tensor = b->tensor;
+      memcpy(stats.xmx.tensor_why, b->tensor_why, sizeof(stats.xmx.tensor_why));
+      stats.xmx.tensor_why[sizeof(stats.xmx.tensor_why) - 1] = '\0';
       stats.xmx.failure[sizeof(stats.xmx.failure) - 1] = stats.xmx.model[sizeof(stats.xmx.model) - 1] = '\0';
     }
     const uint32_t sleeps = take(b->sleeps), sleep_us = take(b->sleep_us);

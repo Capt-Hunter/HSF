@@ -1,0 +1,3 @@
+// XeMFG's tensor-core kernels (xmx_tensor.h), compiled by tools\build_xmx_tensor.cmd.
+#include "xmx_tensor_resource.h"
+HSF_XEMFG_TENSOR RCDATA "../shaders/xemfg_tensor/xefg_cuda_layers.fatbin"
