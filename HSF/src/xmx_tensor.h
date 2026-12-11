@@ -29,8 +29,12 @@ struct Guard {
   bool (*allowed)() = nullptr;
   void (*begin)() = nullptr;
 };
-// Once, before XeFG's first context. wanted: HSF.ini XemfgTensor (default 1).
-void Configure(bool wanted, const Guard& guard, LogFunction log);
+// HSF.ini XemfgTensor, the menu's XEMFG RUNS ON. AUTO measures both on this card while the game runs and keeps the faster (xmx_tensor_choice.h).
+enum Mode { SHADERS = 0, TENSOR = 1, AUTO = 2 };
+// Once, before XeFG's first context.
+void Configure(Mode mode, const Guard& guard, LogFunction log);
+// Any thread, any time: the next real frame runs on it.
+void SetMode(Mode mode);
 
 // Around XeFG's Init, which makes its pipelines: the known ones are noted.
 class InitScope {
@@ -43,21 +47,34 @@ class InitScope {
  private:
   ID3D12Device* device_ = nullptr;
 };
-// Around XeFG's Execute, which records one generated frame: known programs go to the tensor cores.
+// Around XeFG's Execute, which records one generated frame: known programs go to the tensor cores, when this frame is to run on them.
+struct Frame {
+  uint32_t width, height;  // of the picture
+  uint32_t index, count;   // this generated frame (0 = the first) of the real frame's `count`
+};
 class ExecuteScope {
  public:
-  ExecuteScope(ID3D12Device* device, ID3D12GraphicsCommandList* list);
+  ExecuteScope(ID3D12Device* device, ID3D12GraphicsCommandList* list, const Frame& frame);
   ~ExecuteScope();
   ExecuteScope(const ExecuteScope&) = delete;
   ExecuteScope& operator=(const ExecuteScope&) = delete;
+  // Kept with this frame's GPU time and given back with it.
+  uint32_t TimeTag() const { return tag_; }
 
  private:
   ID3D12GraphicsCommandList* list_ = nullptr;
+  uint32_t tag_ = 0;
 };
+// A generated frame's GPU time, once the card is done with it. Same thread as ExecuteScope.
+void NoteTime(uint32_t tag, uint64_t nanoseconds);
 
 struct Status {
-  enum class State { waiting, on, off } state = State::waiting;
+  enum class State { waiting, on, off } state = State::waiting;  // whether the tensor cores can be used
   char why[120] = "";      // why it is off, in plain words
+  Mode mode = AUTO;
+  bool decided = false;    // AUTO has its answer: `faster`
+  bool faster = false;     // the tensor cores
+  float milliseconds[2] = {};  // GPU time of a generated frame on [shaders, tensor cores], or 0
   uint64_t launches = 0;   // programs run on the tensor cores so far
   uint64_t fallbacks = 0;  // known programs that ran as shaders all the same
 };

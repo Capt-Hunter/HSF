@@ -116,6 +116,8 @@ void SetColorSpace(uint32_t dxgi_color_space);
 void SetVSync(bool on);
 // Any thread. false: the helper leaves G-Sync alone, so it stays off while the helper shows the frames (as before version 17).
 void SetGSync(bool on);
+// Any thread. What XeMFG's network runs on in the helper: xmx.h SetRunsOn (dlssg_link.h, version 18).
+void SetXemfgRunsOn(int runs_on);
 // Any thread. Reflex's FPS cap (frames on screen per second, real + generated, as DLSS-G counts them; 0 = no cap) and boost. Applied on
 // the game thread's next FrameStart.
 void SetReflex(uint32_t fps_cap, bool boost);

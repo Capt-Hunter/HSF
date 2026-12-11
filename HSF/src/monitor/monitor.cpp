@@ -868,9 +868,10 @@ void DrawControl(int row, float x, float y, float width) {
       break;
     case 2:
       Choices(left, y, {L"DLSS-G", L"XEMFG"}, 0, static_cast<int>(s.engine_pick), 0, Set::engine);
-      if (s.engine_pick != s.engine_running) {
+      {
         const float at = left + TextWidth(L"DLSS-G", SMALL) + TextWidth(L"XEMFG", SMALL) + 34.f;
-        Text(L"RESTART THE GAME", at, base, 12.f, AMBER, false, At::left, x + width - at);
+        if (s.engine_pick != s.engine_running) Text(L"RESTART THE GAME", at, base, 12.f, AMBER, false, At::left, x + width - at);
+        else if (s.engine_pick == 0) Text(L"< RECOMMENDED", at, base, 12.f, DIM, false, At::left, x + width - at);
       }
       break;
     case 3:

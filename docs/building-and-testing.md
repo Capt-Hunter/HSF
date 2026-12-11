@@ -69,6 +69,7 @@ The single tests:
 | `build\x64\compose_test.exe` | compose pass |
 | `build\x64\hdr_out_test.exe` | FP16 to HDR10 and sRGB codes against the ST.2084 and sRGB curves |
 | `build\<arch>\gpu_reserve_test.exe` | GPU reserve: spike count, governor against a simple card model, one live load reading |
+| `build\<arch>\tensor_choice_test.exe` | XeMFG's AUTO pick between tensor cores and shaders, with made-up cards |
 | `build\x64\frame_checks_test.exe` | cuts, stills, HUD mask |
 | `build\x64\debug_view_test.exe` | D3D12 debug view |
 | `build\x64\sl_game_test.exe` | hooks on a copy of `sl.interposer.dll` |

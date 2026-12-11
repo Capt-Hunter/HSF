@@ -289,6 +289,7 @@ class HelperHost final : public core::Host {
   uint32_t Frames() override { return static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(g_b->frames))); }
   void AfterPresent(UINT64 id) override {
     g_presented = true;
+    hsf::xmx::SetRunsOn(g_b->tensor_runs_on);
     // XeMFG's status for the add-on's menu, once a second (link version 15).
     static ULONGLONG xmx_written = 0;
     if (const ULONGLONG now = GetTickCount64(); now - xmx_written >= 1000) {
@@ -298,6 +299,8 @@ class HelperHost final : public core::Host {
       memcpy(g_b->xmx_model, s.model, sizeof(g_b->xmx_model));
       memcpy(g_b->tensor_why, s.tensor_why, sizeof(g_b->tensor_why));
       g_b->tensor = s.tensor;
+      g_b->tensor_us[0] = static_cast<int32_t>(s.shader_ms * 1000.f);
+      g_b->tensor_us[1] = static_cast<int32_t>(s.tensor_ms * 1000.f);
       if (g_b->tensor_trying != 0 && now - g_tensor_since >= 30000) g_b->tensor_trying = 0;
       g_b->xmx_max_frames = static_cast<int32_t>(s.max_frames);
       g_b->xmx_flags = (s.wanted ? 1 : 0) | (s.preflight ? 2 : 0) | (s.hooked > 0 ? 4 : 0) | (s.generating ? 8 : 0) | (s.published ? 16 : 0) | 32;

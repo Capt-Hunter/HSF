@@ -558,6 +558,20 @@ void KeyChip(const char* text) {
   DrawCaps(draw, ImVec2(min.x + pad, y + (h - size) * 0.5f), text, colour::RED, size);
 }
 
+void SignSpace() { ImGui::Dummy(ImVec2(1.f, Font() * 0.7f)); }
+
+void SignAbove(const char* text, ImU32 colour) {
+  ImDrawList* const draw = ImGui::GetWindowDrawList();
+  const ImVec2 box = ImGui::GetItemRectMin();
+  const float middle = (box.x + ImGui::GetItemRectMax().x) * 0.5f;
+  const float size = Font() * 0.66f, pad = Font() * 0.3f, tip = Font() * 0.22f;
+  // From the box's left edge to the right, so it never covers the box before this one.
+  const ImVec2 end(box.x + CapsWidth(text, size) + pad * 2.f, box.y - tip - 1.f), at(box.x, end.y - size - pad * 0.7f);
+  draw->AddRectFilled(at, end, colour);
+  draw->AddTriangleFilled(ImVec2(middle - tip, end.y), ImVec2(middle + tip, end.y), ImVec2(middle, end.y + tip), colour);
+  DrawCaps(draw, ImVec2(at.x + pad, at.y + pad * 0.35f), text, colour::PANEL, size);
+}
+
 void RightNote(const char* text, ImU32 colour) {
   float y = 0.f, h = 0.f;
   LastRow(&y, &h);

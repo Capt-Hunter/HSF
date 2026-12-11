@@ -94,6 +94,7 @@ uint32_t g_cap_fps = 0;
 bool g_boost = false;
 bool g_vsync = false;  // SetVSync
 bool g_gsync = true;   // SetGSync
+int g_xemfg_runs_on = hsf::xmx::RUNS_ON_AUTO;  // SetXemfgRunsOn
 bool g_overlay_window = false;  // SetOverlayWindow, for the next Start only
 uint32_t g_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;  // SetColorSpace, for the next Start only
 uint32_t g_frame_counter = 0;  // Streamline frame indices of the game's frames: never repeated in this process
@@ -260,6 +261,7 @@ bool Create(Remote& r, ID3D11Device* game_device, HWND window, UINT width, UINT 
   r.b->sleep_on = g_sleep_on ? 1 : 0;
   r.b->vsync = g_vsync ? 1 : 0;
   r.b->gsync = g_gsync ? 1 : 0;
+  r.b->tensor_runs_on = g_xemfg_runs_on;
   r.b->tensor_allowed = hsf::safetry::Allowed("X1_tensor") ? 1 : 0;
 
   // The helper, suspended until its handles are in the block. Its folder holds Streamline's 64-bit DLLs (and no 32-bit dxgi.dll).
@@ -647,6 +649,11 @@ void SetVSync(bool on) {
   if (g_r) g_r->b->vsync = on ? 1 : 0;
 }
 
+void SetXemfgRunsOn(int runs_on) {
+  g_xemfg_runs_on = runs_on;
+  if (g_r) g_r->b->tensor_runs_on = runs_on;
+}
+
 void SetGSync(bool on) {
   g_gsync = on;
   if (g_r) g_r->b->gsync = on ? 1 : 0;
@@ -727,6 +734,8 @@ Stats TakeStats() {
       memcpy(stats.xmx.failure, b->xmx_failure, sizeof(stats.xmx.failure));
       memcpy(stats.xmx.model, b->xmx_model, sizeof(stats.xmx.model));
       stats.xmx.tensor = b->tensor;
+      stats.xmx.shader_ms = static_cast<float>(b->tensor_us[0]) / 1000.f;
+      stats.xmx.tensor_ms = static_cast<float>(b->tensor_us[1]) / 1000.f;
       memcpy(stats.xmx.tensor_why, b->tensor_why, sizeof(stats.xmx.tensor_why));
       stats.xmx.tensor_why[sizeof(stats.xmx.tensor_why) - 1] = '\0';
       stats.xmx.failure[sizeof(stats.xmx.failure) - 1] = stats.xmx.model[sizeof(stats.xmx.model) - 1] = '\0';
