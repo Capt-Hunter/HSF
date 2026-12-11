@@ -21,7 +21,12 @@ using LogFunction = void (*)(const char* text);
 
 // Once per process; later calls change nothing (the engine changes on a restart). wanted: HSF.ini FgEngine=xemfg. intel_folder: the game's folder
 // (next to HSF.ini). libxess_fg.dll and libxell.dll are looked for in its HSF_streamline first, then in it.
-void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log);
+// tensor: whether XeMFG may run on the tensor cores in this game, and where its first use is noted (xmx_tensor.h). HSF.ini XemfgTensor=0 is read here.
+struct TensorGuard {
+  bool (*allowed)() = nullptr;
+  void (*begin)() = nullptr;
+};
+void Configure(bool wanted, const wchar_t* intel_folder, const TensorGuard& tensor, LogFunction log);
 // From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Accepts generator copies found in the background. Does nothing unless Configure asked for XeMFG and the preflight passed.
 void Poll();
 // Unsubscribe before the add-on unloads.
@@ -39,6 +44,9 @@ struct Status {
   bool published = false;   // the model was set up (at XeFG's first context): `model` says how
   char failure[160] = "";   // why XeMFG is not running, or empty
   char model[160] = "";     // once published: where the 3x-6x programs came from, or why it stays at 2x
+  enum Tensor { TENSOR_WAITING = 0, TENSOR_ON = 1, TENSOR_OFF = 2 };
+  int tensor = TENSOR_WAITING;  // XeFG's network on the RTX tensor cores (xmx_tensor.h): same picture, less GPU time
+  char tensor_why[120] = "";    // why it runs as plain shaders instead, or empty
 };
 Status Snapshot();
 

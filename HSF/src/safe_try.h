@@ -31,6 +31,8 @@ int ListOff(char (*names)[32], int max);
 void TurnBackOn(const char* path);
 // The player turns a way off for this game from the panel (its off key is 2, where a crash writes 1). Takes effect at the next launch.
 void TurnOff(const char* path);
+// The way crashed another process than this one (the DLSS-G helper): off for this game from now on, this run included, as after a crash.
+void TurnOffAfterCrash(const char* path);
 // A way's state in the file: 0 on, 1 off after a crash, 2 turned off by the player.
 enum OffState { ON = 0, OFF_AFTER_CRASH = 1, OFF_BY_PLAYER = 2 };
 int State(const char* path);

@@ -8,6 +8,7 @@
 *.ttf binary
 *.ico binary
 *.dll binary
+*.fatbin binary
 *.exe binary
 *.addon32 binary
 *.addon64 binary

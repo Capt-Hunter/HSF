@@ -55,6 +55,15 @@ int main() {
   st::InitForTest(file.c_str(), nullptr, GONE_PID, 1000);
   Check(st::Allowed("D"), "a mark from a running process does not turn a way off");
 
+  // The DLSS-G helper died while trying E: off at once, and at the next launch.
+  st::InitForTest(file.c_str(), nullptr, GetCurrentProcessId(), 1000);
+  Check(st::Allowed("E"), "helper: E allowed before it died");
+  st::TurnOffAfterCrash("E");
+  Check(!st::Allowed("E"), "helper: E off in the same run");
+  st::InitForTest(file.c_str(), nullptr, GetCurrentProcessId(), 1000);
+  Check(!st::Allowed("E") && st::State("E") == st::OFF_AFTER_CRASH, "helper: E off at the next launch, after a crash");
+  st::TurnBackOn("E");
+
   // The panel's list and its TURN BACK ON button.
   st::InitForTest(file.c_str(), nullptr, GetCurrentProcessId(), 1000);
   char names[8][32];
@@ -67,7 +76,7 @@ int main() {
   Check(std::strcmp(st::Describe("T2_ngx_game_streamline"), "NGX MOTION") == 0 && std::strcmp(st::Describe("Z"), "Z") == 0, "plain names");
   const st::Step* steps = nullptr;
   const int step_count = st::Steps(&steps);
-  bool steps_ok = step_count == 5;
+  bool steps_ok = step_count == 6;
   for (int i = 0; i < step_count; ++i) steps_ok = steps_ok && steps[i].tip != nullptr && steps[i].tip[0] != 0;
   Check(steps_ok, "every step has a name and an explanation");
 
