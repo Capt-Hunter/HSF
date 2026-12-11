@@ -11,13 +11,25 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 </p>
 
 <p align="center">
-  <a href="docs/images/hsf-main-0.10.png"><img src="docs/images/hsf-main-0.10.png" width="32%" alt="HSF 0.10 at a glance: hardware, features, FG engine, install steps, known issues, bug report"></a>
-  <a href="docs/images/hsf-patch-0.10.png"><img src="docs/images/hsf-patch-0.10.png" width="32%" alt="HSF 0.10 patch notes: XeMFG, ReLimiter and REFramework support, MFG-Unlocker and no-depth warnings, and fixes"></a>
-  <a href="docs/images/hsf-roadmap-0.10.png"><img src="docs/images/hsf-roadmap-0.10.png" width="32%" alt="HSF roadmap: what comes in the next update and after"></a>
+  <a href="docs/images/hsf-main-0.12.png"><img src="docs/images/hsf-main-0.12.png" width="40%" alt="HSF 0.12 at a glance: hardware, built-in MFG unlock, FG engine, HSF Monitor, install steps, known issues, bug report"></a>
+  <a href="docs/images/hsf-patch-0.12.png"><img src="docs/images/hsf-patch-0.12.png" width="40%" alt="HSF 0.12 patch notes: MFG on RTX 20 and 30, XeMFG 3x to 6x on tensor cores, HSF Monitor and session recording, and fixes"></a>
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
-> **Status:** preview (0.10.1). HSF runs in a wide range of games across DX9, DX11, DX12 and Vulkan, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+> **Status:** preview (0.12). HSF runs in a wide range of games across DX9, DX11, DX12 and Vulkan, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+
+## New in 0.12
+
+- **DLSS-G on RTX 30 and RTX 20, built in (EXPERIMENTAL).** HSF runs NVIDIA's DLSS Frame Generation on these cards by itself, 2x to 6x, with no MFG-Unlocker. RTX 40 gets 3x to 6x the same way. Nothing on disk is changed; it all happens in memory. If another unlocker is already loaded, HSF leaves the job to it. If the unlock crashes a game, HSF turns it off at the next start and says so in the menu. Tested on a real RTX 3080 with both engines; RTX 20 has not run on a real card yet.
+- **XeMFG 3x to 6x with no unlocker file.** HSF sets up Intel's multi-frame model itself.
+- **XeMFG on the tensor cores.** A new XEMFG RUNS ON row (AUTO / TENSOR / SHADERS). AUTO times both on your card and keeps the faster one. The picture is the same.
+- **HSF Monitor.** A window outside the game, for a second screen: FG FPS, base FPS, 1% low, a frame graph with hitches in red, your PC's load and temperatures, and HSF's controls. It never takes the focus from the game.
+- **Session recording.** Press REC in HSF Monitor or Ctrl+Shift+F9 in the game. Every real frame is saved, with a report of averages, 1% low and every hitch. Compare two sessions side by side, or save as CSV.
+- **MINI overlay**, now the default, and a new HUD number style.
+- **AUTO SWITCH** on the MOTION row. Off: frame generation waits for the game's DLSS data and never uses flow, so HSF works in DLSS games with every ReShade effect turned off (NostromoUS).
+- **Fixes.** Generated frames follow the game's own V-Sync in DX9, DX11 and Vulkan games, and G-Sync should keep working there. XeMFG works on every launch, not only the first, and no longer shows only the real frames or a regular frame time spike with VRR flicker (NostromoUS). DLSS motion in some Unity DX11 games is no longer upside down. LaunchPad is switched on in DX11 games on a fresh install. ReShade's menu is no longer far too bright in some HDR DX12 games (NostromoUS).
+
+Thanks to nefh, ImDreamt and dashdogy, whose open-source work the unlocks and XeMFG build on (see Credits below), and to Chomp for the first RTX 30 tests.
 
 ## New in 0.10.1
 
