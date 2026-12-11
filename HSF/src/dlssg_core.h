@@ -93,6 +93,10 @@ class Host {
   virtual bool On() = 0;
   // True while the child window should take the mouse (ReShade's menu open in the game, so a mod's menu on this swap chain can be clicked).
   virtual bool TakeMouse() { return false; }
+  // True while the game has V-Sync on.
+  virtual bool VSync() { return false; }
+  // False: leave G-Sync alone (HSF.ini GSync=0).
+  virtual bool GSync() { return true; }
   // NVIDIA Optical Flow this frame, as nvof::State.
   virtual void NvofState(int) {}
   virtual uint32_t Frames() = 0;
@@ -126,6 +130,12 @@ struct Presenter {
   double own_ms_sum = 0, through_ms_sum = 0, present_ms_sum = 0;
   uint32_t timed_count = 0, present_count = 0;
   bool tearing = false;
+  // Whether the frames DLSS-G says it shows really reach the swap chain (WatchPresents in dlssg_core.cpp).
+  Microsoft::WRL::ComPtr<IDXGISwapChain> native_swap;  // the swap chain under Streamline's: its count is of the Presents that were really made
+  uint32_t watch_frames = 0, watch_said = 0, watch_count = 0;  // real frames, DLSS-G's own count and the first Present count of this round
+  uint32_t watch_generated = 0;                        // the frame count this round runs with
+  int watch_restarts = 0, watch_pause = 0;             // restarts in a row that did not help yet; frames generation still rests
+  bool vsync = false, vsync_refused = false;  // the last Present waited for the screen; this DLSS-G cannot (DLSSGState::bIsVsyncSupportAvailable)
   // An FP16 (scRGB) game: DLSS-G takes no FP16, so the swap chain is R10G10B10A2 and hdr_out.h converts the frame and HUD-less image into it, as
   // HDR10 when the display is in HDR mode (`pq`), as sRGB when not. `hdr_frame` holds the converted frame before it is copied into the swap chain.
   bool hdr = false, pq = false;
@@ -188,6 +198,7 @@ struct Presenter {
   std::atomic<HWND> child{nullptr};
   std::atomic<bool> window_failed{false};
   std::atomic<bool> take_mouse{false};  // presenter -> window thread: Host::TakeMouse()
+  std::atomic<bool> gsync{false};       // presenter -> window thread: Host::GSync()
   // Frame gen off: the game stops sending frames and shows its own, so the child window is hidden until frames come again.
   bool hidden = false;  // presenter thread
 };

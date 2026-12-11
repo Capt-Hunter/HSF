@@ -1,12 +1,16 @@
 // See dlssg_core.h.
 
 #include "dlssg_core.h"
+#include "hook_patch.h"
 #include "hsf_log.h"
 #include "mfg_unlock.h"
 #include "xmx.h"
 
 #include <sl_consts.h>
 #include <sl_pcl.h>
+
+#include <intrin.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <cstdarg>
@@ -153,6 +157,8 @@ bool MakeSwapChain(Presenter& p, Host& host) {
     Log("CreateSwapChainForHwnd on the child window failed (0x%08lx)", hr);
     return false;
   }
+  void* native = nullptr;
+  if (slGetNativeInterface(p.swap.Get(), &native) == sl::Result::eOk && native != nullptr) p.native_swap.Attach(static_cast<IDXGISwapChain*>(native));
   factory->MakeWindowAssociation(p.child.load(), DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
   for (UINT i = 0; i < BUFFERS; ++i) p.swap->GetBuffer(i, IID_PPV_ARGS(&p.back[i]));
   Log("swap chain on the child window: %ux%u format %u, tearing %s", p.width, p.height, static_cast<unsigned>(p.swap_format),
@@ -293,6 +299,43 @@ void SetDlssgOptions(Presenter& p, bool on, uint32_t frames, bool ui) {
   const sl::Result res = slDLSSGSetOptions(VIEWPORT, options);
   if (same) return;
   Log("DLSS-G %s (%u generated per real frame, overlays %s): %d", on ? "on" : "off", options.numFramesToGenerate, ui ? "kept out" : "in the picture", static_cast<int>(res));
+}
+
+// DLSS-G can go on saying it shows every frame while Streamline presents only the real ones: XeMFG's first frame loads Intel's files (about 100 ms),
+// and with interval 0 Streamline never got back in step after it. Switching generation off and on once puts it right. So the Presents that
+// really reach the swap chain are counted against what DLSS-G says, and generation rests for two frames when they do not match.
+void WatchPresents(Presenter& p, uint32_t said) {
+  constexpr uint32_t ROUND = 40;  // real frames
+  constexpr int MOST_RESTARTS = 3;
+  UINT count = 0;
+  if (p.watch_pause > 0) --p.watch_pause;
+  if (!p.native_swap || !p.last_on || FAILED(p.native_swap->GetLastPresentCount(&count))) {
+    p.watch_frames = 0;
+    return;
+  }
+  if (p.watch_frames == 0 || p.watch_generated != p.last_frames) {
+    p.watch_frames = 1;
+    p.watch_said = 0;
+    p.watch_count = count;
+    p.watch_generated = p.last_frames;
+    return;
+  }
+  p.watch_said += std::max(1u, said);
+  if (++p.watch_frames <= ROUND) return;
+  const uint32_t presents = count - p.watch_count;
+  p.watch_frames = 0;
+  const bool lost = p.watch_said * 4 >= ROUND * 7 && presents * 4 <= ROUND * 5;  // it says 1.75 or more for each real frame, 1.25 or fewer come
+  if (!lost) {
+    if (p.watch_restarts != 0 && presents * 4 >= ROUND * 7) {
+      Log("generated frames reach the screen again: %u presents for %u real frames", presents, ROUND);
+      p.watch_restarts = 0;
+    }
+    return;
+  }
+  if (p.watch_restarts >= MOST_RESTARTS) return;
+  ++p.watch_restarts;
+  p.watch_pause = 2;
+  Log("generated frames do not reach the screen: %u presents for %u real frames, DLSS-G says %u; generation restarts (%d of %d)", presents, ROUND, p.watch_said, p.watch_restarts, MOST_RESTARTS);
 }
 
 // Two GPU fence time-outs within 5 s while frame gen is wanted: DLSS-G off until frame gen is turned off and on again.
@@ -817,6 +860,58 @@ namespace {
 // menu only opens and takes clicks on a window inside the game's. The mouse may be choppy then; it is smooth again once the menu closes.
 std::atomic<bool> g_overlay_docked{false};
 
+// ---- G-Sync ----
+// NVIDIA's driver asks for G-Sync (VRR) only while the window that presents is the one in front. The helper's window never takes the focus from
+// the game, so G-Sync stayed off with frame generation on (issue 12). The driver asks GetForegroundWindow from inside this process: while the
+// game is in front and its frames are shown here, HSF answers that one question with the helper's window. Only the driver's own DLL gets that
+// answer, only in this process; the real focus stays with the game, and NVIDIA's own G-Sync setting still decides whether it is used.
+// Measured with NvAPI_Disp_GetVRRInfo and the screen's refreshes: window styles, an owned window and a child window made no difference.
+std::atomic<HWND> g_driver_front{nullptr};  // the helper's window while the driver is to see it in front
+std::atomic<HWND> g_game_front{nullptr};    // the window that was really in front then (the game's): any other answer is passed on as it is
+uintptr_t g_driver_from = 0, g_driver_to = 0;  // nvwgf2umx.dll in memory
+HWND(WINAPI* g_real_foreground)() = nullptr;
+
+HWND WINAPI OnGetForegroundWindow() {
+  const HWND front = g_real_foreground();
+  const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+  if (caller < g_driver_from || caller >= g_driver_to) return front;
+  const HWND ours = g_driver_front.load(std::memory_order_relaxed);
+  return ours != nullptr && front == g_game_front.load(std::memory_order_relaxed) ? ours : front;
+}
+
+// The helper's window thread, once the device exists (the driver is loaded). Hooked once for the process.
+void HookForeground() {
+  static const bool done = [] {
+    const HMODULE driver = GetModuleHandleW(L"nvwgf2umx.dll");
+    MODULEINFO info{};
+    if (driver == nullptr || !GetModuleInformation(GetCurrentProcess(), driver, &info, sizeof(info))) {
+      Log("G-Sync: NVIDIA's driver DLL was not found, nothing changed");
+      return false;
+    }
+    g_driver_from = reinterpret_cast<uintptr_t>(driver);
+    g_driver_to = g_driver_from + info.SizeOfImage;
+    static hookpatch::HookSet hooks;
+    const bool ok = hooks.Add("GetForegroundWindow", reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetForegroundWindow")),
+                              reinterpret_cast<void*>(&OnGetForegroundWindow), reinterpret_cast<void**>(&g_real_foreground), [](const char* text) { Log("%s", text); });
+    if (!ok) Log("G-Sync: GetForegroundWindow could not be hooked; G-Sync stays off while HSF shows the frames");
+    return ok;
+  }();
+  (void)done;
+}
+
+// Every 50 to 100 ms, and whenever the window is shown or hidden.
+void DriverFront(HWND window, HWND game, bool shown, bool allowed) {
+  DWORD front_pid = 0, game_pid = 0;
+  const HWND front = GetForegroundWindow();
+  if (front != nullptr) GetWindowThreadProcessId(front, &front_pid);
+  GetWindowThreadProcessId(game, &game_pid);
+  const HWND now = allowed && shown && game_pid != 0 && front_pid == game_pid ? window : nullptr;
+  if (now != nullptr) g_game_front.store(front);
+  if (g_driver_front.exchange(now) == now) return;
+  static int logged = 0;
+  if (logged++ < 10) Log(now != nullptr ? "G-Sync: the driver sees this window in front, as the game is" : "G-Sync: the driver sees the real window in front again");
+}
+
 LRESULT CALLBACK OverlayProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
   if (message == WM_ERASEBKGND) return 1;
   if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -913,6 +1008,7 @@ void OverlayThread(Presenter& p, const std::atomic<bool>* close_when) {
       Log(wanted ? "frames again: the overlay window is shown" : "frame gen off: the overlay window is hidden, the game shows its own frames");
       if (docked) ShowWindow(window, wanted ? SW_SHOWNA : SW_HIDE);
       else follow();
+      DriverFront(window, p.parent, wanted && (docked || shown), p.gsync.load());
       continue;
     }
     if (message.message == WM_TIMER && message.hwnd == window) {
@@ -937,6 +1033,7 @@ void OverlayThread(Presenter& p, const std::atomic<bool>* close_when) {
       } else {
         follow();
       }
+      DriverFront(window, p.parent, shown, p.gsync.load());
       continue;
     }
     DispatchMessageW(&message);
@@ -946,6 +1043,7 @@ void OverlayThread(Presenter& p, const std::atomic<bool>* close_when) {
 }  // namespace
 
 void WindowThread(Presenter& p, const std::atomic<bool>* close_when) {
+  HookForeground();
   if (p.overlay) return OverlayThread(p, close_when);
   static const ATOM atom = [] {
     WNDCLASSW wc{};
@@ -991,6 +1089,7 @@ void WindowThread(Presenter& p, const std::atomic<bool>* close_when) {
       RECT parent_client{}, own{};
       GetClientRect(p.parent, &parent_client);
       GetClientRect(child, &own);
+      DriverFront(child, p.parent, IsWindowVisible(child) != FALSE, p.gsync.load());
       if (parent_client.right > 0 && parent_client.bottom > 0 && (parent_client.right != own.right || parent_client.bottom != own.bottom)) {
         SetWindowPos(child, nullptr, 0, 0, parent_client.right, parent_client.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
         Log("child window follows the game window: %ldx%ld", parent_client.right, parent_client.bottom);
@@ -1164,7 +1263,8 @@ void Run(Presenter& p, Host& host) {
     GuardGpu(p, wanted);
     const bool on = wanted && !p.hang_off;
     p.take_mouse.store(host.TakeMouse() || ModMenuOpen());
-    SetDlssgOptions(p, on && motion, std::max(1u, host.Frames()), motion && KeepingOverlaysOut(p, in));
+    p.gsync.store(host.GSync());
+    SetDlssgOptions(p, on && motion && p.watch_pause == 0, std::max(1u, host.Frames()), motion && KeepingOverlaysOut(p, in));
 
     const UINT bi = p.swap->GetCurrentBackBufferIndex();
     if (p.frame_fence->GetCompletedValue() < p.alloc_value[bi]) {
@@ -1181,7 +1281,11 @@ void Run(Presenter& p, Host& host) {
 
     slPCLSetMarker(sl::PCLMarker::ePresentStart, *token);
     const LONGLONG present_from = QpcNow();
-    const HRESULT hr = p.swap->Present(0, p.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    // The game's V-Sync. DLSS-G takes interval 0 or 1 only, and DXGI refuses the tearing flag together with an interval.
+    const bool game_vsync = host.VSync(), vsync = game_vsync && !p.vsync_refused;
+    if (vsync != p.vsync) Log("V-Sync %s", vsync ? "on, as in the game: frames wait for the screen" : game_vsync ? "off: this DLSS-G does not support it" : "off, as in the game");
+    p.vsync = vsync;
+    const HRESULT hr = vsync ? p.swap->Present(1, 0) : p.swap->Present(0, p.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
     p.present_ms_sum += QpcMs(QpcNow() - present_from);
     ++p.present_count;
     slPCLSetMarker(sl::PCLMarker::ePresentEnd, *token);
@@ -1203,8 +1307,9 @@ void Run(Presenter& p, Host& host) {
     last_index = static_cast<uint32_t>(*token);
 
     sl::DLSSGState state{};
-    slDLSSGGetState(VIEWPORT, state, nullptr);
+    if (slDLSSGGetState(VIEWPORT, state, nullptr) == sl::Result::eOk) p.vsync_refused = state.bIsVsyncSupportAvailable == sl::Boolean::eFalse;
     host.CountFrame(state, motion, on);
+    WatchPresents(p, state.numFramesActuallyPresented);
   }
 
   // DLSS-G off and the GPU idle before anything goes away. The game's GPU may be waiting for `consumed`: release it.
@@ -1228,6 +1333,7 @@ void Run(Presenter& p, Host& host) {
   }
   Log("stopping: releasing the swap chain");
   for (auto& buffer : p.back) buffer.Reset();
+  p.native_swap.Reset();
   p.swap.Reset();
 }
 

@@ -247,6 +247,7 @@ uint32_t CapInForce() { return g_reserve.InForce(g_fps_cap != 0 ? g_fps_cap : Re
 bool g_reflex_boost = false;  // HSF.ini ReflexBoost: Reflex low latency + boost (keeps GPU clocks up)
 bool g_vk_overlay_window = true;  // HSF.ini VkOverlayWindow (default 1; 0 = the child window as before): on the Vulkan route the helper presents from a click-through window of its own (dlssg_link.h, version 13)
 bool g_overlay_window = true;  // HSF.ini OverlayWindow (default 1; 0 = the child window as before): the same click-through window on the D3D11 and DX9 routes. A child window shares the game thread's input queue and lost mouse moves with the pointer inside the window (FF7R)
+bool g_follow_vsync = true;   // HSF.ini FollowVSync (default 1; 0 = as before, the helper never waits for the screen): the helper's frames follow the game's V-Sync
 bool g_queue_one = true;      // HSF.ini GameQueue1: with DLSS-G, the game's device queues at most 1 frame (SetMaximumFrameLatency)
 bool g_reflex_sleep = true;   // HSF.ini ReflexSleep: 0 = the game thread does not sleep on Reflex (markers only), for an A/B latency test
 // The motion quality score and its tools (score.h).
@@ -420,7 +421,7 @@ uint32_t MainMonitorHz() {
 // ---- HSF.ini ----
 // [HSF] Extra=0|1 (frame generation on), Motion=auto|uv|-uv|mvpx|-mvpx|px|-px,
 // Source=auto|launchpad|lumenite (an old "uplift" reads as auto), Overlay=0-3, DlssgFrames=1-5, MfgKey=<virtual-key code> (cycles DlssgFrames,
-// 118 = F7, 0 = none), FrameGenKey=<code> (Extra on/off, 0 = none), OsdKey=<code> (overlay off/on, 0 = none), OsdCornerKey=<code> (overlay to the next corner, 0 = none), FpsCap=<fps on screen, 0 = none>, GpuReserve=0|1 (default 1), ReflexBoost=0|1, GameQueue1=0|1, ReflexSleep=0|1, Score=0|1, ViewKey=<code> (119 = F8),
+// 118 = F7, 0 = none), FrameGenKey=<code> (Extra on/off, 0 = none), OsdKey=<code> (overlay off/on, 0 = none), OsdCornerKey=<code> (overlay to the next corner, 0 = none), FpsCap=<fps on screen, 0 = none>, GpuReserve=0|1 (default 1), ReflexBoost=0|1, GameQueue1=0|1, FollowVSync=0|1 (default 1), GSync=0|1 (default 1), ReflexSleep=0|1, Score=0|1, ViewKey=<code> (119 = F8),
 // InputKey=<code> (120 = F9), Depth=0|1, Compose=0|1, DepthInverted=-1|0|1, DepthUpsideDown=-1|0|1, DepthKey=<code> (121 = F10). Re-read whenever the file's time stamp changes;
 // the panel writes it. With InGameDlssg=1: DlssgRebuildCamera=0|1, DlssgCameraKey=<code> (122 = F11, 0 = none), DlssgDynamicRes=0|1, DlssgCutCheck=0|1, DlssgQuickOff=0|1, DlssgScoreGuard=0|1, DlssgChecks=0|1, DlssgHud=0|1, DlssgHudWatch=0|1.
 
@@ -758,6 +759,8 @@ void PollIni() {
   g_reflex_boost = GetPrivateProfileIntW(L"HSF", L"ReflexBoost", 0, g_ini_path) != 0;
   g_vk_overlay_window = GetPrivateProfileIntW(L"HSF", L"VkOverlayWindow", 1, g_ini_path) != 0;
   g_overlay_window = GetPrivateProfileIntW(L"HSF", L"OverlayWindow", 1, g_ini_path) != 0;
+  g_follow_vsync = GetPrivateProfileIntW(L"HSF", L"FollowVSync", 1, g_ini_path) != 0;
+  hsf::dlssg::SetGSync(GetPrivateProfileIntW(L"HSF", L"GSync", 1, g_ini_path) != 0);
   g_queue_one = GetPrivateProfileIntW(L"HSF", L"GameQueue1", 1, g_ini_path) != 0;
   g_reflex_sleep = GetPrivateProfileIntW(L"HSF", L"ReflexSleep", 1, g_ini_path) != 0;
   g_score_enabled = GetPrivateProfileIntW(L"HSF", L"Score", 1, g_ini_path) != 0;
@@ -863,7 +866,7 @@ void** g_patched_vtable = nullptr;
 PresentFn g_real_present = nullptr;
 IDXGISwapChain* g_native_swap = nullptr;
 bool g_native_ok = false;  // the slot really is DXGI's and not ReShade's wrapper
-UINT g_game_sync = 1, g_game_flags = 0;
+UINT g_game_sync = 0, g_game_flags = 0;  // the game's V-Sync: 0 = off
 uint32_t g_game_presents = 0;
 // The length of the overlay's latency graph.
 constexpr size_t FRAME_HISTORY = 300;
@@ -908,6 +911,7 @@ void CapWait(uint32_t fps) {
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval, UINT flags) {
   if (self == g_native_swap && (flags & DXGI_PRESENT_TEST) == 0) {
     g_game_sync = sync_interval;
+    hsf::dlssg::SetVSync(g_follow_vsync && sync_interval != 0);
     g_game_flags = flags;
     ++g_game_presents;
     if (hsf::dlssg::Feeding()) {
@@ -3522,6 +3526,7 @@ float g_cap_wait_ms = 0, g_start_wait_ms = 0;
 void LogVkFrameTimes();
 
 void AfterPresent9() {
+  hsf::dlssg::SetVSync(g_follow_vsync && g_game_sync != 0);  // found at the DX9 device or the Vulkan swap chain
   const LONGLONG before = Now();
   LONGLONG capped = before;
   if (hsf::dlssg::Feeding()) {
@@ -3779,6 +3784,8 @@ void UpdatePresenter9() {
   ComPtr<IDirect3DSurface9> back;
   D3DSURFACE_DESC desc{};
   if (FAILED(g_native_swap9->GetPresentParameters(&params)) || FAILED(g_native_swap9->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back)) || FAILED(back->GetDesc(&desc))) return;
+  // A DX9 game sets V-Sync when it makes or resets its device, not per Present. DEFAULT is one screen refresh too.
+  g_game_sync = params.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE ? 1 : 0;
   HWND window = params.hDeviceWindow;
   if (window == nullptr) {
     D3DDEVICE_CREATION_PARAMETERS creation{};
@@ -4710,6 +4717,15 @@ bool KeepDxgiFlags(swapchain_desc& desc, void* hwnd) {
 // ReShade 6.5 and newer: create_swapchain is event 97, with the API first (6.2 to 6.4: event 7, as in the headers HSF builds with).
 bool OnCreateSwapchain65(device_api api, swapchain_desc& desc, void* hwnd) {
   if (api == device_api::d3d10 || api == device_api::d3d11 || api == device_api::d3d12) return KeepDxgiFlags(desc, hwnd);
+  if (api == device_api::vulkan) {
+    // A Vulkan game sets V-Sync with its swap chain's VkPresentModeKHR: IMMEDIATE 0, MAILBOX 1, FIFO 2, FIFO_RELAXED 3. The last two wait for the screen.
+    g_game_sync = desc.present_mode == 2 || desc.present_mode == 3 ? 1 : 0;
+    char text[96];
+    std::snprintf(text, sizeof(text), "Vulkan swap chain: present mode %u, V-Sync %s", desc.present_mode, g_game_sync != 0 ? "on" : "off");
+    static int logged = 0;
+    if (logged++ < 6) Log(text);
+    return false;
+  }
   if (api != device_api::d3d9) return false;
   return OnCreateSwapchain(desc, hwnd);
 }
