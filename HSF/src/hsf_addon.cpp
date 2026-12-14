@@ -813,9 +813,12 @@ const char* ApiName(device_api api) {
   return "unknown";
 }
 
-// HSF.log (hsf_log.h), and ReShade.log as before.
+// HSF.log (hsf_log.h), and ReShade.log as before while ReShade is there. A game that crashes on its way out can come here through OnFault9 after
+// ReShade is gone (Enshrouded); reshade::log_message would then call address 0, and HSF's own fault would stand in the crash dump.
 void Log(const char* text) {
   hsf::hsflog::Write(hsf::hsflog::HSF, text);
+  const HMODULE reshade_module = reshade::internal::get_reshade_module_handle();
+  if (reshade_module == nullptr || GetProcAddress(reshade_module, "ReShadeLogMessage") == nullptr) return;
   char line[400];
   std::snprintf(line, sizeof(line), "HSF: %s", text);
   reshade::log_message(reshade::log_level::info, line);
@@ -1598,7 +1601,7 @@ uint32_t ConstantBufferWidth(device* dev, resource buffer) {
   return e.width;
 }
 
-// The depth texture ReShade bound last in an OpenGL game (HoldDepth); 0 = none, or it was destroyed.
+// The depth texture ReShade bound last in an OpenGL or Vulkan game (HoldDepth); 0 = none, or it was destroyed.
 std::atomic<uint64_t> g_last_depth{0};
 void OnDestroyResource(device*, resource gone) {
   g_buffer_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -2414,14 +2417,30 @@ bool BoundDepth(effect_runtime* runtime, resource_view& srv) {
   return true;
 }
 
-// OpenGL: a game that draws into two multisampled framebuffers in turn (OpenMW with post-processing) changes its depth buffer every frame.
+// OpenGL and Vulkan: a game that draws into two framebuffers in turn (OpenMW with post-processing) changes its depth buffer every frame.
 // ReShade's Generic Depth then copies the new one into the same texture as the last, but leaves that texture unbound for the frame of the change,
 // so every other frame had no depth. The copy is made all the same: HSF binds it for that frame's effects, and LetGoOfDepth takes it back after
 // them, so ReShade finds its own state again. Only one frame in a row: a second one without depth means that there is none.
+//
+// On Vulkan the view stays until the next frame's effects, or the runtime's end: the GPU has yet to run the commands that read it, and neither it nor
+// the descriptors may change before. By then Generic Depth has bound its own view again, for which ReShade waits for the GPU; that happens on every
+// change of the depth buffer with or without HSF, so the waits of the calls here find nothing left to wait for.
+void DropHeldDepth(effect_runtime* runtime) {
+  DepthState& d = g_depth_state;
+  if (d.held.handle == 0 || d.owner != runtime) return;
+  resource_view srv{};
+  if (!BoundDepth(runtime, srv) || srv.handle == d.held.handle) runtime->update_texture_bindings("DEPTH", {0}, {0});
+  runtime->get_device()->destroy_resource_view(d.held);
+  d.held = {};
+}
+
 void HoldDepth(effect_runtime* runtime) {
   device* const dev = runtime->get_device();
+  const device_api api = dev->get_api();
+  if (api != device_api::opengl && api != device_api::vulkan) return;
+  DropHeldDepth(runtime);
   resource_view srv{};
-  if (dev->get_api() != device_api::opengl || !BoundDepth(runtime, srv)) return;
+  if (g_vk_dlss_depth || !BoundDepth(runtime, srv)) return;  // the game's DLSS brings its own depth
   DepthState& d = g_depth_state;
   if (srv.handle != 0) {
     d.last_desc = dev->get_resource_view_desc(srv);
@@ -2437,12 +2456,15 @@ void HoldDepth(effect_runtime* runtime) {
   logged = true;
 }
 
-void LetGoOfDepth(effect_runtime* runtime) {
-  DepthState& d = g_depth_state;
+// After the frame's effects. Vulkan: Generic Depth puts its texture back to a copy's target only in frames it has a view of its own, so HSF does it here.
+void LetGoOfDepth(effect_runtime* runtime, command_list* cmd_list) {
+  const DepthState& d = g_depth_state;
   if (d.held.handle == 0 || d.owner != runtime) return;
-  runtime->update_texture_bindings("DEPTH", {0}, {0});
-  runtime->get_device()->destroy_resource_view(d.held);
-  d.held = {};
+  device* const dev = runtime->get_device();
+  if (dev->get_api() == device_api::vulkan)
+    cmd_list->barrier(dev->get_resource_from_view(d.held), resource_usage::shader_resource, resource_usage::copy_dest);
+  else
+    DropHeldDepth(runtime);
 }
 
 bool BoundDepthSize(effect_runtime* runtime, uint32_t& width, uint32_t& height) {
@@ -5216,6 +5238,7 @@ void ResetDeviceState(device* dev) {
   g_motion_pick.ForgetDevice(dev);
 }
 void ResetRuntimeState(effect_runtime* runtime) {
+  DropHeldDepth(runtime);
   g_depth_state.Forget(runtime);
   g_motion_pick.ForgetRuntime(runtime);
 }
@@ -5363,10 +5386,10 @@ enum MotionFrameStatus : uint64_t { after_effects = 1, after_present = 2 };
 alignas(16) constexpr uint8_t kMotionFrameProcessed[16] = {0x3b, 0x33, 0x34, 0xa2, 0xe1, 0xa0, 0x47, 0xaf, 0xac, 0x79, 0x49, 0xfa, 0xa3, 0x80, 0xa8, 0x70};
 #endif
 
-void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
+void OnFinishEffects(effect_runtime* runtime, command_list* cmd_list, resource_view rtv, resource_view) {
   PollIni();
   if (!rtv.handle) {
-    LetGoOfDepth(runtime);
+    LetGoOfDepth(runtime, cmd_list);
     UpdateStats();
     return;
   }
@@ -5374,7 +5397,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
   runtime->set_private_data(kMotionFrameProcessed, after_effects);
 #endif
   ProcessMotionFrame(runtime, runtime->get_device()->get_resource_from_view(rtv), false);
-  LetGoOfDepth(runtime);
+  LetGoOfDepth(runtime, cmd_list);
 }
 
 #ifdef HSF_SL_GAME
