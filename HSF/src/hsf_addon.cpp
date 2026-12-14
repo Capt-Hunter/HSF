@@ -4508,12 +4508,15 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_pres
     }
     static int logged = -1;
     static ULONGLONG next_change = 0;  // at most one line every 2 s, for depth that comes and goes by the frame
-    if (logged != (real ? 1 : 0) && GetTickCount64() >= next_change) {
+    const int state = g_vk_dlss_depth ? 2 : real ? 1 : 0;  // 2: what ReShade binds does not matter
+    if (logged != state && GetTickCount64() >= next_change) {
       next_change = GetTickCount64() + 2000;
-      logged = real ? 1 : 0;
+      logged = state;
       char text[120];
-      std::snprintf(text, sizeof(text), real ? "%s: the game has a depth buffer, DLSS-G gets real depth" : "%s: no game depth buffer bound, DLSS-G gets a constant depth",
-                    ApiName(dev->get_api()));
+      std::snprintf(text, sizeof(text), "%s: %s", ApiName(dev->get_api()),
+                    state == 2   ? "DLSS-G gets the depth of the game's own DLSS"
+                    : state == 1 ? "the game has a depth buffer, DLSS-G gets real depth"
+                                 : "no game depth buffer bound, DLSS-G gets a constant depth");
       Log(text);
     }
     if (!real) g_depth_vk = {0};
@@ -4548,7 +4551,7 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_pres
       std::snprintf(waits, sizeof(waits), "; CPU waited %.2f ms per frame for the copies, %u of %u too late (went one frame behind)", s.wait_ms / s.waits, s.late, s.waits);
     std::snprintf(text, sizeof(text), "%s bridge: %u frames copied, %u handed over, %u skipped (no free set), %u failed%s; flow %s, depth %s%s%s%s", ApiName(dev->get_api()), s.frames,
                   s.handed, s.busy, s.failed, waits, g_motion_vk.handle != 0 ? "found" : "NOT found (LaunchPad?)",
-                  g_depth_vk.handle != 0 ? "found" : "NOT found (no game depth buffer, or HSF.fx off)", gaps, s.problem[0] != '\0' ? "; last problem: " : "", s.problem);
+                  g_vk_dlss_depth ? "from the game's DLSS" : g_depth_vk.handle != 0 ? "found" : "NOT found (no game depth buffer, or HSF.fx off)", gaps, s.problem[0] != '\0' ? "; last problem: " : "", s.problem);
     Log(text);
   }
 }
