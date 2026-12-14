@@ -1598,7 +1598,13 @@ uint32_t ConstantBufferWidth(device* dev, resource buffer) {
   return e.width;
 }
 
-void OnDestroyResource(device*, resource) { g_buffer_generation.fetch_add(1, std::memory_order_acq_rel); }
+// The depth texture ReShade bound last in an OpenGL game (HoldDepth); 0 = none, or it was destroyed.
+std::atomic<uint64_t> g_last_depth{0};
+void OnDestroyResource(device*, resource gone) {
+  g_buffer_generation.fetch_add(1, std::memory_order_acq_rel);
+  uint64_t last = gone.handle;
+  if (last != 0) g_last_depth.compare_exchange_strong(last, 0);
+}
 
 // Maps open now. Few at a time; a map is read when it closes, once the game has written it.
 struct OpenMap {
@@ -2383,24 +2389,65 @@ struct DepthState {
   uint32_t pin_seen_width = 0, pin_seen_height = 0;
   ULONGLONG pin_seen_since = 0, pin_missing_since = 0;
   bool pin_written = false;
+  resource_view_desc last_desc = {};  // HoldDepth: how ReShade viewed g_last_depth
+  resource_view held = {};            // HoldDepth: HSF's own view, bound for this frame's effects
   void Follow(const effect_runtime* runtime) { owner = runtime; }
   void Forget(const effect_runtime* runtime) {
     if (runtime != nullptr && runtime == owner) *this = DepthState{};
   }
 };
 DepthState g_depth_state;
+uint32_t g_depth_gaps = 0;  // frames HoldDepth gave their depth, since the last log line
 
-bool BoundDepthSize(effect_runtime* runtime, uint32_t& width, uint32_t& height) {
+// What ReShade has bound to HSF.fx's DEPTH texture now; false while HSF.fx is not there.
+bool BoundDepth(effect_runtime* runtime, resource_view& srv) {
   DepthState& d = g_depth_state;
   d.Follow(runtime);
+  srv = {};
   if (d.semantic_reload != g_effect_reloads || d.semantic.handle == 0) {
     d.semantic_reload = g_effect_reloads;
     d.semantic = runtime->find_texture_variable("HSF.fx", "HSFDepth");
   }
   if (d.semantic.handle == 0) return false;
-  resource_view srv{}, srv_srgb{};
+  resource_view srv_srgb{};
   runtime->get_texture_binding(d.semantic, &srv, &srv_srgb);
-  if (srv.handle == 0) return false;
+  return true;
+}
+
+// OpenGL: a game that draws into two multisampled framebuffers in turn (OpenMW with post-processing) changes its depth buffer every frame.
+// ReShade's Generic Depth then copies the new one into the same texture as the last, but leaves that texture unbound for the frame of the change,
+// so every other frame had no depth. The copy is made all the same: HSF binds it for that frame's effects, and LetGoOfDepth takes it back after
+// them, so ReShade finds its own state again. Only one frame in a row: a second one without depth means that there is none.
+void HoldDepth(effect_runtime* runtime) {
+  device* const dev = runtime->get_device();
+  resource_view srv{};
+  if (dev->get_api() != device_api::opengl || !BoundDepth(runtime, srv)) return;
+  DepthState& d = g_depth_state;
+  if (srv.handle != 0) {
+    d.last_desc = dev->get_resource_view_desc(srv);
+    g_last_depth.store(dev->get_resource_from_view(srv).handle);
+    return;
+  }
+  const resource last = {g_last_depth.exchange(0)};
+  if (last.handle == 0 || !dev->create_resource_view(last, resource_usage::shader_resource, d.last_desc, &d.held)) return;
+  runtime->update_texture_bindings("DEPTH", d.held, d.held);
+  ++g_depth_gaps;
+  static bool logged = false;
+  if (!logged) Log("depth: ReShade leaves the depth unbound when the game changes its depth buffer; HSF binds it for those frames");
+  logged = true;
+}
+
+void LetGoOfDepth(effect_runtime* runtime) {
+  DepthState& d = g_depth_state;
+  if (d.held.handle == 0 || d.owner != runtime) return;
+  runtime->update_texture_bindings("DEPTH", {0}, {0});
+  runtime->get_device()->destroy_resource_view(d.held);
+  d.held = {};
+}
+
+bool BoundDepthSize(effect_runtime* runtime, uint32_t& width, uint32_t& height) {
+  resource_view srv{};
+  if (!BoundDepth(runtime, srv) || srv.handle == 0) return false;
   device* const dev = runtime->get_device();
   const resource_desc rd = dev->get_resource_desc(dev->get_resource_from_view(srv));
   if (rd.type != resource_type::texture_2d || rd.texture.width * 2 < g_seen.width || rd.texture.height * 2 < g_seen.height) return false;
@@ -2529,6 +2576,7 @@ void PollDlss11() {
 #endif
 
 void OnBeginEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
+  HoldDepth(runtime);  // first: the others read what is bound
   FitDepthCopy(runtime);
   PinDepthSize(runtime);
 #ifdef HSF_SL_GAME
@@ -4437,7 +4485,9 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_pres
       }
     }
     static int logged = -1;
-    if (logged != (real ? 1 : 0)) {
+    static ULONGLONG next_change = 0;  // at most one line every 2 s, for depth that comes and goes by the frame
+    if (logged != (real ? 1 : 0) && GetTickCount64() >= next_change) {
+      next_change = GetTickCount64() + 2000;
       logged = real ? 1 : 0;
       char text[120];
       std::snprintf(text, sizeof(text), real ? "%s: the game has a depth buffer, DLSS-G gets real depth" : "%s: no game depth buffer bound, DLSS-G gets a constant depth",
@@ -4469,12 +4519,14 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_pres
     LogVkFrameTimes();
     const hsf::vk::Stats s = hsf::bridge::TakeStats();
     char text[800];
-    char waits[120] = "";
+    char waits[120] = "", gaps[60] = "";
+    if (g_depth_gaps != 0) std::snprintf(gaps, sizeof(gaps), " (bound by HSF in %u frames)", g_depth_gaps);
+    g_depth_gaps = 0;
     if (s.waits != 0)
       std::snprintf(waits, sizeof(waits), "; CPU waited %.2f ms per frame for the copies, %u of %u too late (went one frame behind)", s.wait_ms / s.waits, s.late, s.waits);
-    std::snprintf(text, sizeof(text), "%s bridge: %u frames copied, %u handed over, %u skipped (no free set), %u failed%s; flow %s, depth %s%s%s", ApiName(dev->get_api()), s.frames,
+    std::snprintf(text, sizeof(text), "%s bridge: %u frames copied, %u handed over, %u skipped (no free set), %u failed%s; flow %s, depth %s%s%s%s", ApiName(dev->get_api()), s.frames,
                   s.handed, s.busy, s.failed, waits, g_motion_vk.handle != 0 ? "found" : "NOT found (LaunchPad?)",
-                  g_depth_vk.handle != 0 ? "found" : "NOT found (no game depth buffer, or HSF.fx off)", s.problem[0] != '\0' ? "; last problem: " : "", s.problem);
+                  g_depth_vk.handle != 0 ? "found" : "NOT found (no game depth buffer, or HSF.fx off)", gaps, s.problem[0] != '\0' ? "; last problem: " : "", s.problem);
     Log(text);
   }
 }
@@ -5314,6 +5366,7 @@ alignas(16) constexpr uint8_t kMotionFrameProcessed[16] = {0x3b, 0x33, 0x34, 0xa
 void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
   PollIni();
   if (!rtv.handle) {
+    LetGoOfDepth(runtime);
     UpdateStats();
     return;
   }
@@ -5321,6 +5374,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
   runtime->set_private_data(kMotionFrameProcessed, after_effects);
 #endif
   ProcessMotionFrame(runtime, runtime->get_device()->get_resource_from_view(rtv), false);
+  LetGoOfDepth(runtime);
 }
 
 #ifdef HSF_SL_GAME

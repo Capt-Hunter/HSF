@@ -4,7 +4,8 @@
 // ReShade (as opengl32.dll) and HSF are read from the exe's folder.
 // Keys: Space pauses the motion, Esc quits. Options: --size WxH (default 1280x720), --seconds N (quit after N seconds), --fps N (draw at most N
 // frames a second), --samples N (a multisampled window), --sync N (wglSwapInterval, default 0), --borderless (no frame, on the main monitor),
-// --resize N (after N seconds the window becomes 1100x800).
+// --resize N (after N seconds the window becomes 1100x800), --targets N (draw into two framebuffers of N samples in turn, each with its own depth
+// buffer, and copy the finished one to the window, as OpenMW does with post-processing on; not together with --resize).
 #include <windows.h>
 
 #include <GL/gl.h>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -31,6 +33,44 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 }
 
 constexpr int WORLD = 4096, STRIPS = 16;
+
+// The framebuffer calls --targets needs; they are not in Windows' gl.h.
+constexpr GLenum FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER = 0x8CA9, RENDERBUFFER = 0x8D41, COLOR_ATTACHMENT0 = 0x8CE0,
+                 DEPTH_ATTACHMENT = 0x8D00, DEPTH_COMPONENT24 = 0x81A6, FRAMEBUFFER_COMPLETE = 0x8CD5;
+struct Targets {
+  GLuint framebuffers[2] = {};
+  void(APIENTRY* bind)(GLenum, GLuint) = nullptr;
+  void(APIENTRY* blit)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
+
+  bool Make(int width, int height, int samples) {
+    void(APIENTRY * gen)(GLsizei, GLuint*) = nullptr;
+    void(APIENTRY * gen_buffers)(GLsizei, GLuint*) = nullptr;
+    void(APIENTRY * bind_buffer)(GLenum, GLuint) = nullptr;
+    void(APIENTRY * storage)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
+    void(APIENTRY * attach)(GLenum, GLenum, GLenum, GLuint) = nullptr;
+    GLenum(APIENTRY * check)(GLenum) = nullptr;
+    const auto load = [](auto& fn, const char* name) { return (fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(wglGetProcAddress(name))) != nullptr; };
+    if (!load(bind, "glBindFramebuffer") || !load(blit, "glBlitFramebuffer") || !load(gen, "glGenFramebuffers") || !load(gen_buffers, "glGenRenderbuffers") ||
+        !load(bind_buffer, "glBindRenderbuffer") || !load(storage, "glRenderbufferStorageMultisample") || !load(attach, "glFramebufferRenderbuffer") ||
+        !load(check, "glCheckFramebufferStatus"))
+      return false;
+    gen(2, framebuffers);
+    for (const GLuint framebuffer : framebuffers) {
+      GLuint buffers[2] = {};
+      gen_buffers(2, buffers);
+      bind(FRAMEBUFFER, framebuffer);
+      bind_buffer(RENDERBUFFER, buffers[0]);
+      storage(RENDERBUFFER, samples, GL_RGBA8, width, height);
+      attach(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, buffers[0]);
+      bind_buffer(RENDERBUFFER, buffers[1]);
+      storage(RENDERBUFFER, samples, DEPTH_COMPONENT24, width, height);
+      attach(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, buffers[1]);
+      if (check(FRAMEBUFFER) != FRAMEBUFFER_COMPLETE) return false;
+    }
+    bind(FRAMEBUFFER, 0);
+    return true;
+  }
+};
 
 // Discs of random size, place and colour on a smooth field: nothing repeats, so optical flow has one answer everywhere.
 GLuint MakeWorld() {
@@ -75,7 +115,7 @@ void Quad(float left, float bottom, float right, float top, float z_bottom, floa
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-  int width = 1280, height = 720, samples = 1, sync = 0;
+  int width = 1280, height = 720, samples = 1, sync = 0, target_samples = 0;
   double seconds = 0, fps = 0, resize = 0;
   bool borderless = false;
   for (int i = 1; i < argc; ++i) {
@@ -85,6 +125,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (std::wcscmp(argv[i], L"--samples") == 0 && i + 1 < argc) samples = _wtoi(argv[++i]);
     else if (std::wcscmp(argv[i], L"--sync") == 0 && i + 1 < argc) sync = _wtoi(argv[++i]);
     else if (std::wcscmp(argv[i], L"--resize") == 0 && i + 1 < argc) resize = _wtof(argv[++i]);
+    else if (std::wcscmp(argv[i], L"--targets") == 0 && i + 1 < argc) target_samples = _wtoi(argv[++i]);
     else if (std::wcscmp(argv[i], L"--borderless") == 0) borderless = true;
   }
   WNDCLASSW window_class{};
@@ -138,6 +179,12 @@ int wmain(int argc, wchar_t** argv) {
   if (const auto interval = reinterpret_cast<IntervalFn>(wglGetProcAddress("wglSwapIntervalEXT"))) interval(sync);
 
   const GLuint world = MakeWorld();
+  Targets targets;
+  if (target_samples > 0 && !targets.Make(width, height, target_samples)) {
+    std::fprintf(stderr, "gl_scene: no framebuffers with %d sample(s)\n", target_samples);
+    return 1;
+  }
+  unsigned turn = 0;
   glEnable(GL_DEPTH_TEST);
   glEnable(GL_TEXTURE_2D);
   LARGE_INTEGER rate, start;
@@ -173,6 +220,8 @@ int wmain(int argc, wchar_t** argv) {
     RECT client{};
     GetClientRect(window, &client);
     if (client.right > 0 && client.bottom > 0) {
+      const GLuint target = targets.framebuffers[++turn % 2];
+      if (target != 0) targets.bind(FRAMEBUFFER, target);
       glViewport(0, 0, client.right, client.bottom);
       glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
       const float aspect = static_cast<float>(client.right) / static_cast<float>(client.bottom);
@@ -191,6 +240,12 @@ int wmain(int argc, wchar_t** argv) {
       Quad(x - size / aspect, y - size, x + size / aspect, y + size, -0.4f, -0.4f, 0, 0, 0, 0);
       glColor3f(0.9f, 0.1f, 0.1f);
       Quad(-1, 0.94f, 1, 1, -0.6f, -0.6f, 0, 0, 0, 0);  // the top edge
+      if (target != 0) {
+        targets.bind(READ_FRAMEBUFFER, target);
+        targets.bind(DRAW_FRAMEBUFFER, 0);
+        targets.blit(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        targets.bind(FRAMEBUFFER, 0);
+      }
     }
     SwapBuffers(dc);
     if (glGetError() != GL_NO_ERROR) ++errors;
