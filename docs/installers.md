@@ -52,7 +52,7 @@ HSF sets LaunchPad up for frame generation by itself (the LAUNCHPAD row's AUTO, 
 | DirectX 11, 32-bit or 64-bit | DLSS-G runs in `hsf-dlssg-helper64.exe`, over the game's window | Windowed or borderless. |
 | DirectX 9, 32-bit or 64-bit | a bridge to Direct3D 11, then as DirectX 11 | ReShade as `d3d9.dll`. |
 | Vulkan (tested in 64-bit games) | a bridge to Direct3D 11, then as DirectX 11 | ReShade's Vulkan layer. A DXGI copy of ReShade (`dxgi.dll`) in the same folder keeps the Vulkan layer out, and then HSF does not load. |
-| OpenGL | not supported | do not install |
+| OpenGL, 32-bit or 64-bit (EXPERIMENTAL) | a bridge to Direct3D 11, then as DirectX 11 | ReShade as `opengl32.dll`. Windowed or borderless. |
 
 ### HDR
 

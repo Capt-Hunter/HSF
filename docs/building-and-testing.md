@@ -93,6 +93,8 @@ The single tests:
 | `build\<arch>\dx9_bridge_test.exe [frames] [nofence\|stall]` | DX9 bridge GPU route: with GPU fences every frame read back must be this frame's; with `nofence`, the frame before's; with `stall` one fence signal is left out and the watchdog must let go within a second |
 | `tools\helper_exit_test.ps1` | the helper dies with its game (needs the x86 build) |
 | `build\x64\vk_scene.exe [--fps N] [--seconds N] [--size WxH]` | by hand, not in the suite: a small Vulkan program to bring the Vulkan route up without a game. ReShade's Vulkan layer and HSF must be set up next to it |
+| `build\<arch>\gl_bridge_test.exe [frames]` | OpenGL bridge, with a plain and a multisampled window: every frame read back must be this frame's and the right way up, with its flow and depth, and the game's OpenGL state unchanged; then lost signals must be let go within 3 s |
+| `build\<arch>\gl_scene.exe [--fps N] [--seconds N] [--size WxH] [--samples N] [--sync N] [--borderless] [--resize N]` | by hand, not in the suite: a small OpenGL program to bring the OpenGL route up without a game. Put ReShade (as `opengl32.dll`), HSF and a flow source next to it. With ReShade's Generic Depth on it counts OpenGL errors; those are ReShade's own (the same without HSF) |
 | `build\x86\helper_exit_test.exe <helper> <ms> hdr10\|hdr10bug` | eye test on an HDR display, Windows HDR on: `hdr10` must show the right half (400 nits) glowing brighter than the left (100 nits); `hdr10bug` sends the same picture as sRGB, two flat greys |
 
 Each test prints its checks as it runs. `test.cmd` judges each one by its exit code.
@@ -126,6 +128,7 @@ Main test games:
 | DX9 | Dead Space 2 (main), MGR (9Ex crash rule) |
 | D3D11 with Luma | FF7R (`-dx11`) |
 | Vulkan | Valheim (main, real depth), Quake II RTX (no depth), RPCS3 and Kyty (emulators) |
+| OpenGL | OpenMW 0.50 (planned) |
 
 ## 6. Hung processes
 

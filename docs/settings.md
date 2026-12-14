@@ -10,7 +10,7 @@ Legend:
 - **Live**: read again when the file changes.
 - **Start**: read only when the game starts, so a change needs a restart.
 - **HSF writes**: HSF sets the key itself, and you normally leave it alone.
-- **Route**: which routes read the key. D3D12-G is the in-game route (the game's Streamline), D3D12-B the bring-in route (HSF's Streamline), D3D11 the helper route, DX9 the DX9 bridge, Vulkan the Vulkan bridge. "All" means every route.
+- **Route**: which routes read the key. D3D12-G is the in-game route (the game's Streamline), D3D12-B the bring-in route (HSF's Streamline), D3D11 the helper route, DX9 the DX9 bridge, Vulkan the Vulkan bridge (the OpenGL bridge reads the same keys, except `VkDeviceHook`). "All" means every route.
 
 ## 1. Core
 

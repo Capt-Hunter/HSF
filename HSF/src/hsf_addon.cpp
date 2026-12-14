@@ -16,7 +16,7 @@
 #include "dlssg.h"
 #include "dlssg_link.h"
 #include "dx9_bridge.h"
-#include "vk_bridge.h"
+#include "game_bridge.h"
 #include "vk_hook.h"
 #include "depth.h"
 #include "gpu_reserve.h"
@@ -225,11 +225,11 @@ hsf::reserve::Governor g_reserve;
 hsf::reserve::LoadReader* const g_load_reader = new hsf::reserve::LoadReader;  // kept for the whole run: its thread uses it
 uint32_t MainMonitorHz();
 void Log(const char* text);
-// With no FPS cap set, a Vulkan game with frame generation can send DLSS-G more frames than the monitor shows (Kyty: 62 real x3 on 155 Hz). The
+// With no FPS cap set, a Vulkan or OpenGL game with frame generation can send DLSS-G more frames than the monitor shows (Kyty: 62 real x3 on 155 Hz). The
 // helper's pacing then holds the game back unevenly: uneven frame times and latency spikes. Then HSF caps the frames on screen a little below the
 // main monitor's refresh rate. A cap the player sets always wins; below the cap it costs nothing.
 uint32_t RefreshCap() {
-  if (g_fps_cap != 0 || g_seen.api != device_api::vulkan || !hsf::dlssg::Feeding()) return 0;
+  if (g_fps_cap != 0 || !hsf::bridge::Takes(g_seen.api) || !hsf::dlssg::Feeding()) return 0;
   const uint32_t hz = MainMonitorHz();
   if (hz < 60) return 0;
   const uint32_t cap = CapRule(hz - std::max(3u, hz / 20));
@@ -237,7 +237,7 @@ uint32_t RefreshCap() {
   if (logged != cap) {
     logged = cap;
     char text[200];
-    std::snprintf(text, sizeof(text), "FPS cap: none set, so frames on screen are held to %u (the main monitor runs at %u Hz) while DLSS-G runs on Vulkan", cap, hz);
+    std::snprintf(text, sizeof(text), "FPS cap: none set, so frames on screen are held to %u (the main monitor runs at %u Hz) while DLSS-G runs", cap, hz);
     Log(text);
   }
   return cap;
@@ -1219,7 +1219,7 @@ void Inspect(effect_runtime* runtime, device* dev, const resource_desc& back) {
       }
       // On Direct3D 9 it is the IDirect3DResource9, here a texture's (dx9_bridge.h copies it across).
       if (g_seen.api == device_api::d3d9 && mv.type == resource_type::texture_2d) g_motion9 = reinterpret_cast<IDirect3DTexture9*>(motion.handle);
-      if (g_seen.api == device_api::vulkan && mv.type == resource_type::texture_2d) g_motion_vk = motion;
+      if (hsf::bridge::Takes(g_seen.api) && mv.type == resource_type::texture_2d) g_motion_vk = motion;
       g_seen.have_motion = true;
       g_seen.mv_width = mv.texture.width;
       g_seen.mv_height = mv.texture.height;
@@ -2409,11 +2409,11 @@ bool BoundDepthSize(effect_runtime* runtime, uint32_t& width, uint32_t& height) 
   return true;
 }
 
-// Vulkan and DX9 read HSF.fx's depth copy, made at the picture's size. A depth buffer of another shape than the picture (an emulator drawing a
+// Vulkan, OpenGL and DX9 read HSF.fx's depth copy, made at the picture's size. A depth buffer of another shape than the picture (an emulator drawing a
 // 16:9 picture centred on a wider screen) goes into the picture's middle there (HSFDepthFit), as the depth module does it for D3D11.
 void FitDepthCopy(effect_runtime* runtime) {
   const device_api api = runtime->get_device()->get_api();
-  if ((api != device_api::vulkan && api != device_api::d3d9) || g_seen.width == 0 || g_seen.height == 0) return;
+  if ((!hsf::bridge::Takes(api) && api != device_api::d3d9) || g_seen.width == 0 || g_seen.height == 0) return;
   DepthState& d = g_depth_state;
   d.Follow(runtime);
   float* const sent = d.fit_sent;
@@ -2454,7 +2454,7 @@ void FitDepthCopy(effect_runtime* runtime) {
 // off, so the next start finds the new size (another game, another resolution).
 void PinDepthSize(effect_runtime* runtime) {
   const device_api api = runtime->get_device()->get_api();
-  if ((api != device_api::vulkan && api != device_api::d3d11 && api != device_api::d3d9) || g_seen.width == 0 || g_seen.height == 0) return;
+  if ((!hsf::bridge::Takes(api) && api != device_api::d3d11 && api != device_api::d3d9) || g_seen.width == 0 || g_seen.height == 0) return;
   DepthState& d = g_depth_state;
   d.Follow(runtime);
   int& check = d.pin_check;
@@ -3816,7 +3816,7 @@ void FindDepth9(effect_runtime* runtime, device* dev) {
   if (srv.handle == 0 || ShadowMapBound(dev, srv)) return;
   const resource depth = dev->get_resource_from_view(srv);
   if (dev->get_resource_desc(depth).type != resource_type::texture_2d) return;
-  if (dev->get_api() == device_api::vulkan) g_depth_vk = depth;
+  if (hsf::bridge::Takes(dev->get_api())) g_depth_vk = depth;
   else g_depth9 = reinterpret_cast<IDirect3DTexture9*>(depth.handle);
 }
 
@@ -4093,7 +4093,8 @@ void Dx9Frame(effect_runtime* runtime, device* dev) {
   }
 }
 
-// ---- Vulkan games (vk_bridge.h) ----
+// ---- Vulkan and OpenGL games (game_bridge.h: vk_bridge.h or gl_bridge.h) ----
+// The names say Vulkan, which came first; an OpenGL game runs the same code with the other bridge.
 // Like DX9: the game's frame, LaunchPad's flow and HSF.fx's depth copy are copied into textures of HSF's own D3D11 device, which go to the
 // helper exactly like a D3D11 game's. The copies are queued at ReShade's present (overlays drawn) and handed over one frame later, once the
 // game's GPU finished them. Reflex's frame start runs right after the hand-off, still before the game's own present.
@@ -4102,7 +4103,7 @@ char g_vk_presenter_error[320] = "";  // why the presenter last refused to start
 bool g_vk_rescan = false;             // RESCAN: try the presenter again on a window and size it refused
 uint64_t g_vk_handed_total = 0;       // frames handed to DLSS-G over the bridge this run
 
-// Starts, restarts (new window or size) or stops DLSS-G for a Vulkan game.
+// Starts, restarts (new window or size) or stops DLSS-G for a Vulkan or OpenGL game.
 void UpdatePresenterVk(effect_runtime* runtime, device* dev) {
   PresenterState& p = g_presenter_vk;
   p.Follow(dev);
@@ -4137,26 +4138,28 @@ void UpdatePresenterVk(effect_runtime* runtime, device* dev) {
   }
   char error[320] = "";
   char text[480];
-  const DXGI_FORMAT format = hsf::vk::ToDxgi(desc.texture.format);
+  const DXGI_FORMAT format = hsf::bridge::ToDxgi(dev->get_api(), desc.texture.format);
   bool started = false;
   if (format == DXGI_FORMAT_UNKNOWN)
-    std::snprintf(error, sizeof(error), "Vulkan back buffer format %u is not supported yet", static_cast<unsigned>(desc.texture.format));
-  else if (hsf::vk::Start(dev, error, sizeof(error))) {
+    std::snprintf(error, sizeof(error), "%s back buffer format %u is not supported yet", ApiName(dev->get_api()), static_cast<unsigned>(desc.texture.format));
+  else if (hsf::bridge::Start(dev, error, sizeof(error))) {
     hsf::dlssg::SetOverlayWindow(g_vk_overlay_window);
     hsf::dlssg::SetColorSpace(GameColorSpace());
-    started = hsf::dlssg::Start(hsf::vk::Device(), window, width, height, format, g_sl_folder, error, sizeof(error));
+    started = hsf::dlssg::Start(hsf::bridge::Device(), window, width, height, format, g_sl_folder, error, sizeof(error));
   }
   if (started) {
     g_vk_presenter_error[0] = '\0';
     p.running_window = window;
     p.running_size[0] = width;
     p.running_size[1] = height;
-    std::snprintf(text, sizeof(text), "DLSS-G presenter started for Vulkan: %ux%u format %u, %s", width, height, static_cast<unsigned>(desc.texture.format),
-                  hsf::vk::SameFrame() ? "frames handed over in the same frame (shared semaphores on the game's device)"
+    std::snprintf(text, sizeof(text), "DLSS-G presenter started for %s: %ux%u format %u, %s", ApiName(dev->get_api()), width, height, static_cast<unsigned>(desc.texture.format),
+                  hsf::bridge::SameFrame() ? "frames handed over in the same frame (shared semaphores on the game's device)"
                                        : "frames handed over in the same frame after a CPU wait for the copies (no shared semaphores on the game's device)");
     Note("presenter on: DLSS Frame Generation (log: HSF.log)");
-    const char* const hook = hsf::vk::HookReport();
-    Log(hook[0] != '\0' ? hook : "Vulkan device hook: did not see the game's device (HSF's Vulkan layer may still have added the extensions)");
+    if (dev->get_api() == device_api::vulkan) {
+      const char* const hook = hsf::vk::HookReport();
+      Log(hook[0] != '\0' ? hook : "Vulkan device hook: did not see the game's device (HSF's Vulkan layer may still have added the extensions)");
+    }
   } else {
     p.refused_window = window;
     p.refused_size[0] = width;
@@ -4188,7 +4191,7 @@ void ReleaseVkView(bool destroy) {
 void UpdateVkView(device* dev) {
   if (g_score_view != hsf::score::View::depth) return;
   ID3D11ShaderResourceView* const srv = hsf::depth::View();
-  ID3D11Device* const d11 = hsf::vk::Device();
+  ID3D11Device* const d11 = hsf::bridge::Device();
   if (srv == nullptr || d11 == nullptr) return;
   ComPtr<ID3D11Resource> resource;
   srv->GetResource(&resource);
@@ -4259,7 +4262,7 @@ struct VkViews {
 VkViews g_vk_depth_views, g_vk_motion_views;
 
 ID3D11ShaderResourceView* VkView(VkViews& views, ID3D11Texture2D* texture) {
-  ID3D11Device* const d11 = hsf::vk::Device();
+  ID3D11Device* const d11 = hsf::bridge::Device();
   if (texture == nullptr || d11 == nullptr) return nullptr;
   for (int i = 0; i < 3; ++i)
     if (views.texture[i] == texture) return views.view[i].Get();
@@ -4303,7 +4306,7 @@ void CheckVkDlssDepth() {
 
 // The bridged depth at the size of `size_of` (the motion going to DLSS-G).
 ID3D11Texture2D* VkDepth(const hsf::vk::Frame& f, ID3D11Texture2D* size_of) {
-  ID3D11Device* const d11 = hsf::vk::Device();
+  ID3D11Device* const d11 = hsf::bridge::Device();
   ID3D11ShaderResourceView* const srv = VkView(g_vk_depth_views, f.depth);
   if (srv == nullptr) return nullptr;
   D3D11_TEXTURE2D_DESC size{};
@@ -4327,7 +4330,7 @@ void VkScore(const hsf::vk::Frame& f) {
     hsf::motion::ConventionScale(convention, static_cast<float>(g_seen.width), static_cast<float>(g_seen.height), static_cast<float>(m.Width),
                                   static_cast<float>(m.Height), score_inputs[g_seen.source].to_pixels);
   }
-  hsf::score::Frame(hsf::vk::Device(), f.hudless != nullptr ? f.hudless : f.color, score_inputs);
+  hsf::score::Frame(hsf::bridge::Device(), f.hudless != nullptr ? f.hudless : f.color, score_inputs);
 }
 
 // The game's DLSS data on Vulkan (ngx_vk.h): a mod that runs DLSS on the game (GITC Uplift in the Kyty emulator) hands NGX the game's vectors and depth.
@@ -4400,20 +4403,20 @@ ID3D11Texture2D* VkFitMotion(ID3D11Texture2D* motion, bool dlss) {
   if (srv == nullptr) return nullptr;
   D3D11_TEXTURE2D_DESC m{};
   motion->GetDesc(&m);
-  if (dlss) return hsf::depth::FitMotion(hsf::vk::Device(), srv, 0, 0, m.Width, m.Height, g_vk_dlss_frame.to_pixels, g_seen.width, g_seen.height);
+  if (dlss) return hsf::depth::FitMotion(hsf::bridge::Device(), srv, 0, 0, m.Width, m.Height, g_vk_dlss_frame.to_pixels, g_seen.width, g_seen.height);
   if (Convention() == 0) return nullptr;
   float to_pixels[2];
   hsf::motion::ConventionScale(Convention(), static_cast<float>(g_seen.width), static_cast<float>(g_seen.height), static_cast<float>(m.Width), static_cast<float>(m.Height),
                                 to_pixels);
   to_pixels[0] *= static_cast<float>(m.Width) / static_cast<float>(g_seen.width);
   to_pixels[1] *= static_cast<float>(m.Height) / static_cast<float>(g_seen.height);
-  return hsf::depth::FitMotion(hsf::vk::Device(), srv, 0, 0, m.Width, m.Height, to_pixels, g_seen.width, g_seen.height, true);
+  return hsf::depth::FitMotion(hsf::bridge::Device(), srv, 0, 0, m.Width, m.Height, to_pixels, g_seen.width, g_seen.height, true);
 }
 
-// At ReShade's finish_effects in a Vulkan game, or at its present when it ran no effects (at_present).
+// At ReShade's finish_effects in a Vulkan or OpenGL game, or at its present when it ran no effects (at_present).
 void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_present) {
   FindDepth9(runtime, dev);
-  VkDlssMotion(runtime, dev);
+  if (dev->get_api() == device_api::vulkan) VkDlssMotion(runtime, dev);  // NGX has no OpenGL calls
   // No game depth: ReShade binds a placeholder (no view, or a tiny texture) to HSF.fx's DEPTH texture, and the copy holds nothing. DLSS-G then
   // gets a constant depth, as in a D3D11 game, instead of a copy of nothing.
   if (g_depth_vk.handle != 0 || !DlssWithoutEffects(dev->get_api())) {
@@ -4436,7 +4439,10 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_pres
     static int logged = -1;
     if (logged != (real ? 1 : 0)) {
       logged = real ? 1 : 0;
-      Log(real ? "Vulkan: the game has a depth buffer, DLSS-G gets real depth" : "Vulkan: no game depth buffer bound, DLSS-G gets a constant depth");
+      char text[120];
+      std::snprintf(text, sizeof(text), real ? "%s: the game has a depth buffer, DLSS-G gets real depth" : "%s: no game depth buffer bound, DLSS-G gets a constant depth",
+                    ApiName(dev->get_api()));
+      Log(text);
     }
     if (!real) g_depth_vk = {0};
   }
@@ -4453,19 +4459,20 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_pres
   hsf::dlssg::SetReflex(CapInForce(), g_reflex_boost);
   hsf::dlssg::SetReflexSleep(g_reflex_sleep);
   UpdatePresenterVk(runtime, dev);
+  if (dev->get_api() == device_api::opengl) g_game_sync = hsf::gl::SwapInterval() != 0 ? 1 : 0;  // Vulkan's comes with its swap chain
   // The frame before ReShade's menu and the overlays are drawn: DLSS-G makes the generated frames from it (KeepOverlaysOut).
-  if (!at_present && g_keep_overlays_out && hsf::dlssg::Feeding()) hsf::vk::BridgeHudless(runtime->get_command_queue(), target, resource_usage::render_target);
+  if (!at_present && g_keep_overlays_out && hsf::dlssg::Feeding()) hsf::bridge::BridgeHudless(runtime->get_command_queue(), target, resource_usage::render_target);
   static ULONGLONG next_log = 0;
   const ULONGLONG now = GetTickCount64();
   if (now >= next_log && hsf::dlssg::Running()) {
     next_log = now + 10000;
     LogVkFrameTimes();
-    const hsf::vk::Stats s = hsf::vk::TakeStats();
+    const hsf::vk::Stats s = hsf::bridge::TakeStats();
     char text[800];
     char waits[120] = "";
     if (s.waits != 0)
       std::snprintf(waits, sizeof(waits), "; CPU waited %.2f ms per frame for the copies, %u of %u too late (went one frame behind)", s.wait_ms / s.waits, s.late, s.waits);
-    std::snprintf(text, sizeof(text), "Vulkan bridge: %u frames copied, %u handed over, %u skipped (no free set), %u failed%s; flow %s, depth %s%s%s", s.frames,
+    std::snprintf(text, sizeof(text), "%s bridge: %u frames copied, %u handed over, %u skipped (no free set), %u failed%s; flow %s, depth %s%s%s", ApiName(dev->get_api()), s.frames,
                   s.handed, s.busy, s.failed, waits, g_motion_vk.handle != 0 ? "found" : "NOT found (LaunchPad?)",
                   g_depth_vk.handle != 0 ? "found" : "NOT found (no game depth buffer, or HSF.fx off)", s.problem[0] != '\0' ? "; last problem: " : "", s.problem);
     Log(text);
@@ -4555,9 +4562,9 @@ void LogVkFrameTimes() {
   Log(text);
 }
 
-// ReShade's present in a Vulkan game: the frame is finished. Queues its copies, hands an earlier finished one to DLSS-G, then the next frame starts.
+// ReShade's present in a Vulkan or OpenGL game: the frame is finished. Queues its copies, hands an earlier finished one to DLSS-G, then the next frame starts.
 void OnVkPresent(effect_runtime* runtime) {
-  if (runtime->get_device()->get_api() != device_api::vulkan) return;
+  if (!hsf::bridge::Takes(runtime->get_device()->get_api())) return;
   g_vk_present_at = Now();
   ++g_game_presents;
   if (hsf::dlssg::Feeding()) {
@@ -4566,7 +4573,7 @@ void OnVkPresent(effect_runtime* runtime) {
     const resource motion = dlss ? g_vk_dlss_frame.motion : g_motion_vk;
     const bool dlss_depth = dlss && g_vk_dlss_frame.depth.handle != 0 && !g_vk_dlss_depth_empty;
     const resource depth = dlss_depth ? g_vk_dlss_frame.depth : g_depth_vk;
-    const hsf::vk::Frame f = hsf::vk::Bridge(runtime->get_command_queue(), runtime->get_current_back_buffer(), resource_usage::present, motion, depth);
+    const hsf::vk::Frame f = hsf::bridge::Bridge(runtime->get_command_queue(), runtime->get_current_back_buffer(), resource_usage::present, motion, depth);
     // The set handed over can be an earlier frame's: it holds the DLSS vectors when its motion has their copy's size.
     bool set_dlss = false;
     if (f.motion != nullptr && g_dlss_seen) {
@@ -4576,8 +4583,8 @@ void OnVkPresent(effect_runtime* runtime) {
     }
     ID3D11Texture2D* const fitted = VkFitMotion(f.motion, set_dlss);
     // Once DLSS data was seen the helper takes motion only at the back buffer's size: a set that could not be fitted is not handed over.
-    const bool missing_game_inputs = DlssWithoutEffects(device_api::vulkan) && !set_dlss;
-    if (f.color != nullptr && (missing_game_inputs || (g_dlss_seen && f.motion != nullptr && fitted == nullptr))) hsf::vk::Handed(f);
+    const bool missing_game_inputs = DlssWithoutEffects(runtime->get_device()->get_api()) && !set_dlss;
+    if (f.color != nullptr && (missing_game_inputs || (g_dlss_seen && f.motion != nullptr && fitted == nullptr))) hsf::bridge::Handed(f);
     else if (f.color != nullptr) {
       ++g_vk_handed_total;
       hsf::dlssg::FrameInputs inputs;
@@ -4601,7 +4608,7 @@ void OnVkPresent(effect_runtime* runtime) {
       UpdateVkView(runtime->get_device());
       UpdateScoreView9(runtime->get_device());
       hsf::dlssg::Submit(f.color, inputs);
-      hsf::vk::Handed(f);
+      hsf::bridge::Handed(f);
     }
   }
   // reshade_present runs before the game's vkQueuePresentKHR. Sleeping here holds the finished frame back from its present, and the present
@@ -4613,15 +4620,15 @@ void OnVkPresent(effect_runtime* runtime) {
   }
 }
 
-// ReShade 6.8's finish_present (event 100): the game's vkQueuePresentKHR has returned, so the next frame starts here, as after Present on
+// ReShade 6.8's finish_present (event 100): the game's vkQueuePresentKHR (wglSwapBuffers on OpenGL) has returned, so the next frame starts here, as after Present on
 // D3D11 and DX9. HSF's ReShade headers predate the event, so it is registered by number; older ReShade versions refuse the number and never
 // call it, and the sleep stays at reshade_present.
 void OnVkFinishPresent(command_queue*, swapchain* swap) {
-  if (swap == nullptr || swap->get_device()->get_api() != device_api::vulkan) return;
+  if (swap == nullptr || !hsf::bridge::Takes(swap->get_device()->get_api())) return;
   // The first call: this frame already slept at reshade_present.
   if (!g_vk_finish_present) {
     g_vk_finish_present = true;
-    Log("Vulkan: the next frame starts after the game's present (ReShade's finish_present)");
+    Log("the next frame starts after the game's present (ReShade's finish_present)");
     return;
   }
   g_vk_finish_at = Now();
@@ -5182,6 +5189,18 @@ void OnDestroyDevice(device* dev) {
     Log("Vulkan exit: the game's device goes away with HSF's bridge still up; HSF let its D3D11 side go and left the images to the device");
     return;
   }
+  if (dev->get_api() == device_api::opengl) {
+    // OpenGL games make and drop contexts before the one they play on: only the bridge's own counts. It is gone already when the runtime went first.
+    if (!hsf::gl::Follows(dev)) return;
+    hsf::dlssg::Stop(2000);
+    StopVkDepth();
+    ReleaseVkView(false);
+    g_v9 = ScoreView9{};
+    hsf::score::Shutdown();
+    hsf::gl::Stop();
+    Log("OpenGL exit: the game's context goes away with HSF's bridge still up; HSF let it go");
+    return;
+  }
   if (dev->get_api() != device_api::d3d9) return;
   ClearDx9Run();  // closed normally: not a crash, even before the first frame
   IDirect3DDevice9* const native = reinterpret_cast<IDirect3DDevice9*>(dev->get_native());
@@ -5244,11 +5263,11 @@ void ProcessMotionFrame(effect_runtime* runtime, resource target, bool at_presen
     PickD3d12Route();
     return;
   }
-  if (dev->get_api() == device_api::vulkan) {
+  if (hsf::bridge::Takes(dev->get_api())) {
     VkFrame(runtime, dev, target, at_present);
     return;
   }
-  if (dev->get_api() != device_api::d3d11) { Note("presenter: only Direct3D 11, 12, DX9 and Vulkan so far"); return; }
+  if (dev->get_api() != device_api::d3d11) { Note("presenter: only Direct3D 11, 12, DX9, Vulkan and OpenGL so far"); return; }
   LeaveAutoD3d12Route();
   HookNativePresent(runtime);
 #ifdef HSF_SL_GAME
@@ -5476,16 +5495,17 @@ void OnDestroyEffectRuntime(effect_runtime* runtime) {
 #endif
   ResetRuntimeState(runtime);
   // Vulkan: the swap chain goes away (exit or a new swap chain): the bridge goes now, while the device is still whole; it starts again with the next one.
-  if (runtime->get_device()->get_api() == device_api::vulkan) {
-    if (hsf::vk::Device() == nullptr) return;
+  // OpenGL: the same when the window changes size or the game drops its context.
+  if (hsf::bridge::Takes(runtime->get_device()->get_api())) {
+    if (hsf::bridge::Device() == nullptr) return;
     hsf::dlssg::Stop(2000);
     runtime->get_command_queue()->wait_idle();
     StopVkDepth();
     ReleaseVkView(true);
     ReleaseScoreView9();
     hsf::score::Shutdown();
-    hsf::vk::Stop();
-    Log("Vulkan: ReShade's effect runtime goes away (exit or a new swap chain); HSF stopped DLSS-G and released its bridge");
+    hsf::bridge::Stop();
+    Log("ReShade's effect runtime goes away (exit or a new swap chain); HSF stopped DLSS-G and released its bridge");
     return;
   }
   if (runtime->get_device()->get_api() == device_api::d3d9) {
@@ -5639,9 +5659,9 @@ bool KnownDepth(bool* reversed, bool* has_upside_down, bool* upside_down) {
   }
   const hsf::depth::Status& depth = hsf::depth::Current();
   if (g_depth_inverted_setting < 0 && !depth.measured) return false;
-  // Vulkan: flat depth (a loading screen, Kyty's first seconds) says nothing about the direction; tuning LaunchPad on it meant a second
+  // Vulkan and OpenGL: flat depth (a loading screen, Kyty's first seconds) says nothing about the direction; tuning LaunchPad on it meant a second
   // tune, and a second hitch, once real depth came.
-  if (g_seen.api == device_api::vulkan && g_depth_inverted_setting < 0 && depth.flat) return false;
+  if (hsf::bridge::Takes(g_seen.api) && g_depth_inverted_setting < 0 && depth.flat) return false;
   *reversed = g_depth_inverted;
   *has_upside_down = g_depth_upside_down_setting >= 0 || depth.measured;
   *upside_down = g_depth_upside_down_setting >= 0 ? g_depth_upside_down_setting == 1 : depth.upside_down;
@@ -6136,7 +6156,7 @@ void DrawDetails(effect_runtime* runtime) {
   else if (g_depth_pin_note == 2)
     ImGui::TextUnformatted("Depth size cleared. Restart the game to find the new one.");
   uint32_t bound_width = 0, bound_height = 0;
-  if ((g_seen.api == device_api::vulkan || g_seen.api == device_api::d3d11 || g_seen.api == device_api::d3d9) && hsf::dlssg::Feeding() &&
+  if ((hsf::bridge::Takes(g_seen.api) || g_seen.api == device_api::d3d11 || g_seen.api == device_api::d3d9) && hsf::dlssg::Feeding() &&
       !BoundDepthSize(runtime, bound_width, bound_height)) {
     int aspect_check = 1;
     reshade::get_config_value(nullptr, "DEPTH", "UseAspectRatioHeuristics", aspect_check);
@@ -6423,8 +6443,8 @@ MenuView ReadMenuViewOfRoute() {
   } else {
     v.waiting = g_note;
   }
-  // Vulkan: the finder's first open step, so WAITING always says which step stops frame generation.
-  if (g_seen.api == device_api::vulkan && g_extra_enabled && !v.generating && v.problem == nullptr)
+  // Vulkan and OpenGL: the finder's first open step, so WAITING always says which step stops frame generation.
+  if (hsf::bridge::Takes(g_seen.api) && g_extra_enabled && !v.generating && v.problem == nullptr)
     if (const char* const reason = FinderReason()) v.waiting = reason;
   return v;
 }
@@ -6508,9 +6528,9 @@ void ReadFinderVk(Finder& f) {
   else std::snprintf(dlss_note, sizeof(dlss_note), "hooked, no DLSS call seen lately (menus send none)");
   if (g_vk_dlss_live) {
     AddStep(f, "MOTION", StepState::ok, "from the game's DLSS");
-  } else if (DlssWithoutEffects(device_api::vulkan)) {
+  } else if (DlssWithoutEffects(g_seen.api)) {
     AddStep(f, "MOTION", StepState::waiting, "waiting for the game's DLSS data (AUTO SWITCH off)");
-  } else if (MotionFrom() == 2) {
+  } else if (MotionFrom() == 2 && g_seen.api == device_api::vulkan) {
     AddStep(f, "MOTION", StepState::waiting, "MOTION is set to DLSS: %s. Turn on DLSS in the game, or set MOTION to AUTO", dlss_note);
   } else
 #endif
@@ -6526,8 +6546,8 @@ void ReadFinderVk(Finder& f) {
   else if (g_vk_presenter_error[0] != '\0') AddStep(f, "PRESENTER", StepState::failed, "could not start: %s. RESCAN tries again", g_vk_presenter_error);
   else AddStep(f, "PRESENTER", StepState::waiting, "not started yet");
   if (!running) return;
-  AddStep(f, "VULKAN BRIDGE", StepState::ok, "%s",
-          hsf::vk::SameFrame() ? "same frame, shared semaphores on the game's device" : "same frame after a short CPU wait (no shared semaphores on the game's device)");
+  AddStep(f, g_seen.api == device_api::opengl ? "OPENGL BRIDGE" : "VULKAN BRIDGE", StepState::ok, "%s",
+          hsf::bridge::SameFrame() ? "same frame, shared semaphores on the game's device" : "same frame after a short CPU wait (no shared semaphores on the game's device)");
   const hsf::dlssg::Stats& d = g_dlssg_stats;
   char words[200];
   if (d.gpu_hang) {
@@ -6548,7 +6568,7 @@ void ReadFinderVk(Finder& f) {
     s_handed_at = now;
   }
   if (g_vk_handed_total != 0 && now - s_handed_at < 2000) AddStep(f, "FRAMES TO DLSS-G", StepState::ok, "handed over the bridge");
-  else AddStep(f, "FRAMES TO DLSS-G", StepState::waiting, "none handed over lately (HSF.log's \"Vulkan bridge\" line says why)");
+  else AddStep(f, "FRAMES TO DLSS-G", StepState::waiting, "none handed over lately (HSF.log's \"bridge\" line says why)");
   if (d.generating) AddStep(f, "GENERATING", StepState::ok, "yes");
   else AddStep(f, "GENERATING", StepState::waiting, "%s", d.note[0] != '\0' ? d.note : "DLSS-G is not generating yet");
 }
@@ -6683,7 +6703,7 @@ Finder BuildFinder() {
     return f;
   }
 #endif
-  if (g_seen.api == device_api::vulkan) ReadFinderVk(f);
+  if (hsf::bridge::Takes(g_seen.api)) ReadFinderVk(f);
   return f;
 }
 
@@ -6733,7 +6753,7 @@ void Rescan(bool manual) {
   if ((g_sl_bring && g_ngx_input) || g_sl_ngx) hsf::ngx::Rescan();
   if (g_sl_game) hsf::slgame::Rescan();
 #endif
-  if (g_seen.api == device_api::vulkan) {
+  if (hsf::bridge::Takes(g_seen.api)) {
     g_vk_rescan = true;           // the presenter tries again on a window and size it refused
     g_next_source_search = 0;     // and the flow effect is looked for at once
 #ifdef HSF_SL_GAME
@@ -9674,7 +9694,7 @@ void DrawScoreView() {
   // DX9 games: ImGui draws with D3D9, so the views are D3D9 copies: depth from the bridge's depth grid (UpdateDepth9), the rest from the
   // score on HSF's D3D11 device (UpdateScoreView9). The D3D11 views are never handed to ImGui there.
   // Vulkan games: copies on the game's device too, depth from UpdateVkView and the rest from UpdateScoreView9.
-  const bool dx9 = g_native9 != nullptr, vk = hsf::vk::Device() != nullptr;
+  const bool dx9 = g_native9 != nullptr, vk = hsf::bridge::Device() != nullptr;
   ID3D11ShaderResourceView* const view = dx9 || vk ? nullptr : depth_view ? hsf::depth::View() : hsf::score::ViewOf(g_seen.source, g_score_view);
   const uint64_t view9 = !dx9 && !vk ? 0 : depth_view ? (vk ? g_vkv.view.handle : g_d9.view.handle) : g_v9.serial != 0 ? g_v9.view.handle : 0;
   const bool dx9_depth = view9 != 0;
