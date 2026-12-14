@@ -128,7 +128,7 @@ Main test games:
 | DX9 | Dead Space 2 (main), MGR (9Ex crash rule) |
 | D3D11 with Luma | FF7R (`-dx11`) |
 | Vulkan | Valheim (main, real depth), Quake II RTX (no depth), RPCS3 and Kyty (emulators) |
-| OpenGL | OpenMW 0.50 (planned) |
+| OpenGL | OpenMW 0.50 (64-bit, main), Doom 3 BFG Edition (32-bit) |
 
 ## 6. Hung processes
 
