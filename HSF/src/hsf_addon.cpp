@@ -917,66 +917,90 @@ void CapWait(uint32_t fps) {
   next += period;
 }
 
-HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval, UINT flags) {
-  if (self == g_native_swap && (flags & DXGI_PRESENT_TEST) == 0) {
-    g_game_sync = sync_interval;
-    hsf::dlssg::SetVSync(g_follow_vsync && sync_interval != 0);
-    g_game_flags = flags;
-    ++g_game_presents;
-    if (hsf::dlssg::Feeding()) {
-      ID3D11Texture2D* back = nullptr;
-      if (SUCCEEDED(self->GetBuffer(0, IID_PPV_ARGS(&back)))) {
-        {
-          hsf::dlssg::FrameInputs inputs;
-          inputs.motion = g_motion_texture;
-          inputs.motion_scale[0] = g_dlssg_motion_scale[0];
-          inputs.motion_scale[1] = g_dlssg_motion_scale[1];
-          inputs.depth = g_depth_texture;
-          inputs.depth_inverted = g_depth_inverted;
-          inputs.reset = g_dlss11_reset;
-          g_dlss11_reset = false;
-          inputs.compose = g_compose_enabled;
-          inputs.checks = g_checks_enabled;
-          inputs.nvof = NvofOn();
-          inputs.nvof_size = static_cast<uint32_t>(g_nvof_size);
-          inputs.hudless = !g_clean_ready ? nullptr : g_hud_frame != nullptr ? g_hud_frame : g_clean_frame;
-          g_clean_ready = false;
-          g_hud_frame = nullptr;
-          if (g_camera_listening.load(std::memory_order_relaxed)) {
-            D3D11_TEXTURE2D_DESC back_desc{};
-            back->GetDesc(&back_desc);
-            if (back_desc.Height != 0) {
-              g_record_aspect = static_cast<float>(back_desc.Width) / static_cast<float>(back_desc.Height);
-              g_scanner.SetAspect(g_record_aspect);
-            }
-            inputs.camera_motion = true;
-            inputs.camera_fit = g_camera_fit;
-            inputs.camera = g_camera_candidates;
-            const int found = g_record_file.IsOpen() ? g_scanner.CopyFound(g_record_found) : 0;
-            const int parts = g_record_file.IsOpen() ? g_scanner.CopyParts(g_record_parts) : 0;
-            inputs.camera_count = g_scanner.EndFrame(g_camera_candidates, inputs.camera_frame);
-            if (g_record_file.IsOpen()) {
-              g_record_file.Frame(inputs.camera_frame, g_record_found, found, g_record_parts, parts);
-              inputs.camera_record = true;
-            }
-          }
-          hsf::dlssg::Submit(back, inputs);
+// The finished frame in the game's swap chain goes to DLSS-G, with everything found for it.
+void SubmitFrame11(IDXGISwapChain* self) {
+  ID3D11Texture2D* back = nullptr;
+  if (SUCCEEDED(self->GetBuffer(0, IID_PPV_ARGS(&back)))) {
+    {
+      hsf::dlssg::FrameInputs inputs;
+      inputs.motion = g_motion_texture;
+      inputs.motion_scale[0] = g_dlssg_motion_scale[0];
+      inputs.motion_scale[1] = g_dlssg_motion_scale[1];
+      inputs.depth = g_depth_texture;
+      inputs.depth_inverted = g_depth_inverted;
+      inputs.reset = g_dlss11_reset;
+      g_dlss11_reset = false;
+      inputs.compose = g_compose_enabled;
+      inputs.checks = g_checks_enabled;
+      inputs.nvof = NvofOn();
+      inputs.nvof_size = static_cast<uint32_t>(g_nvof_size);
+      inputs.hudless = !g_clean_ready ? nullptr : g_hud_frame != nullptr ? g_hud_frame : g_clean_frame;
+      g_clean_ready = false;
+      g_hud_frame = nullptr;
+      if (g_camera_listening.load(std::memory_order_relaxed)) {
+        D3D11_TEXTURE2D_DESC back_desc{};
+        back->GetDesc(&back_desc);
+        if (back_desc.Height != 0) {
+          g_record_aspect = static_cast<float>(back_desc.Width) / static_cast<float>(back_desc.Height);
+          g_scanner.SetAspect(g_record_aspect);
         }
-        back->Release();
+        inputs.camera_motion = true;
+        inputs.camera_fit = g_camera_fit;
+        inputs.camera = g_camera_candidates;
+        const int found = g_record_file.IsOpen() ? g_scanner.CopyFound(g_record_found) : 0;
+        const int parts = g_record_file.IsOpen() ? g_scanner.CopyParts(g_record_parts) : 0;
+        inputs.camera_count = g_scanner.EndFrame(g_camera_candidates, inputs.camera_frame);
+        if (g_record_file.IsOpen()) {
+          g_record_file.Frame(inputs.camera_frame, g_record_found, found, g_record_parts, parts);
+          inputs.camera_record = true;
+        }
       }
+      hsf::dlssg::Submit(back, inputs);
     }
-    const HRESULT hr = g_real_present(self, sync_interval, flags);
-    // The game's next frame starts once its Present returns: Reflex sleeps the game thread here (low latency + FPS cap) with DLSS-G, HSF's
-    // own limiter without it.
-    if (hsf::dlssg::Feeding()) {
-      CapWait(CapWithoutReflex());
-      hsf::dlssg::FrameStart();
-    } else {
-      CapWait(g_fps_cap);
-    }
-    return hr;
+    back->Release();
   }
-  return g_real_present(self, sync_interval, flags);
+}
+
+// The game's next frame starts once its Present returns: Reflex sleeps the game thread here (low latency + FPS cap) with DLSS-G, HSF's
+// own limiter without it.
+void AfterPresent11() {
+  if (hsf::dlssg::Feeding()) {
+    CapWait(CapWithoutReflex());
+    hsf::dlssg::FrameStart();
+  } else {
+    CapWait(g_fps_cap);
+  }
+}
+
+// Another tool can take the Present slot over or put DXGI's back (REFramework in the DirectX 11 version of Resident Evil 2 hooks the same slot, and again when it
+// thinks frames stopped). Then no Present reaches HSF while ReShade still sees every frame, and the frames come from ReShade's present event (OnPresent11).
+bool g_present_from_reshade = false;
+bool g_frame_taken11 = false;     // this frame went to DLSS-G at ReShade's event already
+bool g_finish_present11 = false;  // ReShade calls finish_present, so the next frame starts there and not before the game's present
+uint32_t g_other_presents = 0;    // calls of HookedPresent for another swap chain than the game's
+
+HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval, UINT flags) {
+  if ((flags & DXGI_PRESENT_TEST) != 0) return g_real_present(self, sync_interval, flags);
+  if (self != g_native_swap) {
+    ++g_other_presents;
+    return g_real_present(self, sync_interval, flags);
+  }
+  const bool taken = g_frame_taken11;
+  g_frame_taken11 = false;
+  if (g_present_from_reshade) {
+    g_present_from_reshade = false;
+    Log("D3D11: the game's Present reaches HSF again, frames come from there");
+  }
+  g_game_sync = sync_interval;
+  hsf::dlssg::SetVSync(g_follow_vsync && sync_interval != 0);
+  g_game_flags = flags;
+  if (!taken) {
+    ++g_game_presents;
+    if (hsf::dlssg::Feeding()) SubmitFrame11(self);
+  }
+  const HRESULT hr = g_real_present(self, sync_interval, flags);
+  if (!taken || g_finish_present11) AfterPresent11();
+  return hr;
 }
 
 void PatchSlot(void** vtable, size_t slot, void* with) {
@@ -1017,6 +1041,37 @@ void UnhookNativePresent() {
   if (g_patched_vtable == nullptr) return;
   PatchSlot(g_patched_vtable, PRESENT_SLOT, reinterpret_cast<void*>(g_real_present));
   g_patched_vtable = nullptr;
+}
+
+// ReShade's present event in a D3D11 game, before the game's own Present. Does nothing while that Present reaches HookedPresent.
+void OnPresent11(effect_runtime* runtime) {
+  if (g_seen.api != device_api::d3d11 || !g_native_ok || g_native_swap == nullptr || reinterpret_cast<IDXGISwapChain*>(runtime->get_native()) != g_native_swap) return;
+  if (!g_present_from_reshade) {
+    static uint32_t s_presents = 0, s_frames = 0;
+    static ULONGLONG s_since = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_since == 0 || g_game_presents != s_presents) {
+      s_presents = g_game_presents;
+      s_frames = 0;
+      s_since = now;
+      return;
+    }
+    if (++s_frames < 60 || now - s_since < 2000) return;
+    g_present_from_reshade = true;
+    s_since = 0;
+    void* const in_slot = g_patched_vtable != nullptr ? g_patched_vtable[PRESENT_SLOT] : nullptr;
+    wchar_t path[MAX_PATH] = L"?";
+    GetModuleFileNameW(ModuleOf(in_slot), path, MAX_PATH);
+    char text[MAX_PATH + 300];
+    std::snprintf(text, sizeof(text), "D3D11: ReShade saw %u frames and the game's Present reached HSF in none (the slot holds %s; %u calls for another swap chain); frames now come from ReShade's present event%s. In the slot: %ls",
+                  s_frames, in_slot == reinterpret_cast<void*>(&HookedPresent) ? "HSF's hook" : "another tool's function", g_other_presents,
+                  g_finish_present11 ? "" : " (this ReShade has no finish_present)", path);
+    Log(text);
+  }
+  g_frame_taken11 = true;
+  ++g_game_presents;
+  if (hsf::dlssg::Feeding()) SubmitFrame11(g_native_swap);
+  if (!g_finish_present11) AfterPresent11();
 }
 
 // Whether DLSS-G gets real depth: the D3D11/D3D12 copy, or in a DX9 game the HSF.fx depth the bridge carries.
@@ -4701,7 +4756,13 @@ void OnVkPresent(effect_runtime* runtime) {
 // D3D11 and DX9. HSF's ReShade headers predate the event, so it is registered by number; older ReShade versions refuse the number and never
 // call it, and the sleep stays at reshade_present.
 void OnVkFinishPresent(command_queue*, swapchain* swap) {
-  if (swap == nullptr || !hsf::bridge::Takes(swap->get_device()->get_api())) return;
+  if (swap == nullptr) return;
+  if (swap->get_device()->get_api() == device_api::d3d11) {
+    if (g_present_from_reshade && g_finish_present11) AfterPresent11();
+    g_finish_present11 = true;
+    return;
+  }
+  if (!hsf::bridge::Takes(swap->get_device()->get_api())) return;
   // The first call: this frame already slept at reshade_present.
   if (!g_vk_finish_present) {
     g_vk_finish_present = true;
@@ -9711,22 +9772,39 @@ void OnMonitorFrame(effect_runtime* runtime) {
   // After the write: the monitor reads monitor_asked to know that HSF started it.
   if (open_now) {
     g_monitor_failed = !OpenMonitor();
-    Log(g_monitor_failed ? "HSF Monitor: could not open HSF_streamline\\hsf-monitor.exe" : "HSF Monitor: opened");
+    if (!g_monitor_failed) Log("HSF Monitor: opened");
   }
 }
 
 // Starts HSF Monitor. Through Windows Explorer, so it is not the game's child:
 // Steam shows a game as running for as long as any program the game started is open.
 bool OpenMonitor() {
-  const std::wstring exe = std::wstring(g_sl_folder) + L"\\" + hsf::monitor::EXE;
+  // Next to the add-on, else next to the game: REFramework loads the add-on from a folder of its own (_storage_), and HSF_streamline stays with the game.
+  std::wstring exe = std::wstring(g_sl_folder) + L"\\" + hsf::monitor::EXE;
+  if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    wchar_t game[MAX_PATH] = L"";
+    GetModuleFileNameW(nullptr, game, MAX_PATH);
+    if (wchar_t* const slash = wcsrchr(game, L'\\')) *slash = L'\0';
+    const std::wstring by_game = std::wstring(game) + L"\\HSF_streamline\\" + hsf::monitor::EXE;
+    if (GetFileAttributesW(by_game.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      char text[2 * MAX_PATH + 100];
+      std::snprintf(text, sizeof(text), "HSF Monitor: not found, neither as %ls nor as %ls", exe.c_str(), by_game.c_str());
+      Log(text);
+      return false;
+    }
+    exe = by_game;
+  }
   wchar_t windows[MAX_PATH] = L"";
-  if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES || GetWindowsDirectoryW(windows, MAX_PATH) == 0) return false;
+  if (GetWindowsDirectoryW(windows, MAX_PATH) == 0) return false;
   const std::wstring explorer = std::wstring(windows) + L"\\explorer.exe";
   std::wstring line = L"\"" + explorer + L"\" \"" + exe + L"\"";
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
-  if (!CreateProcessW(explorer.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, windows, &si, &pi)) return false;
+  if (!CreateProcessW(explorer.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, windows, &si, &pi)) {
+    Log("HSF Monitor: Windows could not start it");
+    return false;
+  }
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   return true;
@@ -9878,6 +9956,7 @@ void RegisterEvents() {
   reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource9);
   reshade::register_event<reshade::addon_event::init_resource>(OnInitResource9);
   reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::reshade_present>(OnPresent11);
   reshade::register_event<reshade::addon_event::reshade_present>(OnVkPresent);
   RegisterVkFinishPresent();
   reshade::register_event<reshade::addon_event::reshade_present>(OnSummaryFrame);
