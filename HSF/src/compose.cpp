@@ -7,6 +7,8 @@
 #include <cstring>
 #include <iterator>
 
+#include "shader_cache.h"
+
 namespace hsf::compose {
 namespace {
 
@@ -239,6 +241,13 @@ constexpr UINT ROOT_CONSTANTS = 28;
 
 }  // namespace
 
+void CompileAhead() {
+  ComPtr<ID3DBlob> code[3];
+  shaders::Compile(SHADER, sizeof(SHADER) - 1, "hsf_compose", &code[0]);
+  shaders::Compile(DOWN_SHADER, sizeof(DOWN_SHADER) - 1, "hsf_compose_down", &code[1]);
+  shaders::Compile(UP_SHADER, sizeof(UP_SHADER) - 1, "hsf_compose_up", &code[2]);
+}
+
 bool Pass::Init(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT motion_format, UINT width, UINT height, const char*& what, HRESULT& hr) {
   hr = S_OK;
   device_ = device;
@@ -259,11 +268,11 @@ bool Pass::Init(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT mot
 
   what = "compiling the shader";
   ComPtr<ID3DBlob> code, down_code, up_code, messages;
-  if (FAILED(hr = D3DCompile(SHADER, sizeof(SHADER) - 1, "hsf_compose", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &messages))) return false;
+  if (FAILED(hr = shaders::Compile(SHADER, sizeof(SHADER) - 1, "hsf_compose", &code))) return false;
   if (reduced_) {
     what = "compiling the small size shaders";
-    if (FAILED(hr = D3DCompile(DOWN_SHADER, sizeof(DOWN_SHADER) - 1, "hsf_compose_down", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &down_code, &messages))) return false;
-    if (FAILED(hr = D3DCompile(UP_SHADER, sizeof(UP_SHADER) - 1, "hsf_compose_up", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &up_code, &messages))) return false;
+    if (FAILED(hr = shaders::Compile(DOWN_SHADER, sizeof(DOWN_SHADER) - 1, "hsf_compose_down", &down_code))) return false;
+    if (FAILED(hr = shaders::Compile(UP_SHADER, sizeof(UP_SHADER) - 1, "hsf_compose_up", &up_code))) return false;
   }
 
   what = "the root signature";

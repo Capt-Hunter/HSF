@@ -743,7 +743,13 @@ struct FrameTimes {
   double last = 0, average = 0, worst = 0;
   double present_sum = 0, present_worst = 0, sleep_sum = 0, sleep_worst = 0, feed_worst = 0;
   uint32_t frames = 0, spikes = 0;
+  double present_now = 0, feed_now = 0, sleep_now = 0;  // this frame's
+  // The frames over 1.5x the average, each with where its time went: the worst of each part alone does not say whether they were the same frame.
+  struct Stutter {
+    float frame, present, feed, sleep, at_s;
+  } stutter[8];
 } g_times;
+double g_times_since = 0;  // when this report's frames began
 
 double NowMs() {
   static const double to_ms = [] {
@@ -760,8 +766,16 @@ void CountFrameTime() {
   const double now = NowMs();
   const double gap = g_times.last != 0 ? now - g_times.last : 0;
   g_times.last = now;
+  if (g_times_since == 0) g_times_since = now;
+  const double present = g_times.present_now, feed = g_times.feed_now, sleep = g_times.sleep_now;
+  g_times.present_now = g_times.feed_now = g_times.sleep_now = 0;
   if (gap <= 0 || gap > 1000) return;
-  if (g_times.average != 0 && gap > g_times.average * 1.5) ++g_times.spikes;
+  if (g_times.average != 0 && gap > g_times.average * 1.5) {
+    if (g_times.spikes < std::size(g_times.stutter))
+      g_times.stutter[g_times.spikes] = {static_cast<float>(gap), static_cast<float>(present), static_cast<float>(feed), static_cast<float>(sleep),
+                                         static_cast<float>((now - g_times_since) / 1000.0)};
+    ++g_times.spikes;
+  }
   g_times.average = g_times.average == 0 ? gap : g_times.average * 0.95 + gap * 0.05;
   g_times.worst = std::max(g_times.worst, gap);
   ++g_times.frames;
@@ -800,6 +814,7 @@ void BeginFrame(bool sleep) {
     g_sl_reflex_sleep(*g_token);
     const double slept = NowMs() - before;
     g_times.sleep_sum += slept;
+    g_times.sleep_now = slept;
     g_times.sleep_worst = std::max(g_times.sleep_worst, slept);
   }
   Mark(sl::PCLMarker::eSimulationStart);
@@ -948,6 +963,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT sync, UIN
   const HRESULT hr = g_real_present(swap_chain, SyncFor(sync), flags);
   const double took = NowMs() - before;
   g_times.present_sum += took;
+  g_times.present_now = took;
   g_times.present_worst = std::max(g_times.present_worst, took);
   CountFrameTime();
   AfterPresent();
@@ -963,6 +979,7 @@ HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* swap_chain, UINT sync, U
   const HRESULT hr = g_real_present1(swap_chain, SyncFor(sync), flags, parameters);
   const double took = NowMs() - before;
   g_times.present_sum += took;
+  g_times.present_now = took;
   g_times.present_worst = std::max(g_times.present_worst, took);
   CountFrameTime();
   AfterPresent();
@@ -1406,6 +1423,32 @@ struct Feeder {
   }
 };
 std::unique_ptr<Feeder> g_feeder;
+// Feeders of an earlier size whose last commands the GPU may still be running. Waiting for it here would hold the game's thread for up to a frame.
+std::vector<std::unique_ptr<Feeder>> g_old_feeders;
+void RetireFeeder() {
+  if (g_feeder == nullptr) return;
+  if (g_old_feeders.size() >= 3) g_old_feeders.erase(g_old_feeders.begin());  // a size that changes every frame: this one waits
+  g_old_feeders.push_back(std::move(g_feeder));
+}
+void FreeOldFeeders() {
+  std::erase_if(g_old_feeders, [](const std::unique_ptr<Feeder>& f) { return !f->fence || f->fence->GetCompletedValue() >= f->value; });
+}
+
+// With the game's DLSS vectors the compose pass and the mask are off, and they come on when the game's DLSS stops (a menu). Their shaders are compiled on a thread
+// of Windows' pool before that.
+void CompileShadersAhead() {
+  static bool asked = false;
+  if (asked) return;
+  asked = true;
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&CompileShadersAhead), &self)) return;
+  const auto work = [](PTP_CALLBACK_INSTANCE instance, void* module) {
+    FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+    compose::CompileAhead();
+    frame_checks::CompileAhead();
+  };
+  if (!TrySubmitThreadpoolCallback(work, self, nullptr)) FreeLibrary(self);
+}
 // A feeder that failed is not made again for the same sizes and formats (MakeFeeder logs why once); new ones try again.
 struct FeederKey {
   ID3D12Device* device;
@@ -1420,6 +1463,7 @@ std::atomic<int> g_nvof_state{0};
 void NvofLine(const char* text) { Line("%s", text); }
 
 bool MakeFeeder(const FrameFeed& in, const D3D12_RESOURCE_DESC& back, const D3D12_RESOURCE_DESC& motion) {
+  const double began = NowMs();
   auto f = std::make_unique<Feeder>();
   f->device = in.device;
   f->width = static_cast<UINT>(back.Width);
@@ -1474,7 +1518,8 @@ bool MakeFeeder(const FrameFeed& in, const D3D12_RESOURCE_DESC& back, const D3D1
     Line("HSF's textures for the inputs: 0x%08lx", hr);
     return false;
   }
-  Line("inputs: flow %ux%u format %u, compose %s, HUD mask %s", f->input_width, f->input_height, static_cast<unsigned>(motion.Format), f->compose_ready ? "on" : "off", f->mask_ready ? "on" : "off");
+  Line("inputs: flow %ux%u format %u, compose %s, HUD mask %s, made in %.1f ms", f->input_width, f->input_height, static_cast<unsigned>(motion.Format), f->compose_ready ? "on" : "off", f->mask_ready ? "on" : "off",
+       NowMs() - began);
   g_feeder = std::move(f);
   return true;
 }
@@ -1570,10 +1615,27 @@ void Poll() {
   if (g_times.frames != 0) {
     const double frames = static_cast<double>(g_times.frames);
     Line("frame times: average %.1f ms, worst %.1f, %u over 1.5x average; Present average %.1f worst %.1f, HSF's part of it worst %.1f; Reflex sleep average %.1f worst %.1f", g_times.average, g_times.worst, g_times.spikes, g_times.present_sum / frames, g_times.present_worst, g_times.feed_worst, g_times.sleep_sum / frames, g_times.sleep_worst);
-    const double last = g_times.last, average = g_times.average;
+    if (g_times.spikes != 0) {
+      char text[900] = "";
+      size_t used = 0;
+      const uint32_t count = std::min<uint32_t>(g_times.spikes, static_cast<uint32_t>(std::size(g_times.stutter)));
+      for (uint32_t i = 0; i < count; ++i) {
+        const FrameTimes::Stutter& s = g_times.stutter[i];
+        const int written = std::snprintf(text + used, sizeof(text) - used, "%s%.0f ms at +%.1f s (Present %.1f, HSF in it %.1f, Reflex sleep %.1f, rest %.1f)", i == 0 ? "" : "; ", s.frame,
+                                          s.at_s, s.present, s.feed, s.sleep, std::max(0.f, s.frame - s.present - s.sleep));
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(text) - used) break;
+        used += static_cast<size_t>(written);
+      }
+      Line("stutters (rest = the game, the driver and other add-ons): %s%s", text, count < g_times.spikes ? "; and more" : "");
+    }
+    const FrameTimes before = g_times;
     g_times = {};
-    g_times.last = last;
-    g_times.average = average;
+    g_times_since = before.last;
+    g_times.last = before.last;
+    g_times.average = before.average;
+    g_times.present_now = before.present_now;  // this report can fall inside a frame
+    g_times.feed_now = before.feed_now;
+    g_times.sleep_now = before.sleep_now;
   }
 }
 
@@ -1582,7 +1644,7 @@ void LogLine(const char* text) { Line("%s", text); }
 void SetReflex(uint32_t fps_cap, bool boost, bool sleep) {
   g_cap_fps = fps_cap;
   g_boost = boost;
-  g_sleep_on = sleep;
+  if (g_sleep_on.exchange(sleep) != sleep) Line("REFLEX: %s", sleep ? "on (the game sleeps on Reflex)" : "off (no Reflex sleep; low latency mode stays on, DLSS-G needs it)");
 }
 
 namespace {
@@ -1593,7 +1655,9 @@ bool Frame(const FrameFeed& in) {
   if (g_shut.load(std::memory_order_acquire)) return false;
   const double before = NowMs();
   const bool fed = FeedFrame(in);
-  g_times.feed_worst = std::max(g_times.feed_worst, NowMs() - before);
+  const double took = NowMs() - before;
+  g_times.feed_now += took;
+  g_times.feed_worst = std::max(g_times.feed_worst, took);
   return fed;
 }
 
@@ -1664,11 +1728,13 @@ bool FeedFrame(const FrameFeed& in) {
     motion_desc.Width = depth_desc.Width;
     motion_desc.Height = depth_desc.Height;
   }
+  FreeOldFeeders();
+  if (!in.compose || !in.mask) CompileShadersAhead();
   // A new size or format: everything sized to it starts again.
   Feeder* f = g_feeder.get();
   if (f == nullptr || f->device != in.device || f->width != back.Width || f->height != back.Height || f->colour_format != back.Format || f->input_width != motion_desc.Width || f->input_height != motion_desc.Height || f->motion_format != motion_desc.Format ||
       (nvof_alone && !f->no_motion)) {
-    g_feeder.reset();
+    RetireFeeder();
     const FeederKey key{in.device, back.Width, motion_desc.Width, back.Height, motion_desc.Height, back.Format, motion_desc.Format};
     if (g_feeder_failed && !(key == g_feeder_failed_for)) g_feeder_failed = false;
     if (!g_feeder_failed && !MakeFeeder(in, back, motion_desc)) {
@@ -1838,9 +1904,11 @@ void Stop(bool process_exiting) {
       g_present_table = nullptr;
     }
     g_feeder.reset();
+    g_old_feeders.clear();
   } else {
     // The game's queue may be gone already, and the feeder's parts would wait on it.
     (void)g_feeder.release();
+    for (auto& old : g_old_feeders) (void)old.release();
   }
   g_sl_dlssg_state = nullptr;
   Line("=== stopped catching swap chains ===");

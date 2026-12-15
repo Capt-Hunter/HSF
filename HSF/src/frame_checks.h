@@ -14,6 +14,9 @@
 
 namespace hsf::frame_checks {
 
+// Compiles Mask's shader now, so that a later Init does not have to (shader_cache.h). Any thread.
+void CompileAhead();
+
 constexpr UINT GRID_WIDTH = 128, GRID_HEIGHT = 72;
 constexpr UINT GRID_CELLS = GRID_WIDTH * GRID_HEIGHT;
 constexpr UINT FRAMES = 3;  // frames in flight: one set of descriptors and timestamps each

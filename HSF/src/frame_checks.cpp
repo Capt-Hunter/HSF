@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <iterator>
 
+#include "shader_cache.h"
+
 namespace hsf::frame_checks {
 namespace {
 
@@ -179,8 +181,8 @@ HRESULT MakeRoot(ID3D12Device* device, UINT srvs, UINT uavs, UINT constants, Com
 }
 
 HRESULT MakePipeline(ID3D12Device* device, const char* source, size_t size, const char* name, ID3D12RootSignature* root, ComPtr<ID3D12PipelineState>& pso) {
-  ComPtr<ID3DBlob> code, messages;
-  HRESULT hr = D3DCompile(source, size, name, nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &messages);
+  ComPtr<ID3DBlob> code;
+  const HRESULT hr = shaders::Compile(source, size, name, &code);
   if (FAILED(hr)) return hr;
   D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = root;
@@ -296,6 +298,11 @@ bool Grid::TakeAverageWaitMs(UINT every, double& ms) {
 }
 
 // ---- Mask ----
+void CompileAhead() {
+  ComPtr<ID3DBlob> code;
+  shaders::Compile(MASK_SHADER, sizeof(MASK_SHADER) - 1, "hsf_mask", &code);
+}
+
 bool Mask::Init(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT motion_format, DXGI_FORMAT colour_resource_format, DXGI_FORMAT colour_format,
                 UINT frame_width, UINT frame_height, UINT motion_width, UINT motion_height, const char*& what, HRESULT& hr) {
   device_ = device;

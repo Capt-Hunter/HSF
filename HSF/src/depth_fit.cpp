@@ -5,6 +5,8 @@
 
 #include <iterator>
 
+#include "shader_cache.h"
+
 using Microsoft::WRL::ComPtr;
 
 namespace hsf::depthfit {
@@ -64,7 +66,7 @@ bool Pass::Init(ID3D12Device* device, UINT width, UINT height, UINT frames, cons
 
   what = "compiling the shader";
   ComPtr<ID3DBlob> code, messages;
-  if (FAILED(hr = D3DCompile(SHADER, sizeof(SHADER) - 1, "hsf_depth_fit", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &messages))) return false;
+  if (FAILED(hr = shaders::Compile(SHADER, sizeof(SHADER) - 1, "hsf_depth_fit", &code))) return false;
 
   what = "the root signature";
   const D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},

@@ -16,6 +16,9 @@ namespace hsf::compose {
 
 constexpr UINT FRAMES = 3;  // frames in flight: one set of descriptors and timestamps each
 
+// Compiles the pass's shaders now, so that a later Init does not have to (shader_cache.h). Any thread.
+void CompileAhead();
+
 // The still world's motion from the camera (camera.h), for one frame.
 struct Camera {
   ID3D12Resource* colour = nullptr;      // this frame's picture, readable as a shader resource (COMMON promotes). Next frame's "last picture".
