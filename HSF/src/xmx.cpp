@@ -1114,7 +1114,7 @@ bool WantedFromIni(const wchar_t* ini_path) {
 
 void SetRunsOn(int runs_on) { tensor::SetMode(runs_on == tensor::SHADERS || runs_on == tensor::TENSOR ? static_cast<tensor::Mode>(runs_on) : tensor::AUTO); }
 
-void Configure(bool wanted, const wchar_t* intel_folder, const TensorGuard& tensor, LogFunction log) {
+void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
   static std::mutex configure_lock;
   std::lock_guard guard(configure_lock);
   if (g_configured) return;
@@ -1127,7 +1127,7 @@ void Configure(bool wanted, const wchar_t* intel_folder, const TensorGuard& tens
   if (GetFileAttributesW((streamline + L"\\libxess_fg.dll").c_str()) != INVALID_FILE_ATTRIBUTES) wcsncpy_s(g_intel_folder, streamline.c_str(), _TRUNCATE);
   if (!wanted) return;
   Line("FgEngine=xemfg (EXPERIMENTAL): Intel's XeSS frame generation in place of NVIDIA's, inside DLSS-G");
-  tensor::Configure(static_cast<tensor::Mode>(RunsOnFromIni((std::wstring(g_folder) + L"\\HSF.ini").c_str())), {tensor.allowed, tensor.begin}, &Line);
+  tensor::Configure(static_cast<tensor::Mode>(RunsOnFromIni((std::wstring(g_folder) + L"\\HSF.ini").c_str())), &Line);
   if (!Preflight()) Line("plain DLSS-G for this run");
   else if (discovery::Start(IsGenerator)) Line("generator discovery: initial scan and DLL load notifications");
   else Line("generator discovery: DLL load notifications unavailable, using background polling");

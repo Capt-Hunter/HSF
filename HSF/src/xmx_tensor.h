@@ -9,8 +9,8 @@
 //
 // How: a pipeline XeFG makes is known by the SHA-256 of its program. When XeFG dispatches a known one, HSF records
 // NvAPI_D3D12_LaunchCubinShader into the same command list instead, on the same descriptors. Anything missing or unexpected keeps XeFG's own
-// Dispatch, so the worst case is XeMFG as it was. A fault inside NVIDIA's driver is caught and turns the tensor cores off for this run; a
-// crash of the whole game turns them off at the next launch (safe_try.h, X1_tensor).
+// Dispatch, so the worst case is XeMFG as it was. A fault inside NVIDIA's driver is caught and turns the tensor cores off for this run. A
+// crash of the game never turns them off: only the player does (XemfgTensor), so they are no step of crash protection (safe_try.h).
 #pragma once
 
 #include <windows.h>
@@ -23,16 +23,10 @@ namespace hsf::xmx::tensor {
 
 using LogFunction = void (*)(const char* format, ...);
 
-// Whether the tensor cores may be used, asked once when the first frame is about to be generated, and the note that they now are. In the
-// game these are the safe-try marks; in the helper they go to the add-on, which sees a crash of the helper (dlssg_link.h).
-struct Guard {
-  bool (*allowed)() = nullptr;
-  void (*begin)() = nullptr;
-};
 // HSF.ini XemfgTensor, the menu's XEMFG RUNS ON. AUTO measures both on this card while the game runs and keeps the faster (xmx_tensor_choice.h).
 enum Mode { SHADERS = 0, TENSOR = 1, AUTO = 2 };
 // Once, before XeFG's first context.
-void Configure(Mode mode, const Guard& guard, LogFunction log);
+void Configure(Mode mode, LogFunction log);
 // Any thread, any time: the next real frame runs on it.
 void SetMode(Mode mode);
 

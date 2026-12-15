@@ -47,7 +47,6 @@ using core::Sl;
 namespace {
 
 link::Block* g_b = nullptr;
-ULONGLONG g_tensor_since = 0;  // when XeMFG first used the tensor cores
 std::atomic<bool> g_stop{false};
 
 std::wstring g_folder;  // this exe's folder: Streamline's DLLs and the log
@@ -301,7 +300,6 @@ class HelperHost final : public core::Host {
       g_b->tensor = s.tensor;
       g_b->tensor_us[0] = static_cast<int32_t>(s.shader_ms * 1000.f);
       g_b->tensor_us[1] = static_cast<int32_t>(s.tensor_ms * 1000.f);
-      if (g_b->tensor_trying != 0 && now - g_tensor_since >= 30000) g_b->tensor_trying = 0;
       g_b->xmx_max_frames = static_cast<int32_t>(s.max_frames);
       g_b->xmx_flags = (s.wanted ? 1 : 0) | (s.preflight ? 2 : 0) | (s.hooked > 0 ? 4 : 0) | (s.generating ? 8 : 0) | (s.published ? 16 : 0) | 32;
     }
@@ -392,12 +390,6 @@ int wmain(int argc, wchar_t** argv) {
     // FgEngine (EXPERIMENTAL XeMFG, xmx.h) from the game's HSF.ini, beside this exe's folder; the Intel files are looked for there too.
     const std::wstring game_folder = g_folder.substr(0, g_folder.find_last_of(L'\\'));
     hsf::xmx::Configure(hsf::xmx::WantedFromIni((game_folder + L"\\HSF.ini").c_str()), game_folder.c_str(),
-                         {[] { return g_b != nullptr && g_b->tensor_allowed != 0; },
-                          [] {
-                            // The add-on turns the tensor cores off for this game when this process dies in the next 30 s.
-                            g_tensor_since = GetTickCount64();
-                            if (g_b != nullptr) g_b->tensor_trying = 1;
-                          }},
                          [](const char* text) { Log("%s", text); });
     // Before Streamline loads DLSS-G: an RTX 40 gets 3x to 6x, RTX 30 and 20 get DLSS-G (mfg_unlock.h).
     hsf::unlock::Start((game_folder + L"\\HSF.ini").c_str(), hsf::xmx::WantedFromIni((game_folder + L"\\HSF.ini").c_str()), [](const char* text) { Log("%s", text); });

@@ -109,7 +109,6 @@ std::atomic<int> g_mode{AUTO};
 Choice g_choice;  // AUTO's, on XeFG's thread; what others read is in the three below
 std::atomic<bool> g_decided{false}, g_faster{false};
 std::atomic<float> g_milliseconds[2]{};
-Guard g_guard{};
 LogFunction g_log = nullptr;
 std::atomic<Status::State> g_state{Status::State::waiting};
 std::atomic<uint64_t> g_launches{0}, g_fallbacks{0};
@@ -400,8 +399,6 @@ bool Ready(ID3D12Device* device, ID3D12GraphicsCommandList* list) {
   }
   std::string owner;
   if (!IsKnown(list, 8, owner)) return Off("the command list belongs to another tool (" + owner + ")"), false;
-  if (g_guard.allowed != nullptr && !g_guard.allowed()) return Off("turned off for this game after a crash, or by you (CRASH PROTECTION in the menu)"), false;
-  if (g_guard.begin != nullptr) g_guard.begin();
   std::string why;
   if (!MakeKernels(device, why)) return Off(why), false;
   g_state.store(Status::State::on, std::memory_order_relaxed);
@@ -410,10 +407,9 @@ bool Ready(ID3D12Device* device, ID3D12GraphicsCommandList* list) {
 
 }  // namespace
 
-void Configure(Mode mode, const Guard& guard, LogFunction log) {
+void Configure(Mode mode, LogFunction log) {
   g_configured = true;
   g_mode = mode;
-  g_guard = guard;
   g_log = log;
 }
 

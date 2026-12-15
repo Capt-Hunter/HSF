@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <initializer_list>
 #include <iterator>
 
 namespace hsf::safetry {
@@ -75,6 +76,19 @@ void ClearMark(Path& p) {
   p.marked = false;
 }
 
+// Up to 0.12 the tensor cores were a step here too (X1_tensor), so any crash in their first 30 s turned them off for that game. They no longer are:
+// what an older HSF wrote for this game goes.
+void DropTensorStep() {
+  if (g_file[0] == 0) return;
+  bool was_off = false;
+  for (const wchar_t* const key : {L"X1_tensor_off", L"X1_tensor_trying"}) {
+    if (GetPrivateProfileIntW(g_section, key, 0, g_file) == 0) continue;
+    if (std::wcscmp(key, L"X1_tensor_off") == 0) was_off = true;
+    WritePrivateProfileStringW(g_section, key, nullptr, g_file);
+  }
+  if (was_off) Say("safe try: an older HSF had turned the tensor cores off for this game; crash protection no longer does that, so XeMFG may use them again");
+}
+
 void Setup(const wchar_t* file, LogFunction log, uint32_t pid) {
   Lock lock;
   wcsncpy_s(g_file, file != nullptr ? file : L"", _TRUNCATE);
@@ -85,6 +99,7 @@ void Setup(const wchar_t* file, LogFunction log, uint32_t pid) {
   const wchar_t* const slash = std::wcsrchr(exe, L'\\');
   wcsncpy_s(g_section, slash != nullptr ? slash + 1 : exe, _TRUNCATE);
   for (Path& p : g_paths) p = Path{};
+  DropTensorStep();
 }
 
 }  // namespace
@@ -144,19 +159,6 @@ void TurnOff(const char* name) {
   Say("safe try: %s turned off for this game from the panel", name);
 }
 
-void TurnOffAfterCrash(const char* name) {
-  Lock lock;
-  if (g_file[0] == 0 || !g_enabled) return;
-  wchar_t key[64];
-  Key(name, L"off", key, 64);
-  WritePrivateProfileStringW(g_section, key, L"1", g_file);
-  if (Path* const p = Find(name, true); p != nullptr) {
-    p->read = true;
-    p->allowed = false;
-  }
-  Say("safe try: the DLSS-G helper ended while trying %s, so %s stays off for this game from now on (the old way is used)", name, name);
-}
-
 int State(const char* name) {
   Lock lock;
   if (g_file[0] == 0) return ON;
@@ -204,12 +206,6 @@ const Step STEPS[] = {
      "XeMFG needs this to sit behind MFG-Unlocker's hook in DLSS-G's generator.\n\n"
      "OFF: such functions are left alone. XeMFG then falls back to plain DLSS-G\n"
      "while MFG-Unlocker is loaded.\n\n"
-     "Applies after a game restart."},
-    {"X1_tensor", "TENSOR CORES",
-     "XeMFG only (FG ENGINE set to XEMFG).\n\n"
-     "ON: XeMFG may use the AI part of your RTX card (the tensor cores), which DLSS\n"
-     "uses too. The XEMFG RUNS ON row picks between them and shaders.\n\n"
-     "OFF: XeMFG runs on shaders, whatever that row says. Same picture.\n\n"
      "Applies after a game restart."},
     {"U1_older_cards", "RTX 30/20 UNLOCK",
      "RTX 30 and RTX 20 cards only. Nothing changes on other cards.\n\n"

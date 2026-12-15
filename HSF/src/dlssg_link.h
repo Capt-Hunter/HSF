@@ -15,7 +15,7 @@
 namespace hsf::dlssg_link {
 
 constexpr uint32_t MAGIC = 0x47534648;  // "HFSG"
-constexpr uint32_t VERSION = 18;  // 18: XeMFG's tensor cores or shaders, live; 17: the game's V-Sync, G-Sync; 16: XeMFG on the tensor cores; 15: XeMFG status; 14: the game's colour space; 13: overlay window (Vulkan); 12: helper's dxgi.dll not Windows' own (foreign_dxgi); 11: NVIDIA Optical Flow (FIX_NVOF, nvof_state); 10: ReShade menu open (mouse to the helper's window); 2: Reflex on the game's frame (messages, sleep handshake, FPS cap); 3: latency for the overlay; 4: per-frame reset; 5: real depth; 6: compose pass; 7: frame checks; 8: HUD-less image; 9: camera
+constexpr uint32_t VERSION = 19;  // 19: no crash rule for the tensor cores; 18: XeMFG's tensor cores or shaders, live; 17: the game's V-Sync, G-Sync; 16: XeMFG on the tensor cores; 15: XeMFG status; 14: the game's colour space; 13: overlay window (Vulkan); 12: helper's dxgi.dll not Windows' own (foreign_dxgi); 11: NVIDIA Optical Flow (FIX_NVOF, nvof_state); 10: ReShade menu open (mouse to the helper's window); 2: Reflex on the game's frame (messages, sleep handshake, FPS cap); 3: latency for the overlay; 4: per-frame reset; 5: real depth; 6: compose pass; 7: frame checks; 8: HUD-less image; 9: camera
 constexpr uint32_t RING = 5;
 constexpr int32_t FIX_COMPOSE = 1, FIX_CHECKS = 2, FIX_CAMERA = 4, FIX_FIT = 8, FIX_RECORD = 16;  // Block::slot_compose. FIX_RECORD: write this frame's camera data to a file (camera_record.h)
 // Version 11: the frame's motion comes from NVIDIA Optical Flow in the helper (nvof_flow.h) in place of the effect's flow, whose texture still gives the size, format and
@@ -133,11 +133,8 @@ struct Block {
   volatile int32_t xmx_max_frames;
   char xmx_failure[160];
   char xmx_model[160];
-  // Version 16: XeMFG on the tensor cores (xmx_tensor.h). tensor_allowed: add-on -> helper, set before the helper runs (the game's safe-try file).
-  // tensor_trying: helper -> add-on, 1 from their first use until they ran 30 s; a helper that dies meanwhile turns them off for this game.
-  // tensor and tensor_why: xmx.h Status, for the menu.
-  int32_t tensor_allowed;
-  volatile int32_t tensor_trying;
+  // Version 16: XeMFG on the tensor cores (xmx_tensor.h). Helper -> add-on: tensor and tensor_why are xmx.h Status, for the menu.
+  // Version 19 took out the two fields of the crash rule that were before them.
   volatile int32_t tensor;
   int32_t pad8;
   char tensor_why[120];
@@ -157,7 +154,7 @@ static_assert(offsetof(Block, slots) == 40 && offsetof(Block, motion_ready) == 9
               offsetof(Block, on) == 232 && offsetof(Block, error) == 276 && offsetof(Block, request_event) == 520 &&
               offsetof(Block, messages) == 552 && offsetof(Block, slot_index) == 680 && offsetof(Block, slept) == 720 &&
               offsetof(Block, reflex_available) == 736 && offsetof(Block, slot_start) == 744 && offsetof(Block, latency_us) == 788 &&
-              offsetof(Block, report_frames) == 1824 && offsetof(Block, slot_reset) == 1856 && offsetof(Block, depth) == 1880 && offsetof(Block, depth_ready) == 1960 && offsetof(Block, slot_compose) == 2000 && offsetof(Block, hudless) == 2024 && offsetof(Block, hudless_ready) == 2104 && offsetof(Block, camera) == 2112 && offsetof(Block, camera_count) == 7872 && offsetof(Block, camera_frame) == 7896 && offsetof(Block, camera_hint) == 7936 && offsetof(Block, menu_open) == 7960 && offsetof(Block, foreign_dxgi) == 7968 && offsetof(Block, overlay_window) == 7972 && offsetof(Block, color_space) == 7976 && offsetof(Block, xmx_flags) == 7984 && offsetof(Block, tensor_allowed) == 8312 && offsetof(Block, vsync) == 8448 && offsetof(Block, tensor_runs_on) == 8456 && sizeof(Block) == 8472,
+              offsetof(Block, report_frames) == 1824 && offsetof(Block, slot_reset) == 1856 && offsetof(Block, depth) == 1880 && offsetof(Block, depth_ready) == 1960 && offsetof(Block, slot_compose) == 2000 && offsetof(Block, hudless) == 2024 && offsetof(Block, hudless_ready) == 2104 && offsetof(Block, camera) == 2112 && offsetof(Block, camera_count) == 7872 && offsetof(Block, camera_frame) == 7896 && offsetof(Block, camera_hint) == 7936 && offsetof(Block, menu_open) == 7960 && offsetof(Block, foreign_dxgi) == 7968 && offsetof(Block, overlay_window) == 7972 && offsetof(Block, color_space) == 7976 && offsetof(Block, xmx_flags) == 7984 && offsetof(Block, tensor) == 8312 && offsetof(Block, vsync) == 8440 && offsetof(Block, tensor_runs_on) == 8448 && sizeof(Block) == 8464,
               "dlssg_link::Block layout changed");
 
 inline int64_t Message(uint32_t kind, uint32_t index) { return static_cast<int64_t>((static_cast<uint64_t>(kind) << 56) | index); }

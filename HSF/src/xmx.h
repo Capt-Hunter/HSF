@@ -21,12 +21,8 @@ using LogFunction = void (*)(const char* text);
 
 // Once per process; later calls change nothing (the engine changes on a restart). wanted: HSF.ini FgEngine=xemfg. intel_folder: the game's folder
 // (next to HSF.ini). libxess_fg.dll and libxell.dll are looked for in its HSF_streamline first, then in it.
-// tensor: whether XeMFG may run on the tensor cores in this game, and where its first use is noted (xmx_tensor.h). HSF.ini XemfgTensor is read here.
-struct TensorGuard {
-  bool (*allowed)() = nullptr;
-  void (*begin)() = nullptr;
-};
-void Configure(bool wanted, const wchar_t* intel_folder, const TensorGuard& tensor, LogFunction log);
+// HSF.ini XemfgTensor (xmx_tensor.h) is read here.
+void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log);
 // HSF.ini XemfgTensor, the menu's XEMFG RUNS ON: 0 shaders, 1 the tensor cores, 2 AUTO (default, and for any other value): the faster of the two on this
 // card, measured while the game runs. The picture is the same on both. Any thread, applies at the next real frame.
 constexpr int RUNS_ON_AUTO = 2;

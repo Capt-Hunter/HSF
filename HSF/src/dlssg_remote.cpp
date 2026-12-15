@@ -144,8 +144,6 @@ void CheckHelper() {
     std::snprintf(g_failed, sizeof(g_failed), "the 64-bit DLSS-G helper exited (code 0x%08lx, see HSF.log)",
                   static_cast<unsigned long>(code));
   Log("%s", g_failed);
-  // It died by itself in the first 30 s of XeMFG on the tensor cores: off for this game from now on, and for the next helper of this run.
-  if (g_r->b->state != link::STATE_FAILED && g_r->b->stop == 0 && code != 0 && g_r->b->tensor_trying != 0) hsf::safetry::TurnOffAfterCrash("X1_tensor");
   Finish();
 }
 
@@ -262,7 +260,6 @@ bool Create(Remote& r, ID3D11Device* game_device, HWND window, UINT width, UINT 
   r.b->vsync = g_vsync ? 1 : 0;
   r.b->gsync = g_gsync ? 1 : 0;
   r.b->tensor_runs_on = g_xemfg_runs_on;
-  r.b->tensor_allowed = hsf::safetry::Allowed("X1_tensor") ? 1 : 0;
 
   // The helper, suspended until its handles are in the block. Its folder holds Streamline's 64-bit DLLs (and no 32-bit dxgi.dll).
   std::wstring command = L"\"" + exe + L"\" " + name;
