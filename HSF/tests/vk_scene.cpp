@@ -2,6 +2,8 @@
 // It draws with GPU copies only, so it needs no shaders: a large textured "world" image is panned across the window like a moving camera,
 // and a sprite moves in a circle on top as a moving object. Optical flow (LaunchPad) has real motion to follow.
 // ReShade's Vulkan layer loads into it when the exe is listed in ReShade's app list; add-ons are read from the exe's folder.
+// --targets N: pillars drawn in front of it with a depth buffer, into N pairs of a colour and a depth image in turn, as games do that change
+// their depth buffer every frame. Without it there is no depth at all.
 // Keys: Space pauses the motion, Esc quits. Options: --size WxH (default 1280x720), --seconds N (quit after N seconds), --fps N (draw at most
 // N frames a second, to see generated frames by eye at a low base rate).
 #define VK_NO_PROTOTYPES
@@ -15,6 +17,8 @@
 #include <cstring>
 #include <cwchar>
 #include <vector>
+
+#include "vk_scene_shaders.h"
 
 namespace {
 
@@ -30,7 +34,10 @@ namespace {
   X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers)    \
   X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImage)                      \
   X(vkCmdCopyBufferToImage) X(vkCmdClearColorImage) X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCreateFence) X(vkDestroyFence)      \
-  X(vkWaitForFences) X(vkResetFences)
+  X(vkWaitForFences) X(vkResetFences) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateRenderPass) X(vkDestroyRenderPass)            \
+  X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout)           \
+  X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)          \
+  X(vkCmdBindPipeline) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdPushConstants) X(vkCmdDraw)
 
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 #define DECLARE(name) PFN_##name name = nullptr;
@@ -88,19 +95,20 @@ struct Image {
   uint32_t width = 0, height = 0;
 };
 
-Image MakeImage(const Vulkan& vk, uint32_t width, uint32_t height) {
+Image MakeImage(const Vulkan& vk, uint32_t width, uint32_t height, VkFormat format = VK_FORMAT_B8G8R8A8_UNORM,
+                VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
   Image result;
   result.width = width;
   result.height = height;
   VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   info.imageType = VK_IMAGE_TYPE_2D;
-  info.format = VK_FORMAT_B8G8R8A8_UNORM;
+  info.format = format;
   info.extent = {width, height, 1};
   info.mipLevels = 1;
   info.arrayLayers = 1;
   info.samples = VK_SAMPLE_COUNT_1_BIT;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  info.usage = usage;
   info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   CHECK(vkCreateImage(vk.device, &info, nullptr, &result.image));
   VkMemoryRequirements needs;
@@ -224,14 +232,188 @@ void DropSwapchain(const Vulkan& vk, Swapchain& chain) {
   chain = {};
 }
 
+// --targets: a colour image to draw the picture in, and the depth buffer that goes with it.
+struct Target {
+  Image color, depth;
+  VkImageView color_view = VK_NULL_HANDLE, depth_view = VK_NULL_HANDLE;
+  VkFramebuffer framebuffer = VK_NULL_HANDLE;
+};
+
+struct Pillars {
+  VkRenderPass pass = VK_NULL_HANDLE;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
+constexpr VkFormat DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
+
+Pillars MakePillars(const Vulkan& vk) {
+  Pillars result;
+  // The picture is in the colour image already (a copy of the world); the depth starts empty.
+  VkAttachmentDescription attachments[2] = {};
+  attachments[0].format = VK_FORMAT_B8G8R8A8_UNORM;
+  attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+  attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  attachments[0].initialLayout = attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  attachments[1] = attachments[0];
+  attachments[1].format = DEPTH_FORMAT;
+  attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  const VkAttachmentReference color = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, depth = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+  VkSubpassDescription subpass = {};
+  subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+  subpass.colorAttachmentCount = 1;
+  subpass.pColorAttachments = &color;
+  subpass.pDepthStencilAttachment = &depth;
+  VkSubpassDependency dependency = {};
+  dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+  dependency.srcStageMask = dependency.dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  dependency.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+  dependency.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  VkRenderPassCreateInfo pass = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+  pass.attachmentCount = 2;
+  pass.pAttachments = attachments;
+  pass.subpassCount = 1;
+  pass.pSubpasses = &subpass;
+  pass.dependencyCount = 1;
+  pass.pDependencies = &dependency;
+  CHECK(vkCreateRenderPass(vk.device, &pass, nullptr, &result.pass));
+
+  const VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+  VkPipelineLayoutCreateInfo layout = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  layout.pushConstantRangeCount = 1;
+  layout.pPushConstantRanges = &push;
+  CHECK(vkCreatePipelineLayout(vk.device, &layout, nullptr, &result.layout));
+
+  VkPipelineShaderStageCreateInfo stages[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    VkShaderModuleCreateInfo module = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module.codeSize = i == 0 ? sizeof(PILLAR_VS) : sizeof(PILLAR_PS);
+    module.pCode = i == 0 ? PILLAR_VS : PILLAR_PS;
+    stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[i].stage = i == 0 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[i].pName = i == 0 ? "vs" : "ps";
+    CHECK(vkCreateShaderModule(vk.device, &module, nullptr, &stages[i].module));
+  }
+  const VkPipelineVertexInputStateCreateInfo vertices = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineViewportStateCreateInfo viewport = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  viewport.viewportCount = viewport.scissorCount = 1;
+  VkPipelineRasterizationStateCreateInfo raster = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  raster.lineWidth = 1.0f;
+  VkPipelineMultisampleStateCreateInfo samples = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  VkPipelineDepthStencilStateCreateInfo depth_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  depth_state.depthTestEnable = depth_state.depthWriteEnable = VK_TRUE;
+  depth_state.depthCompareOp = VK_COMPARE_OP_LESS;
+  VkPipelineColorBlendAttachmentState blend_target = {};
+  blend_target.colorWriteMask = 0xf;
+  VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  blend.attachmentCount = 1;
+  blend.pAttachments = &blend_target;
+  const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dynamic = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  dynamic.dynamicStateCount = 2;
+  dynamic.pDynamicStates = dynamic_states;
+  VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  info.stageCount = 2;
+  info.pStages = stages;
+  info.pVertexInputState = &vertices;
+  info.pInputAssemblyState = &assembly;
+  info.pViewportState = &viewport;
+  info.pRasterizationState = &raster;
+  info.pMultisampleState = &samples;
+  info.pDepthStencilState = &depth_state;
+  info.pColorBlendState = &blend;
+  info.pDynamicState = &dynamic;
+  info.layout = result.layout;
+  info.renderPass = result.pass;
+  CHECK(vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &result.pipeline));
+  for (const auto& stage : stages) vkDestroyShaderModule(vk.device, stage.module, nullptr);
+  return result;
+}
+
+Target MakeTarget(const Vulkan& vk, const Pillars& pillars, VkExtent2D extent) {
+  Target result;
+  result.color = MakeImage(vk, extent.width, extent.height, VK_FORMAT_B8G8R8A8_UNORM,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  result.depth = MakeImage(vk, extent.width, extent.height, DEPTH_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+  VkImageViewCreateInfo view = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view.image = result.color.image;
+  view.format = VK_FORMAT_B8G8R8A8_UNORM;
+  view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  CHECK(vkCreateImageView(vk.device, &view, nullptr, &result.color_view));
+  view.image = result.depth.image;
+  view.format = DEPTH_FORMAT;
+  view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+  CHECK(vkCreateImageView(vk.device, &view, nullptr, &result.depth_view));
+  const VkImageView views[] = {result.color_view, result.depth_view};
+  VkFramebufferCreateInfo info = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+  info.renderPass = pillars.pass;
+  info.attachmentCount = 2;
+  info.pAttachments = views;
+  info.width = extent.width;
+  info.height = extent.height;
+  info.layers = 1;
+  CHECK(vkCreateFramebuffer(vk.device, &info, nullptr, &result.framebuffer));
+  return result;
+}
+
+void DropTargets(const Vulkan& vk, std::vector<Target>& targets) {
+  for (const Target& t : targets) {
+    vkDestroyFramebuffer(vk.device, t.framebuffer, nullptr);
+    vkDestroyImageView(vk.device, t.color_view, nullptr);
+    vkDestroyImageView(vk.device, t.depth_view, nullptr);
+    for (const Image* image : {&t.color, &t.depth}) {
+      vkDestroyImage(vk.device, image->image, nullptr);
+      vkFreeMemory(vk.device, image->memory, nullptr);
+    }
+  }
+  targets.clear();
+}
+
+// Pillars at different distances, near ones passing faster than far ones. Generic Depth ignores a depth buffer with only a few draws.
+void DrawPillars(VkCommandBuffer list, const Pillars& pillars, const Target& target, double time) {
+  constexpr int PILLARS = 16;
+  VkClearValue clear[2] = {};
+  clear[1].depthStencil.depth = 1.0f;
+  VkRenderPassBeginInfo begin = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  begin.renderPass = pillars.pass;
+  begin.framebuffer = target.framebuffer;
+  begin.renderArea.extent = {target.color.width, target.color.height};
+  begin.clearValueCount = 2;
+  begin.pClearValues = clear;
+  vkCmdBeginRenderPass(list, &begin, VK_SUBPASS_CONTENTS_INLINE);
+  vkCmdBindPipeline(list, VK_PIPELINE_BIND_POINT_GRAPHICS, pillars.pipeline);
+  const VkViewport viewport = {0, 0, static_cast<float>(target.color.width), static_cast<float>(target.color.height), 0, 1};
+  vkCmdSetViewport(list, 0, 1, &viewport);
+  vkCmdSetScissor(list, 0, 1, &begin.renderArea);
+  for (int i = 0; i < PILLARS; ++i) {
+    const double far_away = double(i) / PILLARS;
+    const double place = std::fmod(i * 0.37 + time * (0.3 - 0.2 * far_away), 1.0);
+    const float push[4] = {static_cast<float>(place * 2.4 - 1.2), static_cast<float>(0.9 + 0.09 * far_away), static_cast<float>(1 - far_away), 0};
+    vkCmdPushConstants(list, pillars.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
+    vkCmdDraw(list, 6, 1, 0, 0);
+  }
+  vkCmdEndRenderPass(list);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   uint32_t width = 1280, height = 720;
   double seconds = 0, fps = 0;
+  int target_count = 0;
   for (int i = 1; i < argc; ++i) {
     if (std::wcscmp(argv[i], L"--size") == 0 && i + 1 < argc) swscanf_s(argv[++i], L"%ux%u", &width, &height);
     else if (std::wcscmp(argv[i], L"--seconds") == 0 && i + 1 < argc) seconds = _wtof(argv[++i]);
+    else if (std::wcscmp(argv[i], L"--targets") == 0 && i + 1 < argc) target_count = _wtoi(argv[++i]);
     else if (std::wcscmp(argv[i], L"--fps") == 0 && i + 1 < argc) fps = _wtof(argv[++i]);
   }
   // The frame cap: a high resolution timer to just before each frame's time, then a short spin.
@@ -412,6 +594,8 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   Swapchain chain = MakeSwapchain(vk, VK_NULL_HANDLE);
+  const Pillars pillars = target_count > 0 ? MakePillars(vk) : Pillars{};
+  std::vector<Target> targets;
   LARGE_INTEGER frequency, start, last_title;
   QueryPerformanceFrequency(&frequency);
   QueryPerformanceCounter(&start);
@@ -439,11 +623,14 @@ int wmain(int argc, wchar_t** argv) {
       Swapchain old = chain;
       chain = MakeSwapchain(vk, old.swapchain);
       DropSwapchain(vk, old);
+      DropTargets(vk, targets);
       if (chain.swapchain == VK_NULL_HANDLE) {
         Sleep(16);
         continue;
       }
     }
+
+    while (targets.size() < static_cast<size_t>(target_count)) targets.push_back(MakeTarget(vk, pillars, chain.extent));
 
     const uint32_t f = frame % FRAMES;
     CHECK(vkWaitForFences(vk.device, 1, &in_flight[f], VK_TRUE, UINT64_MAX));
@@ -470,7 +657,9 @@ int wmain(int argc, wchar_t** argv) {
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     CHECK(vkBeginCommandBuffer(list, &begin));
-    const VkImage target = chain.images[index];
+    // With --targets the picture is drawn in one of them first, and copied to the window's image at the end.
+    const Target* const drawn = targets.empty() ? nullptr : &targets[frame % targets.size()];
+    const VkImage target = drawn != nullptr ? drawn->color.image : chain.images[index];
     Barrier(list, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (w < chain.extent.width || h < chain.extent.height) {
       const VkClearColorValue black = {};
@@ -493,7 +682,18 @@ int wmain(int argc, wchar_t** argv) {
       copy.extent = {SPRITE, SPRITE, 1};
       vkCmdCopyImage(list, sprite.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     }
-    Barrier(list, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    if (drawn != nullptr) {
+      Barrier(list, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+      DrawPillars(list, pillars, *drawn, motion_time);
+      Barrier(list, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT);
+      Barrier(list, chain.images[index], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+      copy.srcOffset = copy.dstOffset = {0, 0, 0};
+      copy.extent = {chain.extent.width, chain.extent.height, 1};
+      vkCmdCopyImage(list, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, chain.images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
+    Barrier(list, chain.images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
     CHECK(vkEndCommandBuffer(list));
 
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -547,6 +747,10 @@ int wmain(int argc, wchar_t** argv) {
 
   vkDeviceWaitIdle(vk.device);
   std::printf("vk_scene: %u frames\n", frame);
+  DropTargets(vk, targets);
+  vkDestroyPipeline(vk.device, pillars.pipeline, nullptr);
+  vkDestroyPipelineLayout(vk.device, pillars.layout, nullptr);
+  vkDestroyRenderPass(vk.device, pillars.pass, nullptr);
   DropSwapchain(vk, chain);
   for (uint32_t i = 0; i < FRAMES; ++i) {
     vkDestroySemaphore(vk.device, acquired[i], nullptr);

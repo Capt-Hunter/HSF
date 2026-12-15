@@ -28,7 +28,7 @@ add_library(hsf_minhook STATIC "${HSF_MINHOOK}/src/buffer.c" "${HSF_MINHOOK}/src
 target_include_directories(hsf_minhook SYSTEM PUBLIC "${HSF_MINHOOK}/include")
 target_compile_options(hsf_minhook PRIVATE /W0)
 
-add_library(hsf_addon SHARED src/hsf_addon.cpp src/ui.cpp src/dlssg_remote.cpp src/dx9_bridge.cpp src/gpu_fence9.cpp src/vk_bridge.cpp src/vk_hook.cpp src/score.cpp src/depth.cpp src/hud.cpp src/dxgi_guard.cpp src/safe_try.cpp src/hsf_log.cpp)
+add_library(hsf_addon SHARED src/hsf_addon.cpp src/ui.cpp src/dlssg_remote.cpp src/dx9_bridge.cpp src/gpu_fence9.cpp src/vk_bridge.cpp src/vk_hook.cpp src/gl_bridge.cpp src/score.cpp src/depth.cpp src/hud.cpp src/dxgi_guard.cpp src/safe_try.cpp src/hsf_log.cpp)
 target_include_directories(hsf_addon SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include")
 target_link_libraries(hsf_addon PRIVATE hsf_minhook)
 # DLSS-G for D3D11 and DX9 games runs in hsf-dlssg-helper64.exe; the add-on hands it frames on the game's (or the DX9 bridge's) Direct3D 11 device.
@@ -158,6 +158,14 @@ endif()
 # Offline test of the DX9 bridge GPU route and its GPU fences on a D3D9Ex device of its own (build\<arch>\dx9_bridge_test.exe).
 add_executable(dx9_bridge_test tests/dx9_bridge_test.cpp src/dx9_bridge.cpp src/gpu_fence9.cpp)
 target_link_libraries(dx9_bridge_test PRIVATE hsf_minhook d3d9 d3d11 dxgi)
+# Offline test of the OpenGL bridge on an OpenGL window of its own (build\<arch>\gl_bridge_test.exe).
+add_executable(gl_bridge_test tests/gl_bridge_test.cpp src/gl_bridge.cpp src/vk_bridge.cpp src/vk_hook.cpp)
+target_include_directories(gl_bridge_test SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include" "${CMAKE_SOURCE_DIR}/third_party/reshade/include")
+target_link_libraries(gl_bridge_test PRIVATE hsf_minhook opengl32 gdi32 d3d11 dxgi)
+# A small OpenGL program for bringing up the OpenGL route without a game (build\<arch>\gl_scene.exe). Run by hand, not part of the suite.
+add_executable(gl_scene tests/gl_scene.cpp)
+target_link_libraries(gl_scene PRIVATE opengl32 gdi32)
+target_link_options(gl_scene PRIVATE "/ENTRY:wmainCRTStartup")
 # Offline test of the camera work, no game or GPU needed (build\<arch>\camera_test.exe).
 add_executable(camera_test tests/camera_test.cpp)
 # Offline test of what the add-on tells HSF Monitor, no game or GPU needed (build\<arch>\monitor_link_test.exe). With "feed" it plays a made-up game.

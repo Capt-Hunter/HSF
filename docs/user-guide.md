@@ -22,11 +22,11 @@ HSF then sends the motion through its own clean-up (the compose pass), which use
 | ReShade 6.8 with add-on support | The "with full add-on support" build. DirectX 9 needs ReShade 6.5 or newer. ReShade 6.8.0 is what everything was tested with. |
 | HSF files | `hsf.addon64` or `hsf.addon32`, the `HSF_streamline` folder, `HSF.fx`. |
 | A flow source (only when the game gives no DLSS data) | **iMMERSE LaunchPad** by Marty (`MartysMods_LAUNCHPAD.fx` plus its `MartysMods` folder and textures), or **LumeniteFX Kernel** (`lumenite_Kernel.fx` **with its `include` folder**). You download these yourself. HSF never ships them. |
-| Windowed or borderless window | Needed on DirectX 9, DirectX 11 and Vulkan, where DLSS-G shows on a window of HSF's own over the game. HSF turns exclusive fullscreen into borderless on DirectX 9 by itself. |
+| Windowed or borderless window | Needed on DirectX 9, DirectX 11, Vulkan and OpenGL, where DLSS-G shows on a window of HSF's own over the game. HSF turns exclusive fullscreen into borderless on DirectX 9 by itself. |
 
 HDR works. A game in HDR10 (its own HDR, or a RenoDX mod set to HDR10) stays HDR10 through DLSS-G. A game that outputs FP16 (scRGB), RenoDX on scRGB included, is turned into HDR10 while Windows HDR is on (SDR otherwise), on every API. DLSS-G itself takes no FP16 frames, so without this a DirectX 12 scRGB game showed real frames only. Nothing needs setting.
 
-Not supported in version 1: OpenGL, and any game with online anti-cheat. Never use HSF in an online anti-cheat game, as you risk your account.
+OpenGL is EXPERIMENTAL. Not supported: any game with online anti-cheat. Never use HSF in an online anti-cheat game, as you risk your account.
 
 ## 3. Which route your game takes
 
@@ -39,6 +39,7 @@ HSF picks a route by itself. Knowing which one you are on helps when something g
 | DirectX 11, 32-bit or 64-bit | **Helper route** | Flow and depth | `hsf-dlssg-helper64.exe`, on a child window over the game |
 | DirectX 9, 32-bit or 64-bit | **DX9 bridge**, then the helper route | Flow and depth | `hsf-dlssg-helper64.exe` |
 | Vulkan (games and emulators such as RPCS3) | **Vulkan bridge**, then the helper route | The game's DLSS data when a mod runs DLSS, else flow and depth | `hsf-dlssg-helper64.exe`, on a click-through window over the game |
+| OpenGL, 32-bit or 64-bit (EXPERIMENTAL) | **OpenGL bridge**, then the helper route | Flow and depth | `hsf-dlssg-helper64.exe`, on a click-through window over the game |
 
 The first time a DirectX 12 game runs with HSF, HSF writes the route into `HSF.ini` and the menu says **D3D12: HSF HAS SET UP ITS D3D12 ROUTE. RESTART THE GAME ONCE**. Restart the game. A DirectX 12 route must start before the game makes its device, so it cannot start in the same run.
 
@@ -52,7 +53,7 @@ To install by hand, download the latest `HSF-<version>.zip` from the [releases p
 
 ### 4.1 Every game
 
-1. Install ReShade 6.8 with add-on support into `<game>`. Pick the game's API: DirectX 9 (`d3d9.dll`), DirectX 10/11/12 (`dxgi.dll`), or Vulkan (ReShade's Vulkan layer; `ReShade.ini` sits in `<game>`). In a Vulkan game, leave no `dxgi.dll` copy of ReShade in `<game>`: it keeps the Vulkan layer out.
+1. Install ReShade 6.8 with add-on support into `<game>`. Pick the game's API: DirectX 9 (`d3d9.dll`), DirectX 10/11/12 (`dxgi.dll`), OpenGL (`opengl32.dll`), or Vulkan (ReShade's Vulkan layer; `ReShade.ini` sits in `<game>`). In a Vulkan game, leave no `dxgi.dll` copy of ReShade in `<game>`: it keeps the Vulkan layer out.
 2. Copy `hsf.addon64` (64-bit game) or `hsf.addon32` (32-bit game) into `<game>`, next to ReShade's DLL.
 3. Copy the `HSF_streamline` folder into `<game>`. It holds Streamline 2.14 (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll` and the rest), `hsf-dlssg-helper64.exe` and `hsf-monitor.exe`. 32-bit games need it too: Streamline has no 32-bit build, so the 64-bit helper runs DLSS-G for them.
 4. Copy `HSF.fx` into `<game>\reshade-shaders\Shaders`. It asks LaunchPad for its flow and hands HSF the depth buffer ReShade picked.

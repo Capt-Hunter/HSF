@@ -108,6 +108,13 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `vk_extend.h` | What the bridge adds to the game's device request (external memory and semaphores, timeline semaphores), shared by the hook and the layer. |
 | `vk_layer.cpp`, `hsf_vk_layer64.json` | `VK_LAYER_HSF_bridge` (`hsf_vk_layer64.dll`, 64-bit only): the same additions from a Vulkan layer, the fallback for a game the hook misses. Not shipped in releases. |
 
+### OpenGL
+
+| File | What it holds |
+|---|---|
+| `gl_bridge.h`, `gl_bridge.cpp` | The OpenGL bridge: HSF's D3D11 device for OpenGL games, shared textures and the shared fence imported into the game's context, the copies at present (turned over, samples averaged), the safety net. |
+| `game_bridge.h` | Picks the Vulkan or the OpenGL bridge for the route the two share in `hsf_addon.cpp`. |
+
 ### Other
 
 | File | What it holds |
@@ -157,6 +164,9 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | `xmx_programs_test.cpp` | makes XeMFG's 54 programs from the `libxess_fg.dll` given on the command line, or finds them in a mod file (none of these is in the repo; `test.ps1` leaves it out) |
 | `mfg_unlock_test.cpp` | the built-in MFG unlock on every DLSS-G file on the PC, mapped without running it; the driver compiles the rewritten program for an RTX 40 |
 | `vk_scene.cpp` | a small Vulkan program for bringing up the Vulkan route without a game (run by hand, not in the suite) |
+| `vk_scene_shaders.h` | its two shaders for `--targets`, compiled, with their source |
+| `gl_bridge_test.cpp` | the OpenGL bridge on a window of its own, plain and multisampled: every frame read back on D3D11 (right frame, right way up, flow, depth), the game's state, a new size, lost signals |
+| `gl_scene.cpp` | a small OpenGL program for bringing up the OpenGL route without a game (run by hand, not in the suite) |
 
 ## `HSF/tools`
 

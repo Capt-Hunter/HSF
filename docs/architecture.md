@@ -32,6 +32,7 @@ DLSS-G only runs on Direct3D 12, only on a real window's swap chain, and only in
 - **D3D11**: the helper route.
 - **DX9**: the DX9 bridge, then the helper route.
 - **Vulkan**: the Vulkan bridge, then the helper route.
+- **OpenGL** (EXPERIMENTAL): the OpenGL bridge, then the helper route.
 
 Both D3D12 routes must start in `DllMain`, before the game makes its device. So on the first D3D12 present with neither route set, `PickD3d12Route` (in `hsf_addon.cpp`) writes the right key to `HSF.ini` and asks for one restart. A key set to 0 by hand is respected. A route is picked only once D3D12 has shown more frames than D3D11 (at least 300), so a launcher or a D3D11 game that makes a D3D12 device on the side is left alone. `LeaveAutoD3d12Route` takes out an HSF-written route when a run is mostly D3D11 (FF7R runs either way). A game Streamline that is loaded but never started gets HSF's own Streamline instead (bring-in).
 
@@ -190,7 +191,20 @@ Like DX9, a Vulkan game gets a D3D11 device of HSF's own on the same GPU, picked
 - **The game's DLSS**: a mod that runs DLSS on a Vulkan game (Uplift in the Kyty emulator) hands NGX's Vulkan calls the game's vectors and depth. `ngx_vk.cpp` hooks those calls, always calls through, and copies the vectors and depth on the same command buffer into images of HSF's own. The bridge takes them to the helper in place of the flow while MOTION is not FLOW. From the first such frame, the motion goes over at the back buffer's size whatever its source, so the two can take turns.
 - **Fallback layer**: `vk_layer.cpp` (`VK_LAYER_HSF_bridge`) does the same as the hook from outside, for a game whose device the hook misses. It needs no registry entry: it is turned on per run through `VK_ADD_LAYER_PATH`.
 
-### 4.5 HDR (`hdr_out.cpp`, `dlssg_core.cpp`)
+### 4.5 The OpenGL bridge (`gl_bridge.cpp`, `game_bridge.h`)
+
+EXPERIMENTAL. The Vulkan bridge's plan with OpenGL on the game's side. In `hsf_addon.cpp` the two share one route (`VkFrame`, `OnVkPresent`), and `game_bridge.h` picks the bridge by the game's device.
+
+- **Shared textures**: HSF's D3D11 device, on the GPU with the context's LUID, makes three sets of shared textures and the game's context imports them (`GL_EXT_memory_object_win32`). Nothing has to be hooked: the extensions are there in every context, legacy ones too.
+- **Same frame on the GPU**: a shared D3D11 fence is imported as a semaphore (`GL_EXT_semaphore_win32`). The game's context signals it behind the copies and flushes, and D3D11 waits on the GPU. Without shared fences the game thread waits for its copies, up to 16 ms.
+- **Which way up**: the window's own buffer has its bottom row first, so its copy is turned over. A multisampled window takes two copies, because one blit can average the samples or turn the picture over, not both. ReShade's textures (flow, depth, the picture before the overlays) already have their top row first.
+- **Whose functions**: every OpenGL function comes from the system's `opengl32.dll`. The one in the game's folder is ReShade, and calls through it would reach other add-ons as the game's.
+- **The game's state**: the scissor test, sRGB writes and the window's read buffer are put back after each copy. The rest goes through direct state access and touches no binding.
+- **Contexts**: a game makes and drops contexts before the one it plays on, and ReShade unloads HSF with each. The bridge starts at the first frame, not at the device, and its OpenGL objects are deleted only while the context that made them is current.
+- **Safety net**: D3D11 waiting 2 s on a signal that does not come gets it from a second, short-lived D3D11 device. After three times the bridge takes no more frames.
+- **No DLSS data**: NGX has no OpenGL calls, so motion is always flow (or NVIDIA Optical Flow).
+
+### 4.6 HDR (`hdr_out.cpp`, `dlssg_core.cpp`)
 
 All HDR code follows RenoDX (MIT): its colour maths, its HDR display check and its colour space mapping.
 
