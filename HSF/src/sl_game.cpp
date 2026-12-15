@@ -456,6 +456,27 @@ std::atomic<ULONGLONG> g_last_game_vectors{0};
 std::atomic<uint32_t> g_game_vectors_streak{0};
 // When the game last sent its own slSetConstants. With its DLSS off a game may send none at all (PBZ, Unreal), and DLSS-G has no frame without them: optical motion then sends HSF's own.
 std::atomic<ULONGLONG> g_last_game_constants{0};
+// The lens of the game's last sound constants: its projection stays right when the game stops sending them (its own frame generation switched off), unlike its camera,
+// which moves on. For SendOwnConstants. Under g_lock.
+struct Lens {
+  bool known = false;
+  sl::float4x4 view_to_clip{}, clip_to_view{};
+  float near_plane = 0, far_plane = 0, fov = 0, aspect = 0;
+} g_lens;
+bool LensSound(const sl::Constants& c) {
+  float to_clip[4][4], to_view[4][4];
+  std::memcpy(to_clip, &c.cameraViewToClip, sizeof(to_clip));
+  std::memcpy(to_view, &c.clipToCameraView, sizeof(to_view));
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) {
+      if (!std::isfinite(to_clip[i][j]) || !std::isfinite(to_view[i][j])) return false;
+      float sum = 0;
+      for (int k = 0; k < 4; ++k) sum += to_clip[i][k] * to_view[k][j];
+      if (!(std::fabs(sum - (i == j ? 1.f : 0.f)) < 0.01f)) return false;  // the two must be each other's inverse
+    }
+  return std::fabs(to_clip[2][3]) > 0.5f && std::fabs(to_clip[3][3]) < 0.01f &&  // a perspective picture, and no identity
+         std::isfinite(c.cameraNear) && std::isfinite(c.cameraFar) && std::isfinite(c.cameraFOV) && c.cameraFOV > 0.f && c.cameraAspectRatio > 0.1f && c.cameraAspectRatio < 10.f;
+}
 // The game's own slDLSSGSetOptions asks for frame generation. While it does not, the game's Reflex frame limit is meant for its real frames.
 std::atomic<bool> g_game_fg_on{false};
 std::atomic<bool> g_game_dlss_on{false};  // the game's last slDLSSSetOptions had DLSS super resolution on (any mode but off)
@@ -737,6 +758,7 @@ sl::Result HookConstants(const sl::Constants& values, const sl::FrameToken& fram
       if (fixed.structType == sl::Constants::s_structType) {
         g_mvec_scale_x.store(fixed.mvecScale.x, std::memory_order_relaxed);
         g_mvec_scale_y.store(fixed.mvecScale.y, std::memory_order_relaxed);
+        if (LensSound(fixed)) g_lens = {true, fixed.cameraViewToClip, fixed.clipToCameraView, fixed.cameraNear, fixed.cameraFar, fixed.cameraFOV, fixed.cameraAspectRatio};
         const bool cut = CheckCut(fixed, token, SafeViewport(&viewport));
         const bool rebuilt = RebuildCamera(fixed, token, SafeViewport(&viewport));
         use_fixed = cut || rebuilt;
@@ -1779,6 +1801,7 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_game_vectors_streak.store(0);
   g_last_frame.store(nullptr);
   g_last_game_constants.store(0);
+  g_lens = Lens{};
   g_game_fg_on.store(false);
   g_game_dlss_on.store(false);
   for (TokenAsked& t : g_tokens_asked) t = {};
@@ -2360,6 +2383,19 @@ void SendOwnConstants(const uint32_t extent[4], const float scale[2], bool dilat
   c.cameraFar = 100.f;
   c.cameraFOV = 1.f;
   c.cameraAspectRatio = extent[3] != 0 ? static_cast<float>(extent[2]) / static_cast<float>(extent[3]) : 1.f;
+  bool lens = false;
+  {
+    Lock lock;
+    if (g_lens.known && std::fabs(g_lens.aspect - c.cameraAspectRatio) < 0.05f * c.cameraAspectRatio) {
+      lens = true;
+      c.cameraViewToClip = g_lens.view_to_clip;
+      c.clipToCameraView = g_lens.clip_to_view;
+      c.cameraNear = g_lens.near_plane;
+      c.cameraFar = g_lens.far_plane;
+      c.cameraFOV = g_lens.fov;
+      c.cameraAspectRatio = g_lens.aspect;
+    }
+  }
   c.depthInverted = depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
   c.cameraMotionIncluded = sl::Boolean::eTrue;
   c.motionVectors3D = sl::Boolean::eFalse;
@@ -2373,7 +2409,7 @@ void SendOwnConstants(const uint32_t extent[4], const float scale[2], bool dilat
   static std::atomic<uint32_t> s_lines{0};
   if ((reset || result != sl::Result::eOk) && s_lines.fetch_add(1, std::memory_order_relaxed) < 20) {
     Lock lock;
-    Line("the game sends no constants: HSF sends its own for frame %u, viewport %u%s: result %d", SafeToken(frame), static_cast<uint32_t>(viewport), reset ? " (reset)" : "", static_cast<int>(result));
+    Line("the game sends no constants: HSF sends its own for frame %u, viewport %u%s, %s: result %d", SafeToken(frame), static_cast<uint32_t>(viewport), reset ? " (reset)" : "", lens ? "with the lens the game sent last" : "with no camera", static_cast<int>(result));
   }
 }
 }  // namespace
