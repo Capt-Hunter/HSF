@@ -1093,12 +1093,63 @@ void WriteNumber(const wchar_t* key, int value) { WritePrivateProfileStringW(L"M
 RECT g_window_rect{};  // the window's own place, kept while it is full screen
 RECT g_live_rect{};    // the same for the live numbers, kept while the pages have a larger window
 bool g_grew = false;   // they do
+RECT g_grown_rect{};   // the larger one, as it was made
 
-void SavePlace(HWND window) {
+// The display the player put the window on. When it goes (a TV that is turned off), Windows moves the window to another one; HSF Monitor goes back when it returns.
+// Known by the display's own device path, as \\.\DISPLAY2 can be another display after a reconnect.
+std::wstring g_home;
+RECT g_home_rect{};     // the window's own small place there
+bool g_away = false;    // it is off: the window waits on another display
+bool g_placing = false; // HSF Monitor moves the window itself: Windows' proposal for another scale is not for it
+
+std::wstring DisplayName(HMONITOR monitor) {
+  MONITORINFOEXW info{};
+  info.cbSize = sizeof(info);
+  if (monitor == nullptr || !GetMonitorInfoW(monitor, &info)) return {};
+  DISPLAY_DEVICEW device{sizeof(device)};
+  if (EnumDisplayDevicesW(info.szDevice, 0, &device, EDD_GET_DEVICE_INTERFACE_NAME) && device.DeviceID[0] != L'\0') return device.DeviceID;
+  return info.szDevice;
+}
+
+HMONITOR FindDisplay(const std::wstring& name) {
+  struct Search {
+    const std::wstring& name;
+    HMONITOR found = nullptr;
+  } search{name};
+  if (name.empty()) return nullptr;
+  EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM out) -> BOOL {
+    Search& s = *reinterpret_cast<Search*>(out);
+    if (DisplayName(monitor) == s.name) s.found = monitor;
+    return s.found == nullptr;
+  }, reinterpret_cast<LPARAM>(&search));
+  return search.found;
+}
+
+// `at` moved, and made smaller if it must be, so that it is on `monitor`. As it is when it already is.
+RECT MoveOnto(HMONITOR monitor, const RECT& at) {
+  MONITORINFO info{sizeof(info)};
+  if (MonitorFromRect(&at, MONITOR_DEFAULTTONULL) == monitor || !GetMonitorInfoW(monitor, &info)) return at;
+  const RECT& work = info.rcWork;
+  const LONG width = std::min(at.right - at.left, work.right - work.left), height = std::min(at.bottom - at.top, work.bottom - work.top);
+  const LONG x = std::clamp(at.left, work.left, work.right - width), y = std::clamp(at.top, work.top, work.bottom - height);
+  return {x, y, x + width, y + height};
+}
+
+// `picked`: the player moved the window, so where it is now is its display. Anything else, while its own display is off, keeps that one.
+void SavePlace(HWND window, bool picked = false) {
   RECT at{};
   if (IsIconic(window) || !GetWindowRect(window, &at)) return;
   if (g_full) at = g_window_rect;
   if (g_grew) at = g_live_rect;
+  if (g_away && !picked) {
+    at = g_home_rect;
+  } else {
+    const std::wstring name = DisplayName(g_full ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : MonitorFromRect(&at, MONITOR_DEFAULTTONEAREST));
+    if (!name.empty()) g_home = name;
+    g_home_rect = at;
+    g_away = false;
+  }
+  WritePrivateProfileStringW(L"Monitor", L"Display", g_home.c_str(), g_ini);
   WriteNumber(L"X", at.left);
   WriteNumber(L"Y", at.top);
   WriteNumber(L"Width", at.right - at.left);
@@ -1152,6 +1203,12 @@ void SetFull(HWND window, bool full) {
   Refresh(window);
 }
 
+void PlaceWindow(HWND window, const RECT& to) {
+  g_placing = true;
+  SetWindowPos(window, nullptr, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
+  g_placing = false;
+}
+
 // The pages need a larger window than the small one the numbers fit in. It grows from its top right corner and keeps its scale, so the header's buttons
 // stay under the mouse, inside its monitor; after the pages it gets its place back.
 RECT PagesPlace(HWND window, const RECT& live) {
@@ -1170,24 +1227,46 @@ RECT PagesPlace(HWND window, const RECT& live) {
 // After a page was opened, or the last one closed.
 void PagesChanged(HWND window, bool before) {
   if (before == Paged()) return Refresh(window);
-  static RECT s_grown{};
   g_hover = {};
   SlideControls(window, false);
   if (!g_full) GetWindowRect(window, &g_window_rect);
   if (Paged()) {
     g_live_rect = g_window_rect;
-    g_window_rect = s_grown = PagesPlace(window, g_live_rect);
+    g_window_rect = g_grown_rect = PagesPlace(window, g_live_rect);
     g_grew = std::memcmp(&g_window_rect, &g_live_rect, sizeof(RECT)) != 0;
   } else {
     if (g_grew) {
       // Moved meanwhile: the small one goes along.
-      OffsetRect(&g_live_rect, g_window_rect.right - s_grown.right, g_window_rect.top - s_grown.top);
+      OffsetRect(&g_live_rect, g_window_rect.right - g_grown_rect.right, g_window_rect.top - g_grown_rect.top);
       g_window_rect = g_live_rect;
     }
     g_grew = false;
   }
   const RECT& to = g_window_rect;
   if (!g_full) SetWindowPos(window, nullptr, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
+  Refresh(window);
+}
+
+// A display went, came or changed: back to the window's own display when that is there, else a place on one that is.
+void FollowDisplays(HWND window) {
+  if (IsIconic(window) || g_home.empty()) return;
+  const HMONITOR home = FindDisplay(g_home), now = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+  if (home == nullptr || g_away || now != home) {
+    const HMONITOR to = home != nullptr ? home : now;
+    const bool lost = home == nullptr && !g_away;
+    g_away = home == nullptr;
+    if (home != nullptr || lost) {
+      // From its own display's place each time, also the one it has while it is full screen.
+      const RECT live = MoveOnto(to, g_home_rect);
+      g_window_rect = live;
+      if (g_grew) {
+        g_live_rect = live;
+        g_window_rect = g_grown_rect = PagesPlace(window, live);
+      }
+      if (!g_full) PlaceWindow(window, g_window_rect);
+    }
+  }
+  if (g_full) PlaceWindow(window, FullPlace(home != nullptr ? home : MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)));
   Refresh(window);
 }
 
@@ -1270,7 +1349,7 @@ bool RecordingChanged() {
   return changed;
 }
 
-constexpr UINT_PTR TICK_TIMER = 1, SLIDE_TIMER = 2;
+constexpr UINT_PTR TICK_TIMER = 1, SLIDE_TIMER = 2, DISPLAY_TIMER = 3;
 constexpr ULONGLONG AWAKE_MS = 2500;
 ULONGLONG g_mouse_at = 0;     // when the mouse last moved over the window
 bool g_mouse_over = false;
@@ -1409,6 +1488,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         Refresh(window);
         return 0;
       }
+      if (wparam == DISPLAY_TIMER) {
+        if (g_drag != 0) return 0;  // after the drag
+        KillTimer(window, DISPLAY_TIMER);
+        FollowDisplays(window);
+        return 0;
+      }
       bool all = hsf::pc::Get(&g_pc);
       if (all) CloseMinutePart();
       // A mouse that lies still over a full screen goes to sleep, with the buttons.
@@ -1485,7 +1570,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       if (g_cap_drag >= 0) DragCap(window, x, true);
       g_pressed = {};
       ReleaseCapture();  // ends the drag too, below
-      if (moved) SavePlace(window);
+      if (moved) {
+        RECT now{};
+        GetWindowRect(window, &now);
+        SavePlace(window, std::memcmp(&now, &g_drag_rect, sizeof(RECT)) != 0);  // a click alone moves nothing
+      }
       if (pressed.act != Act::none && pressed.act != Act::cap && !page_drag && pressed.Same(released)) Clicked(window, pressed);
       return 0;
     }
@@ -1536,19 +1625,27 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_DPICHANGED: {
       // On a monitor with another scale: the same size to the eye. Not in the middle of a drag, which keeps its own rectangle.
       const RECT* const to = reinterpret_cast<const RECT*>(lparam);
-      if (g_drag == 0 && !g_full) SetWindowPos(window, nullptr, to->left, to->top, to->right - to->left, to->bottom - to->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      if (g_drag == 0 && !g_full && !g_placing) SetWindowPos(window, nullptr, to->left, to->top, to->right - to->left, to->bottom - to->top, SWP_NOZORDER | SWP_NOACTIVATE);
       Refresh(window);
       return 0;
     }
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
-      // The monitor under a full screen changed its size, or is gone, or its taskbar moved.
-      if (g_full && (message == WM_DISPLAYCHANGE || wparam == SPI_SETWORKAREA)) {
-        const RECT to = FullPlace(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
-        SetWindowPos(window, nullptr, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        Refresh(window);
+      // A display changed its size, went or came back, or a taskbar moved. Windows may still be moving windows about: once more when it is done.
+      if (message == WM_DISPLAYCHANGE) {
+        if (g_drag == 0) FollowDisplays(window);
+        SetTimer(window, DISPLAY_TIMER, 1500, nullptr);
+      } else if (wparam == SPI_SETWORKAREA && g_full) {
+        FollowDisplays(window);
       }
       return 0;
+    case WM_SIZE: {
+      // Displays can have changed while the window was minimised.
+      static bool s_minimised = false;
+      if (s_minimised && wparam != SIZE_MINIMIZED) SetTimer(window, DISPLAY_TIMER, 200, nullptr);
+      s_minimised = wparam == SIZE_MINIMIZED;
+      return 0;
+    }
     case WM_ERASEBKGND:
       return 1;
     case WM_PRINTCLIENT:
@@ -1606,6 +1703,12 @@ RECT StartPlace() {
   if (width <= 0) return FirstPlace();
   const int x = ReadNumber(L"X", 0), y = ReadNumber(L"Y", 0);
   const RECT saved{x, y, x + std::clamp(width, 200, 8000), y + (height > 0 ? std::clamp(height, 150, 8000) : NaturalHeight(width))};
+  wchar_t name[160] = L"";
+  GetPrivateProfileStringW(L"Monitor", L"Display", L"", name, 160, g_ini);
+  g_home = name;
+  g_home_rect = saved;
+  if (const HMONITOR home = FindDisplay(g_home)) return MoveOnto(home, saved);
+  g_away = !g_home.empty();
   // Its monitor may be gone since.
   return MonitorFromRect(&saved, MONITOR_DEFAULTTONULL) != nullptr ? saved : FirstPlace();
 }
@@ -1697,6 +1800,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   Refresh(window);
   ShowWindow(window, SW_SHOWNOACTIVATE);
   if (was_full) SetFull(window, true);
+  else SavePlace(window);
   SetTimer(window, TICK_TIMER, 50, nullptr);
   // For a game that has the mouse. Not when another program has these keys already.
   if (ReadNumber(L"RecordKey", 1) != 0) RegisterHotKey(window, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9);
