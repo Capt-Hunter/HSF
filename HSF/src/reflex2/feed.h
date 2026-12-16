@@ -67,5 +67,7 @@ uint64_t game_frame();
 // The index of the frame being presented (its PRESENT_START marker, the same number as its Streamline frame token). Frame generation can distribute presents
 // across several worker threads.
 bool present_frame(uint32_t& index, bool frame_generation);
+// Streamline itself told which frame the picture being presented on this thread belongs to (the game's marker can be a picture early).
+bool picture_named();
 
 }  // namespace hsf::reflex2::hooks

@@ -22,6 +22,9 @@
 // --sway: with --turn, the camera turns for a second, rests, turns back, rests, and then flicks 35 degrees to the side in 40 ms and back, over and over.
 // --hand: with --turn, the camera swings about as unevenly as a hand moves it. --late N: the camera answers the made-up mouse N ms late (with --sway or --hand).
 // A made-up mouse (in the block HSF's mouse reader writes) does the same, so the real one does not count.
+// --world: with --turn, a world in place of the columns: a patterned floor and sky, posts, and a character in the middle that the camera turns around, with depth, motion and the
+//   camera's position to match (for the rim around a character and the screen's edges).
+// --no-depth-tag: Streamline gets no depth, as in AC Shadows.
 // --no-fg: Streamline runs, DLSS-G stays off.
 // tests\shown_addon.cpp saves what then reaches the screen.
 // Once a second it logs what DLSS-G says. Exit code 0 when it ran to the end, 3 when it could not start.
@@ -95,6 +98,8 @@ struct Options {
   float turn = 0.0f;  // degrees a second
   bool sway = false;
   bool hand = false;
+  bool world = false;
+  bool no_depth_tag = false;
   double late = 0.0;
   bool no_fg = false;
   bool mirrored_depth = false;  // the depth texture has near at 1 while the projection sent has it at 0 (AC Shadows)
@@ -126,6 +131,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--merge-hud") o.draw_hud = o.layer_hud = o.merge_hud = true;
     else if (a == L"--sway") o.sway = true;
     else if (a == L"--hand") o.sway = o.hand = true;
+    else if (a == L"--world") o.world = true;
+    else if (a == L"--no-depth-tag") o.no_depth_tag = true;
     else if (a == L"--late" && i + 1 < argc) o.late = _wtof(argv[++i]);
     else if (a == L"--turn" && more) o.turn = static_cast<float>(_wtof(argv[++i]));
     else if (a == L"--no-fg") o.no_fg = true;
@@ -589,6 +596,62 @@ int wmain(int argc, wchar_t** argv) {
     if (FAILED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&hud_pipeline)))) return 3;
   }
 
+  // --world: every pixel's ray meets the floor, a post, the character or the sky. tests\world.py holds the same picture in Python: change both.
+  ComPtr<ID3D12RootSignature> world_root;
+  ComPtr<ID3D12PipelineState> world_pipeline;
+  if (o.world) {
+    const char HLSL[] =
+        "#define ROOT \"RootConstants(num32BitConstants=8,b0)\"\n"
+        "cbuffer C:register(b0){float2 size;float yaw;float before;float tan_y;float radius;float mirrored;float unused;};"
+        "static const float FLOOR=-1.6,HEAD=0.35,BODY=0.32,POST=0.18;"
+        "[RootSignature(ROOT)] float4 vs(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,0,1);}"
+        "float hash(float2 c){uint2 k=uint2(int2(floor(c))+10000);uint n=k.x*374761393u+k.y*668265263u;n=(n^(n>>13))*1274126177u;return float((n^(n>>16))&255u)/255.0;}"
+        "float3 paint(float2 c){return float3(hash(c),hash(c+37),hash(c+91))*0.8+0.1;}"
+        "float disc(float3 o,float3 d,float2 at,float r){float2 p=o.xz-at;float a=dot(d.xz,d.xz),b=dot(p,d.xz),c=dot(p,p)-r*r,h=b*b-a*c;if(h<0)return 1e9;float t=(-b-sqrt(h))/a;return t>0?t:1e9;}"
+        "struct O{float4 colour:SV_Target0;float2 motion:SV_Target1;float depth:SV_Depth;};"
+        "[RootSignature(ROOT)] O ps(float4 at:SV_Position){"
+        "float2 ndc=at.xy/size*float2(2,-2)+float2(-1,1);float aspect=size.x/size.y;"
+        "float3 f=float3(sin(yaw),0,cos(yaw)),r=float3(cos(yaw),0,-sin(yaw));"
+        "float3 eye=-f*radius,d=f+r*ndc.x*tan_y*aspect+float3(0,1,0)*ndc.y*tan_y;"
+        "float t=500;float3 c;bool own=false;"
+        "{float a=atan2(d.x,d.z)*57.29578,e=atan2(d.y,length(d.xz))*57.29578;c=paint(float2(a,e)/2.0+500)*float3(0.6,0.8,1);}"
+        "if(d.y<0){float k=(FLOOR-eye.y)/d.y;if(k<60){t=k;float3 h=eye+d*k;c=paint(h.xz/0.5)*float3(0.8,0.9,0.5);}}"
+        "for(int i=0;i<28;++i){float w=i*2.399963,q=4.6+0.4*i;float2 at2=float2(sin(w),cos(w))*q;float k=disc(eye,d,at2,POST);float y=eye.y+d.y*k;if(k<t&&y>FLOOR&&y<1.5){t=k;c=paint(float2(i,y/0.3)+200)*0.5+float3(0.4,0.2,0.1);}}"
+        "{float k=disc(eye,d,float2(0,0),BODY);float y=eye.y+d.y*k;if(k<t&&y<0.1){t=k;own=true;c=float3(0.95,0.15,0.1)*(frac(y/0.2)<0.5?1.0:0.6);}}"
+        "{float3 p=eye-float3(0,HEAD,0);float a=dot(d,d),b=dot(p,d),q=dot(p,p)-0.06,h=b*b-a*q;if(h>0){float k=(-b-sqrt(h))/a;if(k>0&&k<t){t=k;own=true;c=float3(1,0.8,0.6);}}}"
+        "O o;o.colour=float4(c,1);"
+        "float2 was=ndc;if(!own){float3 f0=float3(sin(before),0,cos(before)),r0=float3(cos(before),0,-sin(before));"
+        "float3 v=(t>=500?d*1e5:eye+d*t)+(t>=500?0:f0*radius);float z=dot(v,f0);was=z>0.01?float2(dot(v,r0)/(z*tan_y*aspect),v.y/(z*tan_y)):ndc;}"
+        "o.motion=(was-ndc)*float2(0.5,-0.5)*size;"
+        "float z=1000.0/(1000.0-0.1)*(1-0.1/t);o.depth=mirrored>0?1-z:z;return o;}";
+    ComPtr<ID3DBlob> vs, ps, errors;
+    if (FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_1", 0, 0, &vs, &errors)) ||
+        FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_1", 0, 0, &ps, &errors)) ||
+        FAILED(device->CreateRootSignature(0, vs->GetBufferPointer(), vs->GetBufferSize(), IID_PPV_ARGS(&world_root)))) {
+      Line("world shaders not made: %s", errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+      return 3;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
+    p.pRootSignature = world_root.Get();
+    p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    p.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    p.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    p.SampleMask = UINT_MAX;
+    p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    p.DepthStencilState.DepthEnable = TRUE;
+    p.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    p.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    p.NumRenderTargets = 2;
+    p.RTVFormats[0] = format;
+    p.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
+    p.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    p.SampleDesc.Count = 1;
+    if (FAILED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&world_pipeline)))) return 3;
+  }
+
   // --layer-hud: the finished picture, the HUD's layer and the draw that merges both into the back buffer.
   ComPtr<ID3D12Resource> picture, layer;
   ComPtr<ID3D12DescriptorHeap> merge_heap;
@@ -778,7 +841,23 @@ int wmain(int argc, wchar_t** argv) {
     // A turning camera: columns every 10 degrees around it, far away, each in one of six colours. Its time is this frame's, as a game's simulation has it.
     const float yaw = Yaw(o, t);
     const float vfov = 1.0f, focal = static_cast<float>(rh) * 0.5f / std::tan(vfov * 0.5f);
-    if (o.turn != 0.0f) {
+    static float yaw_before = yaw;
+    constexpr float ORBIT = 3.5f;
+    if (o.world) {
+      const float constants[8] = {static_cast<float>(rw), static_cast<float>(rh), yaw, yaw_before, std::tan(vfov * 0.5f), ORBIT, o.mirrored_depth ? 1.0f : 0.0f, 0.0f};
+      const D3D12_VIEWPORT view{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
+      const D3D12_RECT all{0, 0, static_cast<LONG>(rw), static_cast<LONG>(rh)};
+      const D3D12_CPU_DESCRIPTOR_HANDLE targets[2] = {rtv(BUFFERS), rtv(BUFFERS + 1)}, ds = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+      list->OMSetRenderTargets(2, targets, FALSE, &ds);
+      list->RSSetViewports(1, &view);
+      list->RSSetScissorRects(1, &all);
+      list->SetGraphicsRootSignature(world_root.Get());
+      list->SetPipelineState(world_pipeline.Get());
+      list->SetGraphicsRoot32BitConstants(0, 8, constants, 0);
+      list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      list->DrawInstanced(3, 1, 0, 0);
+      yaw_before = yaw;
+    } else if (o.turn != 0.0f) {
       const int first = static_cast<int>(std::floor(yaw / 0.1745329f));
       for (int k = first - 7; k <= first + 8; ++k) {
         const float angle = static_cast<float>(k) * 0.1745329f - yaw;
@@ -833,7 +912,7 @@ int wmain(int argc, wchar_t** argv) {
                                       sl::ResourceTag(&input_res, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent),
                                       sl::ResourceTag(&output_res, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent)};
       const uint32_t tag_count = o.draw_hud ? 2u : o.dlss == Options::Dlss::kSl ? 5u : 3u;
-      const sl::Result tagged = g_sl.tag(*token, viewport, tags, tag_count, reinterpret_cast<sl::CommandBuffer*>(list.Get()));
+      const sl::Result tagged = g_sl.tag(*token, viewport, o.no_depth_tag ? tags + 1 : tags, o.no_depth_tag ? tag_count - 1 : tag_count, reinterpret_cast<sl::CommandBuffer*>(list.Get()));
       if (count < 3) Line("slSetTagForFrame: %d", static_cast<int>(tagged));
       sl::Constants c{};
       Identity(c.cameraViewToClip);
@@ -855,6 +934,7 @@ int wmain(int argc, wchar_t** argv) {
       c.motionVectorsInvalidValue = 0.0f;
       if (o.turn != 0.0f) {
         const float n = c.cameraNear, fp = c.cameraFar, ys = 1.0f / std::tan(vfov * 0.5f), xs = ys / c.cameraAspectRatio;
+        if (o.world) c.cameraPos = {-ORBIT * std::sin(yaw), 0, -ORBIT * std::cos(yaw)};
         c.cameraRight = {std::cos(yaw), 0, -std::sin(yaw)};
         c.cameraFwd = {std::sin(yaw), 0, std::cos(yaw)};
         c.cameraViewToClip[0] = sl::float4(xs, 0, 0, 0);

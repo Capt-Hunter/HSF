@@ -9,7 +9,7 @@ namespace hsf::reflex2::shaders {
 
 #define R2W_CS_RS                                                                                          \
     "#define RS \"RootConstants(num32BitConstants=32, b0), DescriptorTable(SRV(t0, numDescriptors=4)), " \
-    "DescriptorTable(UAV(u0, numDescriptors=4))\"\n"
+    "DescriptorTable(UAV(u0, numDescriptors=4)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)\"\n"
 
 // The game's depth (any depth format DLSS accepts) -> R32_FLOAT, recorded right after DLSS. Copies the
 // DLSS depth subrect (base, size) to the top-left corner of the copy.
@@ -250,6 +250,125 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 tid : 
 }
 )hlsl";
 
+// Frame generation: every picture of a group is warped with one depth, that of the group's own game frame, but the pictures before it were drawn further back on the
+// camera's way. And what a turn uncovers (beside the character, at posts and at the screen's edge) is in that game frame in most cases, as it is further along the same turn.
+// Four stages with the same tables:
+// 0: both maps empty. 1: every pixel of the game frame goes to where the shown view (u0) and the drawn picture (u1) have it, the nearest one wins. The character and the HUD stay
+// where they are; in u0 they are 0, which nothing replaces. 2: the drawn picture's map becomes the warp's depth, its gaps take the farthest neighbour.
+// 3: after the warp, pixels that the drawn picture does not have, or has at a depth edge, come from the game frame. Alpha -1 marks them for the blit.
+constexpr const char* kCarry = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; uint stage; float near_far; row_major float4x4 m; };  // m: game frame to drawn picture, in stage 3 back
+Texture2D<float> depth : register(t0);      // stage 1: the game frame's. Stage 3: the drawn picture's
+Texture2D<float4> colour : register(t1);    // stage 1: the HUD's layer. Stage 3: the game frame without the HUD
+Texture2D<float> mask : register(t2);       // the character
+ByteAddressBuffer cameras : register(t3);   // Latewarp's matrix buffer: shown to drawn, drawn to shown
+RWTexture2D<uint> shown : register(u0);
+RWTexture2D<uint> drawn : register(u1);
+RWTexture2D<float> result : register(u2);
+RWTexture2D<float4> picture : register(u3);
+SamplerState nearest : register(s0);
+static const uint EMPTY = 0xFFFFFFFFu;
+float4x4 camera(uint at) { return float4x4(asfloat(cameras.Load4(at)), asfloat(cameras.Load4(at + 16)), asfloat(cameras.Load4(at + 32)), asfloat(cameras.Load4(at + 48))); }
+float4 clip(float2 at, float d) { return float4(at / size * float2(2, -2) + float2(-1, 1), d, 1); }
+float3 place(float4 c) { return float3((c.xy / c.w * float2(0.5, -0.5) + 0.5) * size, c.z / c.w); }  // pixels, depth
+float away(float d) { return 1.0 / max(1.0 - d * (1.0 - near_far), 1e-6); }                          // distance in near planes
+bool lands(float4 c, out float3 p)
+{
+    p = c.w > 1e-6 ? place(c) : float3(-1, -1, -1);
+    return all(p.xy >= 0) && all(p.xy < float2(size)) && p.z > 0 && p.z <= 1;
+}
+float seen(int2 p) { const uint v = shown[clamp(p, 0, int2(size) - 1)]; return v == EMPTY ? -1 : asfloat(v); }
+float between(float a, float b) { return a > 0 && b > 0 ? max(a, b) : -1; }
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(id.xy);
+    if (any(id.xy >= size)) return;
+    [branch] if (stage == 0) {
+        shown[p] = EMPTY;
+        drawn[p] = EMPTY;
+        return;
+    }
+    [branch] if (stage == 1) {
+        const float d = depth.Load(int3(p, 0));
+        const bool still = mask.Load(int3(p, 0)) > 0.5;
+        uint old;
+        if (still || colour.Load(int3(p, 0)).a > 0.001) InterlockedMin(shown[p], 0u, old);
+        if (still) {
+            InterlockedMin(drawn[p], asuint(d), old);
+            return;
+        }
+        const float4 c = mul(clip(p + 0.5, d), m);
+        float3 q;
+        if (lands(c, q)) InterlockedMin(drawn[uint2(q.xy)], asuint(q.z), old);
+        if (lands(mul(c, camera(64)), q)) InterlockedMin(shown[uint2(q.xy)], asuint(q.z), old);
+        return;
+    }
+    [branch] if (stage == 2) {
+        uint v = drawn[p];
+        [branch] if (v == EMPTY) {
+            static const int2 ways[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+            uint far_v = 0;
+            [loop] for (int k = 0; k < 4; ++k) {
+                [loop] for (int i = 1; i <= 96; ++i) {
+                    const int2 q = p + ways[k] * i;
+                    if (any(q < 0) || any(q >= int2(size))) break;
+                    const uint n = drawn[q];
+                    if (n != EMPTY) { far_v = max(far_v, n); break; }
+                }
+            }
+            v = far_v ? far_v : asuint(1.0);
+        }
+        result[p] = asfloat(v);
+        return;
+    }
+    float d = seen(p);
+    if (d < 0) d = between(seen(p - int2(1, 0)), seen(p + int2(1, 0)));
+    if (d < 0) d = between(seen(p - int2(0, 1)), seen(p + int2(0, 1)));
+    if (d <= 0) return;  // in neither picture, or it stays
+    const float4 c = mul(clip(p + 0.5, d), camera(0));
+    if (c.w <= 1e-6) return;
+    const float3 q = place(c);
+    bool missing = any(q.xy < 1.0) || any(q.xy > float2(size) - 1.0);
+    [branch] if (!missing) {
+        const float z = away(q.z);
+        const float near_z = z * 0.94, far_z = z * 1.06;
+        [unroll] for (int g = 0; g < 4; ++g) {  // the four pixels around each corner: 16 pixels in four reads
+            const int2 o = int2(g & 1, g >> 1) * 2 - 1;
+            const float4 n = depth.Gather(nearest, (q.xy + o) / size);
+            const float4 w = 1.0 / max(1.0 - n * (1.0 - near_far), 1e-6);
+            if (any(w < near_z) || any(w > far_z)) missing = true;
+        }
+        // The warp also speckles on both sides of a depth edge, as far as the far background moved there.
+        const float4 back = mul(clip(p + 0.5, 0.99999), camera(0));
+        const float2 moved = (back.w > 1e-6 ? place(back).xy : q.xy) - (p + 0.5);
+        [branch] if (!missing && dot(moved, moved) > 0.25) {
+            const int steps = clamp(int(length(moved) * 0.75), 2, 12);  // up to twice as far, a read every three pixels or so
+            [loop] for (int k = -steps; k <= steps && !missing; ++k) {
+                const float n = away(depth.Load(int3(clamp(int2(q.xy + moved * (k * 2.0 / steps)), 0, int2(size) - 1), 0)));
+                missing = n < near_z || n > far_z;
+            }
+        }
+    }
+    if (!missing) return;
+    const float4 e = mul(c, m);
+    if (e.w <= 1e-6) return;
+    const float2 f = place(e).xy - 0.5;
+    if (any(f < -0.5) || any(f > float2(size) - 0.5)) return;
+    const int2 i = int2(floor(f)), hi = int2(size) - 1;
+    const float2 s = f - i;
+    // Only from neighbours that are not the character.
+    float4 sum = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        const int2 o = int2(k & 1, k >> 1), n = clamp(i + o, 0, hi);
+        const float w = (o.x ? s.x : 1 - s.x) * (o.y ? s.y : 1 - s.y) * (mask.Load(int3(n, 0)) > 0.5 ? 0 : 1);
+        sum += float4(colour.Load(int3(n, 0)).rgb, 1) * w;
+    }
+    if (sum.w > 0.01) picture[p] = float4(sum.rgb / sum.w, -1);
+}
+)hlsl";
+
 // Writes the warped picture into a back buffer (the game's, or the overlay's; any format), optionally
 // tinting the HUD coverage (magenta) or the no-warp mask (green). `convert` turns the game's encoding into
 // the overlay's when the overlay could not use the game's colour space: 1 = HDR10 (PQ, BT.2020) to scRGB,
@@ -353,7 +472,7 @@ float4 ps_main(V i) : SV_Target
 {
     const int3 p = int3(i.pos.xy, 0);
     float4 c = warped.Load(p);
-    c.rgb = edge_smear(p.xy, c.rgb);
+    if (c.a >= 0) c.rgb = edge_smear(p.xy, c.rgb);  // (below 0: kCarry filled it)
     const float peak = max(1.0, max(c.r, max(c.g, c.b)));
     if (debug_view == 1) c.rgb = lerp(c.rgb, float3(1, 0, 1) * peak, 0.6 * ui.Load(p).a);
     else if (debug_view == 2) c.rgb = lerp(c.rgb, float3(0, 1, 0) * peak, 0.6 * mask.Load(p));

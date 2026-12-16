@@ -616,10 +616,25 @@ struct NvMarkerParams {  // NV_LATENCY_MARKER_PARAMS_V1 (nvapi.h)
 };
 static_assert(sizeof(NvMarkerParams) == 88, "NV_LATENCY_MARKER_PARAMS layout");
 constexpr uint32_t kNvSetLatencyMarkerId = 0xD9984C05u;  // NvAPI_D3D_SetLatencyMarker (nvapi_interface.h)
-enum : uint32_t { kSimulationStart = 0, kPresentStart = 4, kInputSample = 6 };
+enum : uint32_t { kSimulationStart = 0, kPresentStart = 4, kInputSample = 6, kShownStart = 11, kShownEnd = 12 };  // the last two: OUT_OF_BAND_PRESENT_START and _END
+
+struct NvAsyncMarkerParams {  // NV_ASYNC_FRAME_MARKER_PARAMS_V1 (nvapi.h)
+    uint32_t version;
+    uint32_t pad0;
+    uint64_t frame_id;
+    uint32_t marker_type;
+    uint32_t pad1;
+    uint64_t present_frame_id;
+    uint32_t vendor_internal;
+    uint8_t rsvd[60];
+};
+static_assert(sizeof(NvAsyncMarkerParams) == 96, "NV_ASYNC_FRAME_MARKER_PARAMS layout");
+constexpr uint32_t kNvSetAsyncFrameMarkerId = 0x13C98F73u;  // NvAPI_D3D12_SetAsyncFrameMarker
 
 using PfnSetMarker = int (*)(IUnknown*, NvMarkerParams*);
 PfnSetMarker g_marker_orig = nullptr;
+using PfnSetAsyncMarker = int (*)(IUnknown*, NvAsyncMarkerParams*);
+PfnSetAsyncMarker g_async_orig = nullptr;
 
 struct FrameRef {
     std::atomic<uint64_t> frame{0};
@@ -632,6 +647,10 @@ int64_t g_present_qpc = 0;
 std::atomic<bool> g_input_markers{false};  // the game sends SIMULATION_START / INPUT_SAMPLE
 thread_local uint64_t t_present_frame = 0;  // the newest PRESENT_START set on this thread
 thread_local int64_t t_present_qpc = 0;
+// The game's frame of the picture this thread is showing now, 0 outside of that. Streamline tells the driver for every picture of frame generation, on the thread that
+// presents it. The game's own PRESENT_START is not enough: with the graphics card at its limit the game sends the next frame's before the last picture of this one is on
+// the screen, at 6x for seconds at a time, and then every picture counts as the one after it.
+thread_local uint64_t t_shown_frame = 0;
 
 bool frame_started(uint64_t frame) { return g_refs[frame % 64].frame.load(std::memory_order_acquire) == frame; }
 
@@ -671,6 +690,7 @@ void on_marker(uint32_t type, uint64_t frame) {
 
 // An FG worker's thread-local marker can belong to an earlier group of pictures.
 uint64_t presented_frame(bool frame_generation) {
+    if (frame_generation && t_shown_frame && (!g_input_markers.load() || frame_started(t_shown_frame))) return t_shown_frame;
     if (!frame_generation && t_present_frame && ms_since(t_present_qpc) <= 100.0 &&
         (!g_input_markers.load() || frame_started(t_present_frame)))
         return t_present_frame;
@@ -678,7 +698,8 @@ uint64_t presented_frame(bool frame_generation) {
     return ms_since(g_present_qpc) <= 100.0 ? g_present_frame : 0;
 }
 
-bool read_marker(const NvMarkerParams* p, uint32_t& version, uint32_t& type, uint64_t& frame) {
+template <typename Params>
+bool read_marker(const Params* p, uint32_t& version, uint32_t& type, uint64_t& frame) {
     __try {
         version = p->version;
         type = p->marker_type;
@@ -696,6 +717,16 @@ int hk_set_marker(IUnknown* device, NvMarkerParams* params) {
     return g_marker_orig(device, params);
 }
 
+int hk_set_async_marker(IUnknown* queue, NvAsyncMarkerParams* params) {
+    uint32_t version = 0, type = 0;
+    uint64_t frame = 0;
+    if (params && read_marker(params, version, type, frame) && (version >> 16) == 1 && !(frame >> 32)) {
+        if (type == kShownStart) t_shown_frame = frame;
+        else if (type == kShownEnd) t_shown_frame = 0;
+    }
+    return g_async_orig(queue, params);
+}
+
 hsf::hookpatch::HookSet g_marker_hooks;
 bool g_marker_tried = false;
 
@@ -708,6 +739,10 @@ void install_markers() {
     const bool in = fn && g_marker_hooks.Add("NvAPI_D3D_SetLatencyMarker", fn, reinterpret_cast<void*>(&hk_set_marker), reinterpret_cast<void**>(&g_marker_orig),
                                              [](const char* text) { logf(Log::info, "%s", text); });
     g_info.marker_hooked = in;
+    // Not in every driver and not sent by every Streamline: the game's markers do without it.
+    if (void* async = in ? query(kNvSetAsyncFrameMarkerId) : nullptr)
+        g_marker_hooks.Add("NvAPI_D3D12_SetAsyncFrameMarker", async, reinterpret_cast<void*>(&hk_set_async_marker), reinterpret_cast<void**>(&g_async_orig),
+                           [](const char* text) { logf(Log::info, "%s", text); });
     logf(in ? Log::info : Log::error, in ? "the game's Reflex markers are read" : "the game's Reflex markers cannot be read: generated pictures cannot be told apart, so they are not warped");
 }
 
@@ -768,6 +803,8 @@ uint64_t game_frame() {
     }
     return presented + 1;
 }
+
+bool picture_named() { return t_shown_frame != 0; }
 
 bool present_frame(uint32_t& index, bool frame_generation) {
     const uint64_t f = presented_frame(frame_generation);

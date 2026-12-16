@@ -99,7 +99,9 @@ void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
     g_settings.sens_pitch = ReadFloat(L"Reflex2MousePitch", g_settings.sens_pitch);
     g_settings.invert_y = GetPrivateProfileIntW(L"HSF", L"Reflex2MouseInvert", 0, g_ini) != 0;
     // Test only (tests/d3d12_scene.cpp): hidden, never written. Degrees every picture is turned by, with no pause for menus.
-    g_settings.test_yaw = static_cast<float>(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2TestTurn", 0, g_ini)));
+    wchar_t turn[16] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2TestTurn", L"0", turn, 16, g_ini);
+    g_settings.test_yaw = static_cast<float>(_wtof(turn));  // 0.001: no turn to see, only the pauses go
     hooks::remember_features();
     g_started = true;
 }

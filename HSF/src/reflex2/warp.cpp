@@ -55,7 +55,7 @@ namespace {
 // ----------------------------------------------------------------------------------------------------
 
 constexpr int kSlots = 4;                 // game-queue frames the add-on can have in flight
-constexpr UINT kSlotDescriptors = 44;
+constexpr UINT kSlotDescriptors = 56;
 constexpr int kDepthEntries = 5;          // ring of DLSS depth copies: the game may be a few frames ahead of the screen
 constexpr UINT kDepthSets = 16;           // descriptor sets for the depth copies recorded into game lists
 constexpr UINT kDepthSetSize = 8;
@@ -83,10 +83,13 @@ enum : UINT {
     kConvSrv = 28,  // t0 the game's depth
     kConvUav = 32,  // u0 the warp's depth (converted), u1 optional depth probes
     kComposeSrv = 36, // t0 finished frame, t1 HUD-less, t2 mask, t3 mask counts, t4 previous mask
+    kCarrySrv = 44,   // the kCarry passes before the warp: t0 depth, t1 UI layer, t2 no-warp mask, t3 matrix buffer
+    kCarryUav = 48,   // u0 shown view's map, u1 drawn picture's map, u2 the warp's depth, u3 the warped picture
+    kPatchSrv = 52,   // the kCarry pass after it: t0 depth, t1 HUD-less game frame, t2 no-warp mask, t3 matrix buffer
 };
 bool slot_descriptor_is_uav(UINT local) {
     return (local >= kCovUav && local < kMaskSrv) || (local >= kMaskUav && local < kBlitSrv) || (local >= kFillUav && local < kConvSrv) ||
-           (local >= kConvUav && local < kComposeSrv);
+           (local >= kConvUav && local < kComposeSrv) || (local >= kCarryUav && local < kPatchSrv);
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -207,7 +210,7 @@ HANDLE start_thread(LPTHREAD_START_ROUTINE fn) {
 }
 
 struct Blobs {
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fill, coverage, mask, near_mask, character_mask, blit_vs, blit_ps, compose_ps;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, fill, coverage, mask, near_mask, character_mask, carry, blit_vs, blit_ps, compose_ps;
     std::atomic<int> state{0};  // 0 not tried, 2 being made, 1 ready, -1 failed
 } g_blobs;
 
@@ -236,6 +239,7 @@ bool compile_all_shaders() {
                     one(shaders::kMask, "mask", "main", "cs_5_1", g_blobs.mask) &&
                     one(shaders::kNearMask, "near_mask", "main", "cs_5_1", g_blobs.near_mask) &&
                     one(shaders::kCharacterMask, "character_mask", "main", "cs_5_1", g_blobs.character_mask) &&
+                    one(shaders::kCarry, "carry", "main", "cs_5_1", g_blobs.carry) &&
                     one(shaders::kBlit, "blit_vs", "vs_main", "vs_5_1", g_blobs.blit_vs) &&
                     one(shaders::kBlit, "blit_ps", "ps_main", "ps_5_1", g_blobs.blit_ps) &&
                     one(shaders::kBlit, "compose_ps", "ps_compose", "ps_5_1", g_blobs.compose_ps);
@@ -527,7 +531,7 @@ struct Dev {
     UINT rtv_inc = 0;
     ComPtr<ID3D12RootSignature> cs_rs, gfx_rs;
     ComPtr<ID3D12PipelineState> pso_depth_copy, pso_depth_convert, pso_fill, pso_coverage, pso_mask, pso_near_mask, pso_blit, pso_compose;
-    ComPtr<ID3D12PipelineState> pso_character_mask;
+    ComPtr<ID3D12PipelineState> pso_character_mask, pso_carry;
     DXGI_FORMAT blit_format = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT compose_format = DXGI_FORMAT_UNKNOWN;  // (pso_compose was made for it; null when it could not be)
     ComPtr<ID3D12Resource> zeros;
@@ -646,6 +650,7 @@ struct Frame {
     ComPtr<ID3D12Resource> bb_copy;            // the finished frame
     ComPtr<ID3D12Resource> hud[2];             // HUD-less captures
     ComPtr<ID3D12Resource> ui, out, mask, depth;  // warp in the game's frames
+    ComPtr<ID3D12Resource> shown_map, drawn_map;  // kCarry's
     ComPtr<ID3D12Resource> gen;                // warp in the game's frames: what Latewarp moves of a picture frame generation made
     // Only coverage can carry over to interpolated pictures. Keep an adjacent
     // difference mask until the GPU has validated the new one, never old UI colours.
@@ -858,7 +863,8 @@ struct FgState {
     camera::FrameCam direct_camera;  // pinned for the remaining presents of this Reflex group
     bool prev_ok = false, current_ok = false;
     uint64_t made = 0, own = 0, unknown = 0, unmatched = 0, composed = 0, sizes[8] = {};
-    uint64_t recovered = 0, untimed = 0, paired_depth = 0, protected_pictures = 0;
+    uint64_t named = 0;  // pictures whose frame Streamline itself told
+    uint64_t recovered = 0, untimed = 0, paired_depth = 0, protected_pictures = 0, carried = 0, filled = 0;
     uint32_t step = 0;  // how far the frame number moved at the last new group: 1 is normal
     uint64_t misses[size_t(Miss::count)] = {}, runs = 0, big_ui = 0;
     uint64_t masks = 0, differences = 0, rejected = 0, lost = 0;
@@ -911,6 +917,7 @@ void track_fg() {
     }
     g_fg.by_index = hooks::present_frame(g_fg.index, on);
     if (!on) return;
+    if (g_fg.by_index && hooks::picture_named()) ++g_fg.named;
     auto& cadence = g_fg.cadence;
     // A missing or discontinuous marker breaks the identity of cached HUD data.
     // An indexed tag can still be picked up when the next marker arrives.
@@ -956,8 +963,8 @@ void track_fg() {
         log_origins();
         log_guesses();
         logf(Log::info, "FG pictures: recovered previous camera for %llu groups, %llu pictures without a safe correction, "
-             "%llu with matched depth, %llu with character protection", g_fg.recovered, g_fg.untimed,
-             g_fg.paired_depth, g_fg.protected_pictures);
+             "%llu with matched depth, %llu with character protection, %llu numbered by Streamline, %llu with depth moved to where they were drawn, %llu filled from the game's frame", g_fg.recovered, g_fg.untimed,
+             g_fg.paired_depth, g_fg.protected_pictures, g_fg.named, g_fg.carried, g_fg.filled);
         if (g_fg.untimed || g_fg.big_ui) {
             char why[512] = "";
             size_t used = 0;
@@ -971,7 +978,7 @@ void track_fg() {
         }
         std::memset(g_fg.misses, 0, sizeof(g_fg.misses));
         g_fg.runs = g_fg.big_ui = 0;
-        g_fg.recovered = g_fg.untimed = g_fg.paired_depth = g_fg.protected_pictures = 0;
+        g_fg.recovered = g_fg.untimed = g_fg.paired_depth = g_fg.protected_pictures = g_fg.carried = g_fg.filled = 0;
         std::memset(g_fg.sizes, 0, sizeof(g_fg.sizes));
         g_fg.made = g_fg.own = g_fg.unknown = g_fg.lost = g_fg.unmatched = g_fg.composed = 0;
         g_fg.masks = g_fg.differences = g_fg.rejected = 0;
@@ -1012,6 +1019,15 @@ void write_srv(UINT at, ID3D12Resource* r, DXGI_FORMAT f) {
     d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Texture2D.MipLevels = 1;
+    g_dev.dev->CreateShaderResourceView(r, &d, cpu_at(at));
+}
+void write_srv_raw(UINT at, ID3D12Resource* r, UINT bytes) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Buffer.NumElements = bytes / 4;
+    d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     g_dev.dev->CreateShaderResourceView(r, &d, cpu_at(at));
 }
 void write_uav(UINT at, ID3D12Resource* r, DXGI_FORMAT f) {
@@ -1584,6 +1600,7 @@ void teardown() {
     g_dev.pso_compose.Reset();
     g_dev.pso_near_mask.Reset();
     g_dev.pso_character_mask.Reset();
+    g_dev.pso_carry.Reset();
     g_dev.compose_format = DXGI_FORMAT_UNKNOWN;
     g_dev.blit_format = DXGI_FORMAT_UNKNOWN;
     g_dev.cs_rs.Reset();
@@ -1691,6 +1708,7 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     if (FAILED(hr = compute_pso(g_blobs.near_mask.Get(), g_dev.pso_near_mask))) return fail("CreateComputePipelineState (near mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.character_mask.Get(), g_dev.pso_character_mask)))
         return fail("CreateComputePipelineState (character mask)", hr);
+    if (FAILED(hr = compute_pso(g_blobs.carry.Get(), g_dev.pso_carry))) return fail("CreateComputePipelineState (carry)", hr);
 
     for (Slot& s : g_dev.slots) {
         if (FAILED(hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.allocator))))
@@ -2001,6 +2019,7 @@ struct Prep {
     bool grouped_camera = false;       // same direct DLSS evaluation as the first picture of this FG group
     float orbit = 0.0f, near_o = 0.1f, far_o = 1000.0f;
     DepthSource depth_source = DepthSource::none;
+    bool own_copy = false;   // depth_tex is the presented frame's, not just the newest
     bool generated = false;  // a picture DLSS Frame Generation made (see FgState)
     float fg_t = 1.0f;       // where it lies from the frame before (0) to its own (1)
 };
@@ -2619,6 +2638,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             p.depth_w = g_depth[k].w;
             p.depth_h = g_depth[k].h;
             p.depth_inverted = g_depth[k].inverted;
+            p.own_copy = p.by_index && g_depth[k].game_frame == p.present_index;
         }
     }
     st.depth_seen = p.depth_tex != nullptr || p.depth_match != 0;
@@ -3196,7 +3216,8 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target, Miss& wh
     const auto& cadence = g_fg.cadence;
     if (!p.by_index) return miss(Miss::no_marker);
     if (cadence.size < 2) return miss(Miss::group_size);
-    if (cadence.place >= cadence.size) return miss(Miss::extra_picture);
+    // One more than expected: the game's marker came a picture late or the count has just changed. It gets the turn of the group's last picture.
+    if (cadence.place > cadence.size) return miss(Miss::extra_picture);
     if (!g_fg.prev_ok) return miss(Miss::no_previous);
     if (!g_fg.current_ok) return miss(Miss::no_current);
     if (c.missing_subject_depth) return miss(Miss::character_depth);
@@ -3349,6 +3370,71 @@ bool record_compose(Prep& p, ID3D12Resource* color_target, ID3D12Resource* ui_ta
     return true;
 }
 
+// The game frame of this group as the drawn picture's camera sees it: its clip space to the drawn picture's, and back. False when it cannot be told.
+bool carry_matrices(const Prep& p, const CamParams& drawn, float out[32]) {
+    const auto& own = g_fg.current;
+    if (!g_fg.on || !g_fg.current_ok || !own.base.ok || !drawn.base.ok || own.direct || drawn.direct || !drawn.depth) return false;
+    if (!(p.depth_source == DepthSource::streamline ? p.depth_match == 2 : p.depth_source == DepthSource::dlss && p.own_copy)) return false;
+    const camera::Shift d = camera::step_between(drawn.base, own.base);
+    if (!d.ok) return false;
+    CamParams c = drawn;
+    c.extra_yaw = 0.0f;
+    View v;
+    v.yaw = d.yaw;
+    v.pitch = d.pitch;
+    if (d.moved) std::memcpy(v.eye, d.eye, sizeof(v.eye));
+    else add_orbit(c, 0.0f, 0.0f, v.yaw, v.pitch, v.eye);
+    build_matrix(out, c, v);
+    return finite_matrix(*reinterpret_cast<float (*)[32]>(out));
+}
+
+void dispatch_carry(Prep& p, uint32_t stage, const float* m) {
+    struct {
+        uint32_t w, h, stage;
+        float near_far, m[16];
+    } c{p.w, p.h, stage, p.near_o / p.far_o, {}};
+    std::memcpy(c.m, m, sizeof(c.m));
+    ID3D12GraphicsCommandList* L = p.L;
+    ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
+    L->SetDescriptorHeaps(1, heaps);
+    L->SetComputeRootSignature(g_dev.cs_rs.Get());
+    L->SetPipelineState(g_dev.pso_carry.Get());
+    L->SetComputeRoot32BitConstants(0, 20, &c, 0);
+    L->SetComputeRootDescriptorTable(1, gpu_at(p.base + (stage == 3 ? kPatchSrv : kCarrySrv)));
+    L->SetComputeRootDescriptorTable(2, gpu_at(p.base + kCarryUav));
+    L->Dispatch((p.w + 15) / 16, (p.h + 15) / 16, 1);
+    D3D12_RESOURCE_BARRIER all{};
+    all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    L->ResourceBarrier(1, &all);
+}
+
+// Before the warp: its depth where this picture has things, and what the shown view needs of the game frame (see kCarry).
+bool record_carry(Prep& p, const float* m) {
+    Frame& f = g_frame;
+    if (!f.shown_map) f.shown_map = make_texture(p.w, p.h, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"HSF Reflex 2 shown map");
+    if (!f.drawn_map) f.drawn_map = make_texture(p.w, p.h, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"HSF Reflex 2 drawn map");
+    if (!f.shown_map || !f.drawn_map) return false;
+    for (const UINT at : {p.base + UINT(kCarrySrv), p.base + UINT(kPatchSrv)}) {
+        write_srv(at, f.depth.Get(), kWarpDepthFormat);
+        write_srv(at + 2, p.masked ? f.mask.Get() : nullptr, kMaskFormat);
+        write_srv_raw(at + 3, p.slot->matrix.Get(), 128);
+    }
+    write_srv(p.base + kCarrySrv + 1, p.hud_used ? f.ui.Get() : nullptr, kWarpFormat);
+    write_srv(p.base + kPatchSrv + 1, p.hudless, typed_format(f.format));
+    write_uav(p.base + kCarryUav, f.shown_map.Get(), DXGI_FORMAT_R32_UINT);
+    write_uav(p.base + kCarryUav + 1, f.drawn_map.Get(), DXGI_FORMAT_R32_UINT);
+    write_uav(p.base + kCarryUav + 2, f.depth.Get(), kWarpDepthFormat);
+    write_uav(p.base + kCarryUav + 3, f.out.Get(), kWarpFormat);
+    dispatch_carry(p, 0, m);
+    dispatch_carry(p, 1, m);
+    if (p.fg_t < 1.0f) {
+        barrier(p.L, f.depth.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatch_carry(p, 2, m);
+        barrier(p.L, f.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
+    }
+    return true;
+}
+
 // Warp in the game's frames: the frame is warped once and written back into the game's back buffer.
 void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
     struct Own {
@@ -3416,7 +3502,18 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
             return submitted;
         });
     }
+    float own[32];
+    const bool carried = !big_ui && timed && carry_matrices(p, cam, own) && record_carry(p, own);
+    if (carried) ++g_fg.carried;
     const bool warped = !big_ui && timed && evaluate_latewarp(L, in);
+    // Only when the game frame's picture without the HUD is here.
+    if (carried && warped && p.hudless && p.hud_match == 2) {
+        D3D12_RESOURCE_BARRIER done{};
+        done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        L->ResourceBarrier(1, &done);
+        dispatch_carry(p, 3, own + 16);
+        ++g_fg.filled;
+    }
     const bool clean = warped && in.route == WarpRoute::clean;
 
     // The warped picture into the back buffer.
@@ -3506,8 +3603,8 @@ void log_camera_changes() {
     const int follow = camera::follows_mouse();
     if (follow != last_follow) {
         if (last_follow != -2 && ms_since(last_follow_log) > 2000.0) {
-            logf(Log::info, "game camera: %s",
-                 follow == 1 ? "turns with the mouse or gamepad" : follow == 0 ? "not turned by player input (menu or cutscene), Frame Warp pauses" : "no camera data");
+            logf(Log::info, "game camera: %s (%s)",
+                 follow == 1 ? "turns with the mouse or gamepad" : follow == 0 ? "not turned by player input (menu or cutscene), Frame Warp pauses" : "no camera data", camera::follow_reason());
             last_follow_log = qpc_now();
         }
         last_follow = follow;

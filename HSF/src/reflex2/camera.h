@@ -52,6 +52,7 @@ float pivot_estimate(int* samples = nullptr);
 // 1: the camera turns with the mouse (or turns while the mouse rests: a gamepad); 0: the mouse moves but the
 // camera does not (a menu with the game's own cursor, a cutscene); -1: unknown (no camera data recently).
 int follows_mouse();
+const char* follow_reason();  // why, for HSF.log
 // Marks player input (used by tests; the add-on polls the mouse, XInput and movement keys itself).
 void note_input_activity();
 
@@ -88,6 +89,13 @@ struct Pose {
     int64_t t = 0;       // the frame's input time (FrameCam::input_qpc)
 };
 Pose pose_of(const FrameCam& c);
+
+// `to` seen from `from`: turned `yaw` right and `pitch` up (radians), its eye moved along the first one's right, the world's up and forward on the horizontal plane.
+struct Shift {
+    bool ok = false, moved = false;  // moved: both positions are known
+    float yaw = 0.0f, pitch = 0.0f, eye[3] = {};
+};
+Shift step_between(const Pose& from, const Pose& to);
 
 // Whether two consecutive game cameras can describe the same continuous motion. A turn of more than about 23 degrees
 // in one frame is a fast flick, not a cut, when the eye moved the way the turn moves it (up to 60 degrees).

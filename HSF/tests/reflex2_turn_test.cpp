@@ -2,6 +2,7 @@
 // steady turn is carried on as before, that the guess past the newest camera shrinks when the turn slows down and ends when the mouse or the stick stops, and that a fast
 // flick counts as a turn while a real cut does not. reflex2_turn_test.exe; exit code 0 = passed.
 #include "../src/reflex2/camera.h"
+#include "../src/reflex2/camera_input.h"
 #include "../src/reflex2/feed.h"
 #include "../src/reflex2/mouse.h"
 #include "../src/reflex2/settings.h"
@@ -141,6 +142,27 @@ bool Near(float a, float b, float by = 0.1f) { return std::fabs(a - b) <= by; }
 
 }  // namespace
 
+// The pause check: `seconds` of a game at 30 frames a second. The mouse swings left and right `hz` times a second, the camera follows it `late` ms later (0 degrees a count:
+// not at all) or turns on its own at `own` degrees a second. Returns the share of the second half in which the player counts as turning the camera.
+double Follows(double hz, double late, double degrees, double own, bool stick, double up_limit = 0) {
+  camera::input::FollowState state;
+  const double step = 1000.0 / 30.0;
+  const auto mouse = [&](double t) { return hz > 0 ? 400.0 * std::sin(2.0 * 3.14159265 * hz * t / 1000.0) : 0.0; };
+  int yes = 0, n = 0;
+  for (int i = 1; i < 120; ++i) {
+    const double t = i * step;
+    camera::input::Step s;
+    s.qpc = Ms(1000.0 + t);
+    s.dx = mouse(t) - mouse(t - step);
+    s.yaw = degrees * (mouse(t - late) - mouse(t - step - late)) + own * step / 1000.0;
+    if (up_limit > 0) s.dy = up_limit;  // pushing up against the limit: the camera does not go up
+    s.degrees = std::fabs(s.yaw);
+    const int follow = state.observe(s, qpc_freq(), 0.03, -0.03, false, stick, stick);
+    if (i >= 60) ++n, yes += follow == 1;
+  }
+  return double(yes) / n;
+}
+
 int main() {
   // First, as these are the oldest moments: the input history only goes forward.
   std::printf("The input that makes the next turn (errors in hundredths of a degree)\n");
@@ -152,6 +174,17 @@ int main() {
   better("uneven frames", Hand(Input::mouse, 30, 0, false, 4), 0.6);
   better("the stick, 30 ms late and smoothed", Hand(Input::stick, 30, 0.4, false), 0.7);
   better("a camera that turns on its own: no worse", Hand(Input::mouse, 0, 0, true), 1.1);
+
+  std::printf("Menu or game (share of the time the player counts as turning the camera)\n");
+  const auto share = [](const char* what, double got, double wanted) { Check(std::fabs(got - wanted) < 0.001, what, got); };
+  share("slow swings, 30 ms late", Follows(0.5, 30, 0.03, 0, false), 1);
+  share("quick swings, 30 ms late", Follows(3, 30, 0.03, 0, false), 1);
+  share("quick swings, 60 ms late", Follows(3, 60, 0.03, 0, false), 1);
+  share("quick swings while pushing against the upper limit", Follows(3, 30, 0.03, 0, false, 20), 1);
+  share("the stick turns the camera", Follows(0, 0, 0, 60, true), 1);
+  share("a menu: the mouse moves, the camera does not", Follows(1, 0, 0, 0, false), 0);
+  share("a cutscene: the camera turns on its own", Follows(0, 0, 0, 20, false), 0);
+  share("a cutscene while the mouse moves", Follows(1, 0, 0, 20, false), 0);
 
   std::printf("The guess past the newest camera (a turn of 8 degrees in 40 ms, 15 ms ahead: 3 degrees)\n");
   Result r = Guess(0, 8, 16, 15, Input::none, 0, 0);
