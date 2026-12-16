@@ -1151,7 +1151,7 @@ bool WantedFromIni(const wchar_t* ini_path) {
   return _wcsicmp(value, L"xemfg") == 0;
 }
 
-void SetRunsOn(int runs_on) { tensor::SetMode(runs_on == tensor::SHADERS || runs_on == tensor::TENSOR ? static_cast<tensor::Mode>(runs_on) : tensor::AUTO); }
+void SetRunsOn(int runs_on) { tensor::SetMode(runs_on == RUNS_ON_SHADERS ? tensor::SHADERS : tensor::TENSOR); }
 
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
   static std::mutex configure_lock;
@@ -1218,14 +1218,13 @@ Status Snapshot() {
   }
   strncpy_s(s.model, model.c_str(), _TRUNCATE);
   const tensor::Status cores = tensor::Snapshot();
-  const bool automatic = cores.mode == tensor::AUTO;
   s.tensor = cores.mode == tensor::SHADERS                        ? Status::TENSOR_SHADERS
              : cores.state == tensor::Status::State::off          ? Status::TENSOR_OFF
              : cores.state == tensor::Status::State::waiting      ? Status::TENSOR_WAITING
-             : automatic && !cores.decided                        ? Status::TENSOR_MEASURING
-             : automatic && !cores.faster                         ? Status::TENSOR_SLOWER
+             : !cores.decided                                     ? Status::TENSOR_MEASURING
+             : cores.shaders_faster                               ? Status::TENSOR_SLOWER
                                                                   : Status::TENSOR_ON;
-  if (automatic && cores.decided) s.shader_ms = cores.milliseconds[0], s.tensor_ms = cores.milliseconds[1];
+  if (cores.mode == tensor::TENSOR && cores.decided) s.shader_ms = cores.milliseconds[0], s.tensor_ms = cores.milliseconds[1];
   strncpy_s(s.tensor_why, cores.why, _TRUNCATE);
   // Only with no hook at all is this a failure to start; one hooked copy still generates.
   if (failure.empty() && s.hooked == 0 && g_hooks_failed.load() > 0) failure = "the hook on DLSS-G's generator could not be installed";

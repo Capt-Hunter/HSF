@@ -247,7 +247,7 @@ uint32_t CapInForce() { return g_reserve.InForce(g_fps_cap != 0 ? g_fps_cap : Re
 bool g_reflex_boost = false;  // HSF.ini ReflexBoost: Reflex low latency + boost (keeps GPU clocks up)
 bool g_vk_overlay_window = true;  // HSF.ini VkOverlayWindow (default 1; 0 = the child window as before): on the Vulkan route the helper presents from a click-through window of its own (dlssg_link.h, version 13)
 bool g_overlay_window = true;  // HSF.ini OverlayWindow (default 1; 0 = the child window as before): the same click-through window on the D3D11 and DX9 routes. A child window shares the game thread's input queue and lost mouse moves with the pointer inside the window (FF7R)
-int g_xemfg_runs_on = hsf::xmx::RUNS_ON_AUTO;  // HSF.ini XemfgTensor, the menu's XEMFG RUNS ON: 0 shaders, 1 tensor cores, 2 AUTO (xmx.h)
+int g_xemfg_runs_on = hsf::xmx::RUNS_ON_TENSOR;  // HSF.ini XemfgTensor, the menu's XEMFG RUNS ON: 0 shaders, 1 tensor cores (xmx.h)
 bool g_follow_vsync = true;   // HSF.ini FollowVSync (default 1; 0 = as before, the helper never waits for the screen): the helper's frames follow the game's V-Sync
 bool g_queue_one = true;      // HSF.ini GameQueue1: with DLSS-G, the game's device queues at most 1 frame (SetMaximumFrameLatency)
 bool g_reflex_sleep = true;   // HSF.ini ReflexSleep: 0 = the game thread does not sleep on Reflex (markers only), for an A/B latency test
@@ -8143,8 +8143,8 @@ std::string RunsOnReport(const hsf::xmx::Status& xmx) {
   switch (xmx.tensor) {
     case Status::TENSOR_ON: text += "Now: tensor cores."; break;
     case Status::TENSOR_OFF: text += std::string("Now: shaders. The tensor cores cannot be used: ") + xmx.tensor_why + "."; break;
-    case Status::TENSOR_MEASURING: text += "Now: timing both on your card. Takes a few seconds."; break;
-    case Status::TENSOR_SLOWER: text += "Now: shaders. They are faster on your card."; break;
+    case Status::TENSOR_MEASURING: text += "Now: tensor cores. HSF is timing shaders too, for a few seconds."; break;
+    case Status::TENSOR_SLOWER: text += "Now: tensor cores. Shaders measured faster on your card.\nHSF does not switch by itself: pick SHADERS to try them."; break;
     case Status::TENSOR_SHADERS: text += "Now: shaders."; break;
     default: text += "Starts with the first generated frame."; break;
   }
@@ -8202,7 +8202,7 @@ void PickXemfgRunsOn(int runs_on) {
 #ifdef HSF_SL_GAME
   hsf::xmx::SetRunsOn(runs_on);
 #endif
-  Log(("XEMFG RUNS ON set to " + std::string(runs_on == 0 ? "SHADERS" : runs_on == 1 ? "TENSOR" : "AUTO") + " (XemfgTensor=" + std::to_string(runs_on) + ")").c_str());
+  Log(("XEMFG RUNS ON set to " + std::string(runs_on == hsf::xmx::RUNS_ON_SHADERS ? "SHADERS" : "TENSOR") + " (XemfgTensor=" + std::to_string(runs_on) + ")").c_str());
 }
 
 void DrawPanel(effect_runtime* runtime) {
@@ -8311,17 +8311,20 @@ void DrawPanel(effect_runtime* runtime) {
     using Status = hsf::xmx::Status;
     ui::RowLabel("XEMFG RUNS ON", c::GREEN);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", RunsOnReport(xmx).c_str());
-    static const char* const PARTS[] = {"AUTO", "TENSOR", "SHADERS"};
-    static const char* const TIPS[] = {"HSF times both on your card for a few seconds and keeps the faster one.\nThe default.",
-                                       "The AI part of your RTX card (the tensor cores), which DLSS uses too.",
+    static const char* const PARTS[] = {"TENSOR", "SHADERS"};
+    static const char* const TIPS[] = {"The AI part of your RTX card (the tensor cores), which DLSS uses too.\nThe default. HSF never switches away from it by itself.",
                                        "The normal part of your card, which also draws the game."};
-    int box = hsf::xmx::RUNS_ON_AUTO - g_xemfg_runs_on;  // AUTO is 2, TENSOR 1, SHADERS 0
-    if (ui::Choice("##runson", PARTS, 3, &box, 0, TIPS)) PickXemfgRunsOn(hsf::xmx::RUNS_ON_AUTO - box);
-    if (xmx.tensor == Status::TENSOR_OFF) ui::RightNote("> SHADERS, HOVER FOR WHY", g_xemfg_runs_on == 1 ? c::AMBER : c::DIM);
-    else if (xmx.tensor == Status::TENSOR_MEASURING) ui::RightNote("> TIMING BOTH", c::DIM);
-    else if (xmx.tensor == Status::TENSOR_SLOWER) ui::RightNote("> SHADERS, FASTER HERE", c::GREEN);
-    else if (xmx.tensor == Status::TENSOR_ON) ui::RightNote(g_xemfg_runs_on == 1 ? "> TENSOR CORES" : "> TENSOR, FASTER HERE", c::GREEN);
+    int box = hsf::xmx::RUNS_ON_TENSOR - g_xemfg_runs_on;  // TENSOR is 1, SHADERS 0
+    if (ui::Choice("##runson", PARTS, 2, &box, 0, TIPS)) PickXemfgRunsOn(hsf::xmx::RUNS_ON_TENSOR - box);
+    if (xmx.tensor == Status::TENSOR_OFF) ui::RightNote("> SHADERS, HOVER FOR WHY", c::AMBER);
     else if (xmx.tensor == Status::TENSOR_SHADERS) ui::RightNote("> SHADERS", c::GREEN);
+    else if (xmx.tensor != Status::TENSOR_WAITING) ui::RightNote("> TENSOR CORES", c::GREEN);
+    // Advice only: HSF never switches by itself.
+    if (xmx.tensor == Status::TENSOR_SLOWER) {
+      ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
+      ui::Caps("SHADERS MIGHT BE FASTER ON YOUR CARD", c::AMBER, 0.75f);
+      if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", RunsOnReport(xmx).c_str());
+    }
   }
 
   // ---- Multiplier: only what DLSS-G says this machine can do, once it has said.

@@ -23,12 +23,11 @@ using LogFunction = void (*)(const char* text);
 // (next to HSF.ini). libxess_fg.dll and libxell.dll are looked for in its HSF_streamline first, then in it.
 // HSF.ini XemfgTensor (xmx_tensor.h) is read here.
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log);
-// HSF.ini XemfgTensor, the menu's XEMFG RUNS ON: 0 shaders, 1 the tensor cores, 2 AUTO (default, and for any other value): the faster of the two on this
-// card, measured while the game runs. The picture is the same on both. Any thread, applies at the next real frame.
-constexpr int RUNS_ON_AUTO = 2;
+// HSF.ini XemfgTensor, the menu's XEMFG RUNS ON: 0 shaders, 1 the tensor cores (default, and for any other value: 2 was AUTO up to 0.12). HSF never
+// switches by itself. The picture is the same on both. Any thread, applies at the next real frame.
+constexpr int RUNS_ON_SHADERS = 0, RUNS_ON_TENSOR = 1;
 inline int RunsOnFromIni(const wchar_t* ini_path) {
-  const UINT value = GetPrivateProfileIntW(L"HSF", L"XemfgTensor", RUNS_ON_AUTO, ini_path);
-  return value <= 1 ? static_cast<int>(value) : RUNS_ON_AUTO;
+  return GetPrivateProfileIntW(L"HSF", L"XemfgTensor", RUNS_ON_TENSOR, ini_path) == RUNS_ON_SHADERS ? RUNS_ON_SHADERS : RUNS_ON_TENSOR;
 }
 void SetRunsOn(int runs_on);
 // From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Accepts generator copies found in the background. Does nothing unless Configure asked for XeMFG and the preflight passed.
@@ -48,11 +47,11 @@ struct Status {
   bool published = false;   // the model was set up (at XeFG's first context): `model` says how
   char failure[160] = "";   // why XeMFG is not running, or empty
   char model[160] = "";     // once published: where the 3x-6x programs came from, or why it stays at 2x
-  // XeFG's network on the RTX tensor cores (xmx_tensor.h). OFF: they cannot be used, tensor_why says why. MEASURING, SLOWER: AUTO is timing both, or found
-  // the shaders faster here. SHADERS: the player picked them.
+  // XeFG's network on the RTX tensor cores (xmx_tensor.h). OFF: they cannot be used, tensor_why says why. MEASURING, SLOWER: they are
+  // on, and HSF is timing both, or found the shaders faster here (advice only). SHADERS: the player picked them.
   enum Tensor { TENSOR_WAITING = 0, TENSOR_ON = 1, TENSOR_OFF = 2, TENSOR_MEASURING = 3, TENSOR_SLOWER = 4, TENSOR_SHADERS = 5 };
   int tensor = TENSOR_WAITING;
-  float tensor_ms = 0, shader_ms = 0;  // AUTO's answer: GPU time of a generated frame on each, or 0
+  float tensor_ms = 0, shader_ms = 0;  // the test's answer: GPU time of a generated frame on each, or 0
   char tensor_why[120] = "";    // why it runs as plain shaders instead, or empty
 };
 Status Snapshot();

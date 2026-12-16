@@ -23,8 +23,9 @@ namespace hsf::xmx::tensor {
 
 using LogFunction = void (*)(const char* format, ...);
 
-// HSF.ini XemfgTensor, the menu's XEMFG RUNS ON. AUTO measures both on this card while the game runs and keeps the faster (xmx_tensor_choice.h).
-enum Mode { SHADERS = 0, TENSOR = 1, AUTO = 2 };
+// HSF.ini XemfgTensor, the menu's XEMFG RUNS ON. Only the player changes it. On TENSOR, HSF times both on this card for a few seconds and the menu
+// says so when shaders would be faster (xmx_tensor_choice.h); it never switches by itself.
+enum Mode { SHADERS = 0, TENSOR = 1 };
 // Once, before XeFG's first context.
 void Configure(Mode mode, LogFunction log);
 // Any thread, any time: the next real frame runs on it.
@@ -65,9 +66,9 @@ void NoteTime(uint32_t tag, uint64_t nanoseconds);
 struct Status {
   enum class State { waiting, on, off } state = State::waiting;  // whether the tensor cores can be used
   char why[120] = "";      // why it is off, in plain words
-  Mode mode = AUTO;
-  bool decided = false;    // AUTO has its answer: `faster`
-  bool faster = false;     // the tensor cores
+  Mode mode = TENSOR;
+  bool decided = false;         // the test has its answer: `shaders_faster`
+  bool shaders_faster = false;  // advice for the menu, nothing switches on it
   float milliseconds[2] = {};  // GPU time of a generated frame on [shaders, tensor cores], or 0
   uint64_t launches = 0;   // programs run on the tensor cores so far
   uint64_t fallbacks = 0;  // known programs that ran as shaders all the same

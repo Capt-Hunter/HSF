@@ -69,7 +69,7 @@ The single tests:
 | `build\x64\compose_test.exe` | compose pass |
 | `build\x64\hdr_out_test.exe` | FP16 to HDR10 and sRGB codes against the ST.2084 and sRGB curves |
 | `build\<arch>\gpu_reserve_test.exe` | GPU reserve: spike count, governor against a simple card model, one live load reading |
-| `build\<arch>\tensor_choice_test.exe` | XeMFG's AUTO pick between tensor cores and shaders, with made-up cards |
+| `build\<arch>\tensor_choice_test.exe` | XeMFG's advice on tensor cores or shaders, with made-up cards: the tensor cores always stay on |
 | `build\x64\session_test.exe` | HSF Monitor's recordings: no frame missed or counted twice, the numbers, a file cut short; `sample <folder>` writes made-up sessions to look at with `hsf-monitor.exe --sessions <folder> --page report --picture <file>` |
 | `build\x64\frame_checks_test.exe` | cuts, stills, HUD mask |
 | `build\x64\debug_view_test.exe` | D3D12 debug view |

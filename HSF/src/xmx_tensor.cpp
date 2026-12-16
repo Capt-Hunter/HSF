@@ -105,9 +105,9 @@ int Object(DescriptorObject* request) noexcept {
 
 // ---- State ----
 bool g_configured = false;  // XeMFG was asked for
-std::atomic<int> g_mode{AUTO};
-Choice g_choice;  // AUTO's, on XeFG's thread; what others read is in the three below
-std::atomic<bool> g_decided{false}, g_faster{false};
+std::atomic<int> g_mode{TENSOR};
+Choice g_choice;  // the test of both, on XeFG's thread; what others read is in the three below
+std::atomic<bool> g_decided{false}, g_shaders_faster{false};
 std::atomic<float> g_milliseconds[2]{};
 LogFunction g_log = nullptr;
 std::atomic<Status::State> g_state{Status::State::waiting};
@@ -415,7 +415,7 @@ void Configure(Mode mode, LogFunction log) {
 
 void SetMode(Mode mode) {
   if (g_mode.exchange(mode) == mode || g_log == nullptr) return;
-  g_log("XEMFG RUNS ON: %s", mode == AUTO ? "AUTO, the faster of the two on this card" : mode == TENSOR ? "the tensor cores" : "shaders");
+  g_log("XEMFG RUNS ON: %s", mode == TENSOR ? "the tensor cores" : "shaders");
 }
 
 void NoteTime(uint32_t tag, uint64_t nanoseconds) {
@@ -423,8 +423,8 @@ void NoteTime(uint32_t tag, uint64_t nanoseconds) {
   g_milliseconds[0] = static_cast<float>(g_choice.Milliseconds(false));
   g_milliseconds[1] = static_cast<float>(g_choice.Milliseconds(true));
   if (g_log != nullptr)
-    g_log("AUTO measured this card at %ux%u, %ux: a generated frame takes %.2f ms on the tensor cores and %.2f ms on shaders, so %s", g_choice.Width(), g_choice.Height(),
-          g_choice.Frames() + 1, g_choice.Milliseconds(true), g_choice.Milliseconds(false), g_choice.Tensor() ? "the tensor cores stay on" : "shaders run from here on");
+    g_log("measured on this card at %ux%u, %ux: a generated frame takes %.2f ms on the tensor cores and %.2f ms on shaders. The tensor cores stay on%s", g_choice.Width(), g_choice.Height(),
+          g_choice.Frames() + 1, g_choice.Milliseconds(true), g_choice.Milliseconds(false), g_choice.ShadersFaster() ? "; the menu says that shaders might be faster" : "");
 }
 
 InitScope::InitScope(ID3D12Device* device) {
@@ -448,16 +448,14 @@ ExecuteScope::ExecuteScope(ID3D12Device* device, ID3D12GraphicsCommandList* list
   if (frame.index == 0) {
     const int before = mode;
     mode = g_mode.load(std::memory_order_relaxed);
-    if (mode == AUTO && before != AUTO) g_choice.Restart();
+    if (mode == TENSOR && before != TENSOR) g_choice.Restart();
   }
   if (!g_configured || mode == SHADERS || !Ready(device, list)) return;
-  if (mode == AUTO) {
-    if (frame.index == 0) g_choice.NextFrame(frame.width, frame.height, frame.count);
-    g_faster.store(g_choice.Tensor(), std::memory_order_relaxed);
-    g_decided.store(g_choice.Decided(), std::memory_order_relaxed);
-    tag_ = g_choice.Tag(frame.index == 0);
-    if (!g_choice.Tensor()) return;
-  }
+  if (frame.index == 0) g_choice.NextFrame(frame.width, frame.height, frame.count);
+  g_shaders_faster.store(g_choice.ShadersFaster(), std::memory_order_relaxed);
+  g_decided.store(g_choice.Decided(), std::memory_order_relaxed);
+  tag_ = g_choice.Tag(frame.index == 0);
+  if (!g_choice.Tensor()) return;  // one of the test's shader frames
   if (!g_list_table.Take(list, 60)) return;
   g_recording = {};
   auto& table = g_list_table.copy;
@@ -480,7 +478,7 @@ Status Snapshot() {
   status.state = g_state.load();
   status.mode = static_cast<Mode>(g_mode.load());
   status.decided = g_decided.load();
-  status.faster = g_faster.load();
+  status.shaders_faster = g_shaders_faster.load();
   for (int i = 0; i < 2; ++i) status.milliseconds[i] = g_milliseconds[i].load();
   status.launches = g_launches.load(std::memory_order_relaxed);
   status.fallbacks = g_fallbacks.load(std::memory_order_relaxed);

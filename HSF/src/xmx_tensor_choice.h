@@ -1,9 +1,10 @@
-// Which is faster on this card for XeMFG's network, the tensor cores or plain shaders (HSF.ini XemfgTensor=2, AUTO). No Direct3D here, so the
-// rule is tested on its own (tests/tensor_choice_test.cpp).
+// Whether plain shaders would be faster than the tensor cores on this card for XeMFG's network. Advice for the menu only: the tensor cores stay on
+// whatever it says, and only the player turns them off (HSF.ini XemfgTensor=0). No Direct3D here, so the rule is tested on its own
+// (tests/tensor_choice_test.cpp).
 //
-// The two take turns, one real frame each, while the player plays: the picture is the same, value for value, so nothing is seen. XeFG's GPU time
+// For the test, every other real frame runs on shaders while the player plays: the picture is the same, value for value, so nothing is seen. XeFG's GPU time
 // of each generated frame comes back from the timer in xmx.cpp. The first generated frame of a real frame costs more than the others, so the two
-// kinds are kept apart, and medians keep a hitch out of the answer. Then the faster one runs. It starts over when the picture's size or the
+// kinds are kept apart, and medians keep a hitch out of the answer. Then every frame is on the tensor cores again. It starts over when the picture's size or the
 // multiplier changes. Nothing is saved: a new driver, card or setting is measured like any other launch, in a few seconds.
 #pragma once
 
@@ -17,8 +18,8 @@ class Choice {
  public:
   static constexpr uint32_t kWarmUp = 30;    // real frames before the first that counts
   static constexpr uint32_t kSamples = 60;   // of each kind, on each of the two
-  static constexpr uint32_t kGiveUp = 1200;  // real frames without an answer (no GPU times come): the tensor cores stay
-  static constexpr double kWorthIt = 0.97;   // the tensor cores must take less than this much of the shaders' time
+  static constexpr uint32_t kGiveUp = 1200;  // real frames without an answer (no GPU times come): the test ends without one
+  static constexpr double kWorthIt = 0.97;   // the shaders must take less than this much of the tensor cores' time to be called faster
 
   // A new real frame that gets `frames` generated ones of this size.
   void NextFrame(uint32_t width, uint32_t height, uint32_t frames) {
@@ -29,11 +30,13 @@ class Choice {
       Restart();
     }
     ++real_;
-    if (!decided_ && real_ > kGiveUp) decided_ = tensor_ = true;
-    if (!decided_) tensor_ = real_ % 2 == 0;
+    if (real_ > kGiveUp) decided_ = true;
+    tensor_ = decided_ || real_ <= kWarmUp || real_ % 2 == 0;
   }
-  // What this real frame's generated ones run on.
+  // What this real frame's generated ones run on: the tensor cores, but for the test's own shader frames.
   bool Tensor() const { return tensor_; }
+  // The answer: shaders would be clearly faster here. False until decided.
+  bool ShadersFaster() const { return shaders_faster_; }
   bool Decided() const { return decided_; }
   // Goes with a generated frame's time: what it ran on, and which measurement it belongs to. 0: not wanted.
   uint32_t Tag(bool first) const {
@@ -48,7 +51,8 @@ class Choice {
     for (const auto& side : times_)
       if (side[1].size() < kSamples || (frames_ > 1 && side[0].size() < kSamples)) return false;
     for (int i = 0; i < 2; ++i) milliseconds_[i] = PerFrame(i);
-    tensor_ = milliseconds_[1] < milliseconds_[0] * kWorthIt;
+    shaders_faster_ = milliseconds_[0] < milliseconds_[1] * kWorthIt;
+    tensor_ = true;
     return decided_ = true;
   }
   // GPU time of one generated frame, the first one's share included; 0 until decided.
@@ -59,7 +63,8 @@ class Choice {
   void Restart() {
     run_ = (run_ + 1) & 0xFFFFFFu;
     real_ = 0;
-    decided_ = tensor_ = false;
+    decided_ = shaders_faster_ = false;
+    tensor_ = true;
     milliseconds_[0] = milliseconds_[1] = 0;
     for (auto& side : times_)
       for (auto& list : side) list.clear();
@@ -76,7 +81,7 @@ class Choice {
 
   uint32_t width_ = 0, height_ = 0, frames_ = 0;
   uint32_t run_ = 0, real_ = 0;
-  bool decided_ = false, tensor_ = false;
+  bool decided_ = false, tensor_ = true, shaders_faster_ = false;
   double milliseconds_[2]{};              // [shaders, tensor cores]
   std::vector<uint64_t> times_[2][2];  // [shaders, tensor cores][later frames, first frame]
 };
