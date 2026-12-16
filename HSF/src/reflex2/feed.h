@@ -46,6 +46,7 @@ struct Info {
     std::atomic<int64_t> dlss_qpc{0};        // last DLSS (super resolution / ray reconstruction) evaluation
     std::atomic<int64_t> fg_qpc{0};          // last frame generation evaluation with interpolation on (NVIDIA's or XeMFG's)
     std::atomic<int64_t> constants_qpc{0};   // last Streamline constants with a camera
+    std::atomic<uint32_t> constants_index{0};  // ... and their frame's index
     std::atomic<int64_t> ngx_camera_qpc{0};  // last DLSS Ray Reconstruction camera matrices
     std::atomic<int64_t> sl_hudless_qpc{0};  // last Streamline HUD-less tag
     std::atomic<int> dlss_depth_inverted{-1};  // from the DLSS create flags (-1 unknown)

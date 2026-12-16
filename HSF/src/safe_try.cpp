@@ -20,6 +20,7 @@ LogFunction g_log = nullptr;
 uint32_t g_pid = 0;
 uint64_t g_test_now = 0;  // the test's clock for Begin, 0 = the real one
 bool g_enabled = true;
+bool g_blamed = false;  // BlameDeadLaunch has run
 
 struct Path {
   char name[32];
@@ -76,6 +77,57 @@ void ClearMark(Path& p) {
   p.marked = false;
 }
 
+// A mark is this launch's pid, and which mark of the launch it is: "6364:2". Up to 0.12 it was the pid alone, which counts as 0.
+struct Mark {
+  char name[32];
+  uint32_t pid;
+  uint32_t order;
+};
+
+int ReadMarks(Mark* marks, int max) {
+  static wchar_t s_section[4096];  // under g_lock
+  const DWORD length = GetPrivateProfileSectionW(g_section, s_section, static_cast<DWORD>(std::size(s_section)), g_file);
+  int count = 0;
+  for (const wchar_t* line = s_section; *line != 0 && line < s_section + length && count < max; line += std::wcslen(line) + 1) {
+    const wchar_t* const equals = std::wcschr(line, L'=');
+    if (equals == nullptr || equals - line < 8 || std::wcsncmp(equals - 7, L"_trying", 7) != 0) continue;
+    const size_t name_length = static_cast<size_t>(equals - 7 - line);
+    if (name_length >= sizeof(marks[0].name)) continue;
+    Mark& m = marks[count];
+    for (size_t i = 0; i < name_length; ++i) m.name[i] = static_cast<char>(line[i]);
+    m.name[name_length] = 0;
+    m.pid = static_cast<uint32_t>(std::wcstoul(equals + 1, nullptr, 10));
+    const wchar_t* const colon = std::wcschr(equals + 1, L':');
+    m.order = colon != nullptr ? static_cast<uint32_t>(std::wcstoul(colon + 1, nullptr, 10)) : 0;
+    if (m.pid != 0) ++count;
+  }
+  return count;
+}
+
+// Marks left by a launch that is gone: it ended while those ways were new. Only the one begun last goes off, as the ones before it had already got through their start;
+// if that was not the cause, the next crash turns off the one before it. Once per launch, before the first way is allowed.
+void BlameDeadLaunch() {
+  Mark marks[16];
+  const int count = ReadMarks(marks, static_cast<int>(std::size(marks)));
+  for (int i = 0; i < count; ++i) {
+    const Mark& m = marks[i];
+    if (m.pid == g_pid || Alive(m.pid)) continue;
+    bool last = true;
+    for (int k = 0; k < count; ++k) last = last && !(marks[k].pid == m.pid && marks[k].order > m.order);
+    wchar_t key[64];
+    Key(m.name, L"trying", key, 64);
+    WritePrivateProfileStringW(g_section, key, nullptr, g_file);
+    if (!last) {
+      Say("safe try: %s was new too when the last launch of %ls ended, but something newer is blamed, so it stays on", m.name, g_section);
+      continue;
+    }
+    Key(m.name, L"off", key, 64);
+    if (GetPrivateProfileIntW(g_section, key, 0, g_file) != 0) continue;
+    WritePrivateProfileStringW(g_section, key, L"1", g_file);
+    Say("safe try: the last launch of %ls ended while trying %s, so %s stays off for this game from now on (the old way is used)", g_section, m.name, m.name);
+  }
+}
+
 // Up to 0.12 the tensor cores were a step here too (X1_tensor), so any crash in their first 30 s turned them off for that game. They no longer are:
 // what an older HSF wrote for this game goes.
 void DropTensorStep() {
@@ -99,6 +151,7 @@ void Setup(const wchar_t* file, LogFunction log, uint32_t pid) {
   const wchar_t* const slash = std::wcsrchr(exe, L'\\');
   wcsncpy_s(g_section, slash != nullptr ? slash + 1 : exe, _TRUNCATE);
   for (Path& p : g_paths) p = Path{};
+  g_blamed = false;
   DropTensorStep();
 }
 
@@ -178,6 +231,11 @@ const Step STEPS[] = {
      "OFF: HSF uses only what the game sends its Streamline. Games that send their own\n"
      "motion lose nothing; others fall back to HSF's flow.\n\n"
      "Applies after a game restart."},
+    {"R1_reflex2", "REFLEX 2",
+     "Games with their own Streamline, with REFLEX 2 on.\n\n"
+     "ON: the REFLEX 2 button works. It starts NVIDIA's Frame Warp on the game's own DLSS.\n\n"
+     "OFF: no REFLEX 2 in this game. Everything else works as before.\n\n"
+     "Applies after a game restart."},
     {"H1_plugin", "PLUGIN HOOK",
      "Games with their own Streamline.\n\n"
      "ON: HSF takes DLSS-G's settings call where Streamline asks DLSS-G's plugin\n"
@@ -230,6 +288,10 @@ const char* Describe(const char* name) {
 bool Allowed(const char* name) {
   Lock lock;
   if (g_file[0] == 0 || !g_enabled) return true;
+  if (!g_blamed) {
+    g_blamed = true;
+    BlameDeadLaunch();
+  }
   Path* const p = Find(name, true);
   if (p == nullptr) return true;
   if (p->read) return p->allowed;
@@ -237,18 +299,6 @@ bool Allowed(const char* name) {
   wchar_t key[64];
   Key(name, L"off", key, 64);
   p->allowed = GetPrivateProfileIntW(g_section, key, 0, g_file) == 0;
-  // A mark left by a launch that is gone: it ended while trying this way.
-  Key(name, L"trying", key, 64);
-  const uint32_t pid = GetPrivateProfileIntW(g_section, key, 0, g_file);
-  if (pid != 0 && pid != g_pid && !Alive(pid)) {
-    WritePrivateProfileStringW(g_section, key, nullptr, g_file);
-    if (p->allowed) {
-      p->allowed = false;
-      Key(name, L"off", key, 64);
-      WritePrivateProfileStringW(g_section, key, L"1", g_file);
-      Say("safe try: the last launch of %ls ended while trying %s, so %s stays off for this game from now on (the old way is used)", g_section, name, name);
-    }
-  }
   if (!p->allowed) {
     Key(name, L"off", key, 64);
     if (GetPrivateProfileIntW(g_section, key, 0, g_file) == 2) Say("safe try: %s is off for this game (turned off in the panel): the old way is used", name);
@@ -262,9 +312,13 @@ void Begin(const char* name) {
   if (g_file[0] == 0 || !g_enabled) return;
   Path* const p = Find(name, true);
   if (p == nullptr || p->marked || p->since != 0) return;
-  wchar_t key[64], value[16];
+  Mark marks[16];
+  uint32_t order = 1;
+  for (int i = ReadMarks(marks, static_cast<int>(std::size(marks))) - 1; i >= 0; --i)
+    if (marks[i].pid == g_pid && marks[i].order >= order) order = marks[i].order + 1;
+  wchar_t key[64], value[24];
   Key(name, L"trying", key, 64);
-  std::swprintf(value, 16, L"%u", g_pid);
+  std::swprintf(value, 24, L"%u:%u", g_pid, order);
   WritePrivateProfileStringW(g_section, key, value, g_file);
   p->marked = true;
   p->since = g_test_now != 0 ? g_test_now : GetTickCount64();

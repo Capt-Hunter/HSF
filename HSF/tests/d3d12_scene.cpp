@@ -85,6 +85,7 @@ struct Options {
   bool layer_hud = false;
   float turn = 0.0f;  // degrees a second
   bool no_fg = false;
+  bool mirrored_depth = false;  // the depth texture has near at 1 while the projection sent has it at 0 (AC Shadows)
   enum class Dlss { kNone, kSl, kNgx } dlss = Dlss::kNone;
 };
 
@@ -112,6 +113,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--layer-hud") o.draw_hud = o.layer_hud = true;
     else if (a == L"--turn" && more) o.turn = static_cast<float>(_wtof(argv[++i]));
     else if (a == L"--no-fg") o.no_fg = true;
+    else if (a == L"--mirrored-depth") o.mirrored_depth = true;
     else if (a == L"--dlss" && more) {
       const std::wstring how = argv[++i];
       if (how == L"sl") o.dlss = Options::Dlss::kSl;
@@ -509,7 +511,7 @@ int wmain(int argc, wchar_t** argv) {
   ComPtr<ID3D12Resource> motion = MakeTexture(device.Get(), rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
   D3D12_CLEAR_VALUE depth_clear{};
   depth_clear.Format = DXGI_FORMAT_D32_FLOAT;
-  depth_clear.DepthStencil.Depth = 1.0f;
+  depth_clear.DepthStencil.Depth = o.mirrored_depth ? 0.0f : 1.0f;
   ComPtr<ID3D12Resource> depth = MakeTexture(device.Get(), rw, rh, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, READ, &depth_clear);
   ComPtr<ID3D12Resource> upscaled;
   if (dlss) upscaled = MakeTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, READ, nullptr);
@@ -703,7 +705,7 @@ int wmain(int argc, wchar_t** argv) {
     list->ClearRenderTargetView(rtv(BUFFERS), background, 0, nullptr);
     const float still_motion[4] = {0, 0, 0, 0};
     list->ClearRenderTargetView(rtv(BUFFERS + 1), still_motion, 0, nullptr);
-    list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, o.mirrored_depth ? 1.0f - 1.0f : 1.0f, 0, 0, nullptr);
     // A turning camera: columns every 10 degrees around it, far away, each in one of six colours. Its time is this frame's, as a game's simulation has it.
     const float yaw = static_cast<float>(t) * o.turn * 0.01745329f;
     const float vfov = 1.0f, focal = static_cast<float>(rh) * 0.5f / std::tan(vfov * 0.5f);
@@ -728,7 +730,7 @@ int wmain(int argc, wchar_t** argv) {
         const D3D12_RECT r{x, y, x + box / 2, y + box / 2};
         const float grey[4] = {0.3f * bright, 0.3f * bright, 0.3f * bright, 1.0f};
         list->ClearRenderTargetView(rtv(BUFFERS), grey, 1, &r);
-        list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.8f, 0, 1, &r);
+        list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, o.mirrored_depth ? 1.0f - 0.8f : 0.8f, 0, 1, &r);
       }
     }
     // Moving boxes in front: motion points back to where each pixel was last frame, in pixels.
@@ -742,7 +744,7 @@ int wmain(int argc, wchar_t** argv) {
       const float back_motion[4] = {-speed * (1.0f + 0.5f * b), 0, 0, 0};
       list->ClearRenderTargetView(rtv(BUFFERS), colour, 1, &r);
       list->ClearRenderTargetView(rtv(BUFFERS + 1), back_motion, 1, &r);
-      list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.3f, 0, 1, &r);
+      list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, o.mirrored_depth ? 1.0f - 0.3f : 0.3f, 0, 1, &r);
     }
     D3D12_RESOURCE_BARRIER to_read[] = {Transition(scene.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ),
                                         Transition(motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ),
@@ -795,7 +797,7 @@ int wmain(int argc, wchar_t** argv) {
         c.clipToCameraView[2] = sl::float4(0, 0, 0, -(fp - n) / (n * fp));
         c.clipToCameraView[3] = sl::float4(0, 0, 1, 1 / n);
       }
-      c.depthInverted = sl::Boolean::eFalse;
+      c.depthInverted = o.mirrored_depth ? sl::Boolean::eTrue : sl::Boolean::eFalse;
       c.cameraMotionIncluded = sl::Boolean::eTrue;
       c.motionVectors3D = sl::Boolean::eFalse;
       c.reset = count == 0 ? sl::Boolean::eTrue : sl::Boolean::eFalse;

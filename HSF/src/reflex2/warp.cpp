@@ -55,7 +55,7 @@ namespace {
 
 constexpr int kSlots = 4;                 // game-queue frames the add-on can have in flight
 constexpr UINT kSlotDescriptors = 44;
-constexpr int kDepthEntries = 3;          // ring of DLSS depth copies (weapon mask)
+constexpr int kDepthEntries = 5;          // ring of DLSS depth copies: the game may be a few frames ahead of the screen
 constexpr UINT kDepthSets = 16;           // descriptor sets for the depth copies recorded into game lists
 constexpr UINT kDepthSetSize = 8;
 constexpr UINT kDepthBase = kSlots * kSlotDescriptors;
@@ -692,6 +692,7 @@ struct DepthEntry {
     uint32_t tex_w = 0, tex_h = 0, w = 0, h = 0;
     bool inverted = true;
     uint64_t frame = ~0ull;
+    uint32_t game_frame = 0;  // hooks::game_frame() as it was copied
     int64_t camera_qpc = 0;
 };
 std::mutex g_depth_mutex;
@@ -734,6 +735,20 @@ uint64_t g_hud_untrusted_until = 0;
 // HUD-less pictures (by source) that have kept a real HUD in place: when more of the screen than the limit differs
 // from one of them, a menu or another large UI is on screen (not a picture that does not match).
 bool g_hud_proven[4] = {};
+// With frame generation: how often each of HSF's own copies (not the game's tag) gave a HUD mask within and over the limit. One that is mostly over it is not the picture
+// under the HUD (AC Shadows: 4 of 5 were over), and using it now and then makes the HUD and the picture jump. It is dropped for the rest of the run.
+uint32_t g_copy_good[4] = {}, g_copy_bad[4] = {};
+std::atomic<bool> g_copy_dropped[4];
+constexpr uint32_t kDropAfter = 40;
+void judge_copy(HudSource source, bool within, float coverage) {
+    const int i = int(source);
+    if (i <= 0 || i >= 4 || g_copy_dropped[i].load()) return;
+    ++(within ? g_copy_good : g_copy_bad)[i];
+    if (g_copy_bad[i] < kDropAfter || g_copy_bad[i] <= g_copy_good[i]) return;
+    g_copy_dropped[i] = true;
+    logf(Log::info, "HUD: %s does not match what the game shows (%u of %u frames differ in more than %.0f%% of the screen, the last in %.0f%%): not used any more this run",
+         hud_source_name(source), g_copy_bad[i], g_copy_bad[i] + g_copy_good[i], g_settings.hud_max_coverage * 100.0f, coverage * 100.0f);
+}
 constexpr float kRealHud = 0.005f;  // less: no HUD at all (or the "HUD-less" picture is the finished frame)
 uint64_t g_big_ui_until = 0;        // (frame) Frame Warp pauses: a menu or another large UI on screen
 bool g_latewarp_dll = false;
@@ -1936,7 +1951,12 @@ void pick_camera(Prep& p) {
 // Called under g_depth_mutex. A newer evaluation can already be recorded before a
 // present. Direct hosts have no Streamline token, so use the shared evaluation stamp.
 int depth_copy_for(const Prep& p) {
-    if (!p.cam.ngx) return g_depth_latest;
+    if (!p.cam.ngx) {
+        if (p.by_index)  // the game may already have drawn a frame or two more
+            for (int i = 0; i < kDepthEntries; ++i)
+                if (g_depth[i].tex && g_depth[i].game_frame == p.present_index && g_depth[i].frame != ~0ull && g_depth[i].frame + 32 >= p.frame) return i;
+        return g_depth_latest;
+    }
     if (!current_direct_camera(p)) return -1;
     for (int i = 0; i < kDepthEntries; ++i)
         if (g_depth[i].camera_qpc == p.cam.qpc && g_depth[i].frame == p.cam.present) return i;
@@ -2249,6 +2269,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             const bool within = g_last_coverage <= g_settings.hud_max_coverage;
             if (g_fg.on) {
                 if (!within) ++g_fg.rejected;
+                if (!s.stats_native) judge_copy(s.stats_source, within, g_last_coverage);
                 if (s.stats_native && g_fg.by_index && g_fg.index - s.stats_index <= kSlots) {
                     g_fg.menu.observe(s.stats_index, !within);
                     g_big_ui_until = g_fg.menu.paused ? p.frame + 16 : 0;
@@ -2389,7 +2410,8 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     if (g_settings.weapon_mask || (g_settings.use_depth && !p.depth_match)) {
         std::lock_guard<std::mutex> lock(g_depth_mutex);
         const int k = depth_copy_for(p);
-        if (k >= 0 && g_depth[k].tex && g_depth[k].frame != ~0ull && (p.grouped_camera || g_depth[k].frame + 2 >= p.frame)) {
+        if (k >= 0 && g_depth[k].tex && g_depth[k].frame != ~0ull &&
+            (p.grouped_camera || (p.by_index && g_depth[k].game_frame == p.present_index) || g_depth[k].frame + 2 >= p.frame)) {
             p.depth_tex = g_depth[k].tex;
             p.depth_w = g_depth[k].w;
             p.depth_h = g_depth[k].h;
@@ -3349,6 +3371,7 @@ std::atomic<uint64_t> g_fg_copy{0};
 
 bool Warp::wants_capture(HudSource source) const {
     if (!g_settings.enabled || !g_settings.hud_enable || !g_dev.ready.load(std::memory_order_relaxed)) return false;
+    if (int(source) < 4 && g_copy_dropped[int(source)].load(std::memory_order_relaxed)) return false;
     if (saving_fg_tags()) return ms_since(hooks::g_info.sl_hudless_qpc.load()) > 1000.0;
     const int cur = g_hud_latest.load();
     return !(cur >= 0 && g_hud_frame[cur].load() == g_presents.load() && g_hud_source[cur].load() > int(source));
@@ -3463,10 +3486,15 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     barrier(list, e.tex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
 
+    static bool logged = false;
+    if (!logged) logf(Log::info, "depth: copied after the game's DLSS (%ux%u format %u), as the game tags none", w, h, unsigned(dd.Format));
+    logged = true;
+
     e.w = w;
     e.h = h;
     e.inverted = inverted;
     e.frame = g_presents.load();
+    e.game_frame = uint32_t(hooks::game_frame());
     e.camera_qpc = camera_qpc;
     g_depth_latest = k;
 }

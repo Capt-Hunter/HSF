@@ -133,6 +133,9 @@ Stats GetStats();
 // frame generation (slDLSSGSetOptions on), ray reconstruction (slEvaluateFeature for DLSS-RR). For the menu's MOD STACK. 0 until the game asks.
 constexpr uint32_t GAME_DLSS_SR = 1, GAME_DLSS_FG = 2, GAME_DLSS_RR = 4;
 uint32_t GameDlss();
+// This thread is inside the game's slEvaluateFeature for DLSS or ray reconstruction: the NGX call that comes out of it holds the vectors and depth HSF already has
+// from that evaluate.
+bool InGameDlssEvaluate();
 // Real frames the game has made so far (new frame tokens). No lock: cheap enough for every present. On this route ReShade also sees DLSS-G's generated frames,
 // so this, not ReShade's present count, is the real frame count.
 uint64_t GameFrames();

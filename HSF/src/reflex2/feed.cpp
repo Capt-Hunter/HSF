@@ -333,8 +333,11 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
 }
 
 // View distance w of a depth value d: w = |b / (d - a)|. From the projection matrix when it is a
-// perspective one, otherwise from the near and far planes.
-bool linearization(const float* m, float near_plane, float far_plane, int inverted, float& a, float& b) {
+// perspective one, otherwise from the near and far planes. `mirrored`: the matrix has near at 0 while the depth texture
+// has it at 1, or the other way round (AC Shadows), so the matrix's depth is 1 - d. Taken as it is, such a matrix puts
+// the whole scene right in front of the camera, and the smallest movement of the eye throws the picture aside.
+bool linearization(const float* m, float near_plane, float far_plane, int inverted, float& a, float& b, bool& mirrored) {
+    mirrored = false;
     const auto one = [](float v) { return std::fabs(std::fabs(v) - 1.0f) < 1e-3f; };
     const auto zero = [](float v) { return std::fabs(v) < 1e-5f; };
     // Row vectors (clip = v * P): clip.w = z * P[2][3], clip.z = z * P[2][2] + P[3][2].
@@ -351,6 +354,12 @@ bool linearization(const float* m, float near_plane, float far_plane, int invert
     if (c != 0.0f && std::isfinite(m[10]) && std::isfinite(bb) && std::fabs(bb) > 1e-12f) {
         a = m[10] / c;
         b = bb;
+        const bool near_at_one = std::fabs(1.0f - a) > std::fabs(a);  // the larger |d - a| is the nearer one
+        if (inverted >= 0 && near_at_one != (inverted == 1)) {
+            a = 1.0f - a;
+            b = -b;
+            mirrored = true;
+        }
         return true;
     }
     if (!(near_plane > 0.0f) || near_plane > 1e30f || inverted < 0) return false;
@@ -435,7 +444,9 @@ bool decode_camera(const float in_w[16], const float in_p[16], int inverted, cam
     c.aspect = std::fabs(p[5] / p[0]);
     if (!(c.vfov > 0.05f && c.vfov < 3.0f && c.aspect > 0.1f && c.aspect < 16.0f)) return false;
     c.inverted = inverted;
-    c.depth_ok = linearization(p, 0.0f, 0.0f, inverted, c.lin_a, c.lin_b);
+    // Only a flag the game really gave can overrule its matrix.
+    bool mirrored = false;
+    c.depth_ok = linearization(p, 0.0f, 0.0f, g_info.dlss_depth_inverted.load() >= 0 ? inverted : -1, c.lin_a, c.lin_b, mirrored);
     if (c.depth_ok) {
         const auto dist = [&](float d) {
             const float d2 = std::fabs(c.lin_b / (d - c.lin_a));
@@ -507,13 +518,15 @@ void handle_constants(const void* values, uint32_t index, uint32_t vp) {
     if (ok(proj[0]) && ok(proj[5]) && std::fabs(proj[0]) > 0.05f && std::fabs(proj[5]) > 0.05f) {
         c.vfov = 2.0f * std::atan(1.0f / std::fabs(proj[5]));
         c.aspect = std::fabs(proj[5] / proj[0]);
+        g_info.constants_index = index;
         g_info.constants_qpc = c.qpc;
     }
     if (inverted == 0 || inverted == 1) {
         c.inverted = inverted;
         g_info.sl_depth_inverted = inverted;
     }
-    c.depth_ok = linearization(proj, planes[0], planes[1], c.inverted, c.lin_a, c.lin_b);
+    bool mirrored = false;
+    c.depth_ok = linearization(proj, planes[0], planes[1], c.inverted, c.lin_a, c.lin_b, mirrored);
     // Only use 2D, current-to-previous vectors with camera motion, outside a history reset.
     uint8_t flags[3]{};  // cameraMotionIncluded, motionVectors3D, reset
     if (character_protection(g_settings) && c.has_index && c.inverted >= 0 &&
@@ -521,6 +534,11 @@ void handle_constants(const void* values, uint32_t index, uint32_t vp) {
         safe_read(b + 224, c.clip_to_prev, sizeof(c.clip_to_prev)) && safe_read(b + 360, c.mv_scale, sizeof(c.mv_scale))) {
         c.motion_ok = true;
         for (float v : c.clip_to_prev) c.motion_ok &= ok(v);
+        if (mirrored)  // it takes the matrix's depth, 1 - d: made to take the depth texture's d
+            for (int i = 0; i < 4; ++i) {
+                c.clip_to_prev[12 + i] += c.clip_to_prev[8 + i];
+                c.clip_to_prev[8 + i] = -c.clip_to_prev[8 + i];
+            }
         for (float s : c.mv_scale) c.motion_ok &= ok(s) && std::fabs(s) > 1e-8f && std::fabs(s) <= 4.0f;
     }
     if (c.depth_ok) {
@@ -549,6 +567,10 @@ void handle_constants(const void* values, uint32_t index, uint32_t vp) {
     }
     camera::on_constants(c);
 
+    static std::atomic<int> told{-1};
+    if (c.depth_ok && c.vfov > 0.0f && told.exchange(int(mirrored)) != int(mirrored))
+        logf(Log::info, "Streamline camera: the projection has near at %d, the depth texture at %d%s", mirrored == (c.inverted == 1) ? 0 : 1, c.inverted == 1 ? 1 : 0,
+             mirrored ? ": its depth is turned round" : "");
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) == 0) {
         logf(Log::info,
@@ -728,7 +750,15 @@ bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc) {
 uint64_t game_frame() {
     if (ms_since(g_info.tagged_qpc.load(std::memory_order_relaxed)) < 1000.0) return g_info.tagged_index.load(std::memory_order_relaxed);
     const uint64_t presented = presented_frame(true);
-    return presented ? presented + 1 : g_warp.present_count();
+    if (!presented) return g_warp.present_count();
+    // A game that tags no depth (AC Shadows) still sends the camera of the frame it draws. With the graphics card at its limit that frame is two or more ahead
+    // of the one on the screen, and "the next one" gives a HUD-less copy the number of the wrong frame.
+    if (ms_since(g_info.constants_qpc.load(std::memory_order_relaxed)) < 1000.0) {
+        const uint32_t drawn = g_info.constants_index.load(std::memory_order_relaxed);
+        const int32_t ahead = int32_t(drawn - uint32_t(presented));
+        if (ahead >= 1 && ahead <= 6) return drawn;
+    }
+    return presented + 1;
 }
 
 bool present_frame(uint32_t& index, bool frame_generation) {

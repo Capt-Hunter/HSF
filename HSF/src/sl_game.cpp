@@ -864,6 +864,8 @@ void TagForGeneration(const sl::FrameToken& frame, const sl::BaseStructure** inp
   }
 }
 
+thread_local int t_dlss_evaluates = 0;  // InGameDlssEvaluate
+
 sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const sl::BaseStructure** inputs, uint32_t count, sl::CommandBuffer* cmd) {
   InFlight in_flight;
   g_last_frame.store(&frame, std::memory_order_relaxed);
@@ -931,7 +933,10 @@ sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const 
     g_evaluate_streak.fetch_add(1, std::memory_order_relaxed);
     TagForGeneration(frame, inputs, count, cmd);
   }
+  const bool dlss = feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR;
+  if (dlss) ++t_dlss_evaluates;
   const sl::Result result = g_real_evaluate(feature, frame, inputs, count, cmd);
+  if (dlss) --t_dlss_evaluates;
   Lock lock;
   NoteResult("slEvaluateFeature", result);
   return result;
@@ -1692,6 +1697,7 @@ void SetScoreGuard(bool on) {
 }
 
 void SetVectorsHook(VectorsHook hook) { g_vectors_hook.store(hook, std::memory_order_release); }
+bool InGameDlssEvaluate() { return t_dlss_evaluates > 0; }
 void SetGameWatch(const GameWatch* watch) { g_game_watch.store(watch, std::memory_order_release); }
 
 void NoteScore(float warp, float none, float better, float worse, float moving, int kind) {

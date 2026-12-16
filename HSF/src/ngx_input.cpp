@@ -220,7 +220,45 @@ void CopyOn(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resou
 
 std::atomic<const Watch*> g_watch{nullptr};
 std::atomic<CreatedFn> g_created_fn{nullptr};
+std::atomic<SkipCopiesFn> g_skip_copies{nullptr};
 std::recursive_mutex g_call_mutex;
+
+// Which feature handles are the upscaler's. Streamline gives DLSS and frame generation one parameter block, so a frame generation call still holds the MotionVectors and
+// Depth of the last DLSS call. Copying those was reading textures the game may have freed since: AC Shadows frees them when its loading screen turns DLSS off, and the
+// next frame generation call then faulted the GPU.
+struct HandleKind {
+  const void* handle;
+  bool upscaler;
+};
+SRWLOCK g_kinds_lock = SRWLOCK_INIT;
+HandleKind g_kinds[64];
+int g_kinds_next = 0;
+void RememberKind(const void* handle, bool upscaler) {
+  if (handle == nullptr) return;
+  AcquireSRWLockExclusive(&g_kinds_lock);
+  HandleKind* slot = nullptr;
+  for (HandleKind& k : g_kinds)
+    if (k.handle == handle) slot = &k;
+  if (slot == nullptr) {
+    slot = &g_kinds[g_kinds_next];
+    g_kinds_next = (g_kinds_next + 1) % static_cast<int>(std::size(g_kinds));
+  }
+  *slot = {handle, upscaler};
+  ReleaseSRWLockExclusive(&g_kinds_lock);
+}
+bool IsUpscaler(const void* handle, const Parameter* parameters) {
+  int known = -1;
+  AcquireSRWLockShared(&g_kinds_lock);
+  for (const HandleKind& k : g_kinds)
+    if (handle != nullptr && k.handle == handle) known = k.upscaler ? 1 : 0;
+  ReleaseSRWLockShared(&g_kinds_lock);
+  if (known >= 0) return known != 0;
+  // Made before the hooks were in: its first call seen says. Only frame generation puts its own entries in the block.
+  unsigned int enabled = 0;
+  const bool upscaler = parameters == nullptr || parameters->Get("DLSSG.EnableInterp", &enabled) != NGX_SUCCESS;
+  RememberKind(handle, upscaler);
+  return upscaler;
+}
 
 int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Parameter* parameters, void** handle) {
   const Watch* const watch = g_watch.load(std::memory_order_acquire);
@@ -231,6 +269,7 @@ int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Param
     result = g_real_create(list, feature, parameters, handle);
   }
   const CreatedFn created = g_created_fn.load(std::memory_order_acquire);
+  if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, feature == 1 || feature == 13);  // super resolution, ray reconstruction
   if (created != nullptr && result == NGX_SUCCESS && handle != nullptr) created(feature, parameters, *handle);
   if (result == NGX_SUCCESS) NoteMade(feature, MADE_D3D12, _ReturnAddress());
   if (result == NGX_SUCCESS) {
@@ -249,7 +288,8 @@ void Publish(const Frame& f);
 // are, as NGX's rule says. The copy is handed over only if the call worked.
 int Evaluate(EvaluateFn real, ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
   Frame f;
-  const bool taken = Record(list, parameters, f);
+  const SkipCopiesFn skip = g_skip_copies.load(std::memory_order_acquire);
+  const bool taken = (skip == nullptr || !skip()) && IsUpscaler(handle, parameters) && Record(list, parameters, f);
   const Watch* const watch = g_watch.load(std::memory_order_acquire);
   alignas(16) unsigned char watch_bytes[WATCH_BYTES];
   if (watch != nullptr) watch->before(handle, parameters, watch_bytes);
@@ -377,6 +417,7 @@ bool Latest(Frame* out) {
 }
 
 void SetCreated(CreatedFn created) { g_created_fn.store(created, std::memory_order_release); }
+void SetSkipCopies(SkipCopiesFn skip) { g_skip_copies.store(skip, std::memory_order_release); }
 void SetWatch(const Watch* watch) { g_watch.store(watch, std::memory_order_release); }
 std::recursive_mutex& CallMutex() { return g_call_mutex; }
 bool Core(CoreCalls* out) {

@@ -79,7 +79,7 @@ int main() {
   Check(std::strcmp(st::Describe("T2_ngx_game_streamline"), "NGX MOTION") == 0 && std::strcmp(st::Describe("Z"), "Z") == 0, "plain names");
   const st::Step* steps = nullptr;
   const int step_count = st::Steps(&steps);
-  bool steps_ok = step_count == 6;
+  bool steps_ok = step_count == 7;
   for (int i = 0; i < step_count; ++i) steps_ok = steps_ok && steps[i].tip != nullptr && steps[i].tip[0] != 0;
   Check(steps_ok, "every step has a name and an explanation");
 
@@ -91,6 +91,26 @@ int main() {
   Check(!st::Allowed("G"), "next launch: G stays off");
   st::TurnBackOn("G");
   Check(st::State("G") == st::ON, "switch: G back on");
+
+  // Several ways new when a launch dies: only the one begun last goes off, and the one before it at the next crash.
+  DeleteFileW(file.c_str());
+  for (const char* const name : {"P", "Q", "R"}) {
+    if (name[0] == 'P') st::InitForTest(file.c_str(), nullptr, GONE_PID, 1000);
+    st::Begin(name);
+  }
+  st::InitForTest(file.c_str(), nullptr, GONE_PID - 4, 1000);
+  Check(st::Allowed("P") && st::Allowed("Q") && !st::Allowed("R"), "blame: only the way begun last goes off");
+  st::Begin("P");
+  st::Begin("Q");
+  st::InitForTest(file.c_str(), nullptr, GetCurrentProcessId(), 1000);
+  Check(st::Allowed("P") && !st::Allowed("Q") && !st::Allowed("R"), "blame: the next crash turns off the one before it");
+  st::InitForTest(file.c_str(), nullptr, GetCurrentProcessId(), 1000);
+  Check(st::Allowed("P") && !st::Allowed("Q") && !st::Allowed("R"), "blame: it stays so");
+  // Marks of 0.12 and older carry no order: they all go off, as before.
+  WritePrivateProfileStringW(section, L"S_trying", L"2147483632", file.c_str());
+  WritePrivateProfileStringW(section, L"T_trying", L"2147483632", file.c_str());
+  st::InitForTest(file.c_str(), nullptr, GetCurrentProcessId(), 1000);
+  Check(!st::Allowed("S") && !st::Allowed("T"), "blame: an older HSF's marks have no order, so both go off");
 
   // SafeTry=0: a way left marked by a dead launch is not turned off, and nothing is marked.
   st::InitForTest(file.c_str(), nullptr, GONE_PID, 1000);

@@ -19,6 +19,10 @@ void Start(LogFunction log);
 // Often, from the thread that presents: hooks _nvngx.dll once the game has loaded it.
 void Poll();
 void Stop(bool process_exiting);
+// Asked at each DLSS call, on its thread, before anything is recorded: true means HSF needs no copies of it (the game gives the same data another way, or only Reflex 2
+// wants the hooks). The call is still seen by the watch below. Null: every call is copied.
+using SkipCopiesFn = bool (*)();
+void SetSkipCopies(SkipCopiesFn skip);
 // Test only (hidden HSF.ini key NgxDepthShader): depth that could be copied goes through the conversion shader too, so the path D24 and D16
 // depth take can be tried in a game whose depth is D32.
 void ConvertAllDepth(bool on);

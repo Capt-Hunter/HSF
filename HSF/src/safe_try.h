@@ -1,7 +1,7 @@
 // New ways of doing something risky (a new kind of hook, say) are tried with the old way kept as the backup. Before a new way is first used in a launch, HSF marks it in
 // HSF_safe_try.ini next to HSF.ini, under the game's exe name. The mark goes once the game has run ~30 s since, or when HSF unloads or the game exits normally. A mark still
 // there at the next launch means that launch ended (a crash, most likely) while the new way was in use: from then on that way is off for this game and the old one is used,
-// which the log says once. HSF writes the file itself; nobody needs to edit it.
+// which the log says once. With several marks left, only the way begun last goes off. HSF writes the file itself; nobody needs to edit it.
 #pragma once
 
 #include <cstdint>
