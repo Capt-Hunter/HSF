@@ -39,6 +39,7 @@ Warp g_warp;
 
 const char* hud_source_name(HudSource s) {
     switch (s) {
+        case HudSource::pattern_merge: return "HSF's copy before the draw that puts the HUD onto the picture";
         case HudSource::pattern_layer: return "HSF's copy of the picture (the HUD is on its own layer)";
         case HudSource::pattern_final: return "HSF's copy before the HUD (the game's final texture)";
         case HudSource::pattern_backbuffer: return "HSF's copy before the HUD (back buffer)";
@@ -294,6 +295,13 @@ struct View {
     float eye[3] = {};
     bool valid = false;    // mouse or camera available, including live and predicted views
     bool sampled = false;  // the requested time was covered by input history
+    // Past the game's newest camera the turn is a guess (camera::Motion::guessed): before the limits, as used and without holding back.
+    struct Guess {
+        bool on = false;
+        float yaw = 0.0f, pitch = 0.0f, free_yaw = 0.0f, free_pitch = 0.0f, held_yaw = 0.0f, held_pitch = 0.0f, by_input = 0.0f;
+        float hold_turn = 1.0f, hold_mouse = 1.0f, hold_stick = 1.0f;
+        int64_t aim = 0, known = 0;
+    } guess;
 };
 
 // The direction of a view turned `yaw` right and `dpitch` up from the rendered camera (in its frame: x right, y up,
@@ -494,11 +502,14 @@ struct Slot {
     uint32_t stats_index = 0;
     bool stats_native = false;
     HudSource stats_source = HudSource::none;  // where the measured frame's HUD-less picture came from
+    CopyOrigin stats_origin;
     ComPtr<ID3D12Resource> held[7];           // game resources this slot's list reads
     std::mutex cam_mutex;
     CamParams cam;
     GameTarget target;
     std::atomic<bool> active{false};          // the latch thread keeps the matrix current
+    View::Guess guess;                        // the last turn written for this picture, under cam_mutex
+    bool turned = false;                      // a picture of frame generation that got a turn
 };
 
 struct Dev {
@@ -647,6 +658,7 @@ struct Frame {
     bool color_ok = false, depth_ok = false, last_ui_ok = false, native_ui = false;
     int64_t scene_tag = 0, color_time = 0;
     HudSource color_source = HudSource::streamline;
+    CopyOrigin color_origin;
     uint32_t color_index = 0, depth_index = 0, mask_index = 0;  // the game frame each snapshot belongs to
     float depth_near = 0, depth_far = 0;
     DepthPivot depth_pivot;
@@ -659,7 +671,7 @@ std::mutex g_hud_mutex;
 std::atomic<int> g_hud_latest{-1};
 std::atomic<uint64_t> g_hud_frame[2];
 std::atomic<int> g_hud_source[2];
-std::atomic<uint64_t> g_captures[int(HudSource::streamline) + 1];
+std::atomic<uint64_t> g_captures[kHudSources];
 
 // Either valid until present or copied into a texture we own at tag time.
 struct TagEntry {
@@ -674,6 +686,7 @@ struct TagEntry {
     bool stale = false;       // (pick_tag's result) tagged more than a couple of frames ago
     bool snapshot = false;
     HudSource source = HudSource::streamline;  // HUD-less pictures
+    CopyOrigin origin;
     uint64_t read_until = 0;
 };
 constexpr int kTagRing = 8;
@@ -734,17 +747,70 @@ float g_last_coverage = -1.0f;
 uint64_t g_hud_untrusted_until = 0;
 // HUD-less pictures (by source) that have kept a real HUD in place: when more of the screen than the limit differs
 // from one of them, a menu or another large UI is on screen (not a picture that does not match).
-bool g_hud_proven[4] = {};
+bool g_hud_proven[kHudSources] = {};
 // With frame generation: how often each of HSF's own copies (not the game's tag) gave a HUD mask within and over the limit. One that is mostly over it is not the picture
 // under the HUD (AC Shadows: 4 of 5 were over), and using it now and then makes the HUD and the picture jump. It is dropped for the rest of the run.
-uint32_t g_copy_good[4] = {}, g_copy_bad[4] = {};
-std::atomic<bool> g_copy_dropped[4];
+// The copy before the draw that merges the HUD is the right picture by how it is found, and a menu over the whole screen differs from it as much as a wrong one would: it
+// only rests for a while, and is dropped when it has been wrong every time.
+uint32_t g_copy_good[kHudSources] = {}, g_copy_bad[kHudSources] = {};
+std::atomic<bool> g_copy_dropped[kHudSources];
+std::atomic<int64_t> g_merge_rest_until{0};
+bool g_merge_was_good = false;
+uint32_t g_merge_rests = 0;
 constexpr uint32_t kDropAfter = 40;
+constexpr double kMergeRestMs = 5000.0;
+constexpr uint32_t kMergeRests = 24;  // two minutes of nothing but wrong ones
+
+// Which textures the copies came from and how well each matched what the game shows, for the next line in HSF.log.
+struct OriginCount {
+    HudSource source = HudSource::none;
+    CopyOrigin origin;
+    uint32_t good = 0, bad = 0;
+    float low = 1.0f, high = 0.0f, sum = 0.0f;
+};
+constexpr size_t kOrigins = 12;
+std::vector<OriginCount> g_origins;
+void count_origin(HudSource source, const CopyOrigin& origin, bool within, float coverage) {
+    OriginCount* c = nullptr;
+    for (OriginCount& o : g_origins)
+        if (o.source == source && o.origin == origin) c = &o;
+    if (!c) {
+        if (g_origins.size() >= kOrigins) return;
+        c = &g_origins.emplace_back();
+        c->source = source;
+        c->origin = origin;
+    }
+    ++(within ? c->good : c->bad);
+    c->low = std::min(c->low, coverage);
+    c->high = std::max(c->high, coverage);
+    c->sum += coverage;
+}
+void log_origins() {
+    for (const OriginCount& o : g_origins)
+        logf(Log::info, "HUD copies: %s, texture %llx (layer %llx, state 0x%X, last thread %u): %u match, %u over the limit; %.1f%% to %.1f%% of the screen differs, %.1f%% on average",
+             hud_source_name(o.source), static_cast<unsigned long long>(o.origin.texture), static_cast<unsigned long long>(o.origin.layer), o.origin.state, o.origin.thread, o.good, o.bad,
+             o.low * 100.0f, o.high * 100.0f, o.sum * 100.0f / float(std::max(1u, o.good + o.bad)));
+    g_origins.clear();
+}
+
 void judge_copy(HudSource source, bool within, float coverage) {
     const int i = int(source);
-    if (i <= 0 || i >= 4 || g_copy_dropped[i].load()) return;
+    if (i <= 0 || i >= int(HudSource::streamline) || g_copy_dropped[i].load()) return;
     ++(within ? g_copy_good : g_copy_bad)[i];
-    if (g_copy_bad[i] < kDropAfter || g_copy_bad[i] <= g_copy_good[i]) return;
+    if (source == HudSource::pattern_merge && within) {
+        g_merge_was_good = true;
+        g_copy_bad[i] = 0;
+    }
+    if (g_copy_bad[i] < kDropAfter || (source != HudSource::pattern_merge && g_copy_bad[i] <= g_copy_good[i])) return;
+    if (source == HudSource::pattern_merge && (g_merge_was_good || ++g_merge_rests < kMergeRests)) {
+        g_copy_bad[i] = 0;
+        g_merge_rest_until = qpc_now() + int64_t(kMergeRestMs / 1000.0 * double(qpc_freq()));
+        static int logs = 0;
+        if (logs++ < 10)
+            logf(Log::info, "HUD: %s differs in %.0f%% of the screen for %u frames (a menu, or the wrong picture): the next try in %.0f s", hud_source_name(source), coverage * 100.0f,
+                 kDropAfter, kMergeRestMs / 1000.0);
+        return;
+    }
     g_copy_dropped[i] = true;
     logf(Log::info, "HUD: %s does not match what the game shows (%u of %u frames differ in more than %.0f%% of the screen, the last in %.0f%%): not used any more this run",
          hud_source_name(source), g_copy_bad[i], g_copy_bad[i] + g_copy_good[i], g_settings.hud_max_coverage * 100.0f, coverage * 100.0f);
@@ -810,6 +876,7 @@ constexpr double kDifferenceLifetimeMs = 250.0;  // never carry a difference mas
 constexpr uint32_t kFgLatePlaces = 2;
 
 void bury(ComPtr<ID3D12Resource>&& r);
+void log_guesses();
 
 void track_fg() {
     const int64_t last_fg = hooks::g_info.fg_qpc.load();
@@ -833,7 +900,7 @@ void track_fg() {
         g_frame.color_ok = g_frame.depth_ok = g_frame.character_ok = g_frame.last_ui_ok = false;
         g_frame.scene_tag = g_frame.color_time = 0;
         g_frame.previous_ok = false;
-        std::fill_n(g_hud_proven, 4, false);
+        std::fill_n(g_hud_proven, kHudSources, false);
         g_frame.depth_pivot = {};
         g_frame.protection = {};
         for (Slot& s : g_dev.slots) {
@@ -886,6 +953,8 @@ void track_fg() {
              (unsigned long long)g_fg.sizes[7], cadence.size, g_fg.made, g_fg.own, g_fg.unknown, g_fg.lost, g_fg.unmatched,
              g_fg.masks, g_fg.differences, g_fg.rejected, g_fg.composed, g_fg.tag_first, g_fg.tag_not_yet, g_fg.tag_newer,
              g_fg.tag_late, g_fg.tag_copied, g_fg.reused, g_fg.bare);
+        log_origins();
+        log_guesses();
         logf(Log::info, "FG pictures: recovered previous camera for %llu groups, %llu pictures without a safe correction, "
              "%llu with matched depth, %llu with character protection", g_fg.recovered, g_fg.untimed,
              g_fg.paired_depth, g_fg.protected_pictures);
@@ -1075,6 +1144,7 @@ bool camera_view_at(CamParams& c, int64_t aim, int64_t now, bool mouse, bool mov
     options.fit_local = c.direct && c.depth && c.orbit == 0 && g_settings.pivot_mode == 0;
     options.depth_pivot = c.depth_pivot;
     options.smooth_picture = phase && c.character_mask;
+    options.careful = c.grouped;
     if (!camera::motion_at(aim, c.base, c.direct || !mouse, m, options)) return false;
     if (m.local_orbit > 0) c.orbit = m.local_orbit;
     if (phase) *phase = m.phase;
@@ -1083,6 +1153,7 @@ bool camera_view_at(CamParams& c, int64_t aim, int64_t now, bool mouse, bool mov
     v.sampled = m.sampled;
     v.yaw = m.yaw;
     v.pitch = m.pitch;
+    v.guess = {m.guessed, m.yaw, m.pitch, m.free_yaw, m.free_pitch, m.held_yaw, m.held_pitch, m.by_input, m.hold_turn, m.hold_mouse, m.hold_stick, aim, m.known};
     // If translation didn't fit the observed turn, adding its residual back
     // can cancel the depth-derived orbit. Keep straight travel and fade it out on turns.
     if (move) {
@@ -1203,7 +1274,9 @@ bool latch_slot(Slot& s, uint64_t done, int64_t now, int64_t x, int64_t y) {
         s.active.store(false, std::memory_order_relaxed);
         return false;
     }
-    write_matrix_view(s.matrix_ptr, s.cam, game_view(now, s.cam, s.target, x, y));
+    const View v = game_view(now, s.cam, s.target, x, y);
+    write_matrix_view(s.matrix_ptr, s.cam, v);
+    s.guess = v.guess;
     return true;
 }
 
@@ -1212,6 +1285,7 @@ bool latch_once() {
     g_input.read(x, y);
     const int64_t now = qpc_now();
     camera::record_mouse(now, x, y);
+    camera::record_stick(now);
     // Moved, not just nudged: a few counts from where it last moved (sensor noise, a bumped desk stay below).
     static int64_t anchor_x = 0, anchor_y = 0;
     const int64_t moved = (x > anchor_x ? x - anchor_x : anchor_x - x) + (y > anchor_y ? y - anchor_y : anchor_y - y);
@@ -2109,7 +2183,8 @@ bool saving_fg_tags() {
 // A volatile tag can be overwritten as soon as the tagging call returns.
 // Copy only plane zero while it is valid. No dispatch or descriptor changes
 // on the game's list. The group's first present converts this into its own snapshot.
-bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSource source = HudSource::streamline) {
+bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSource source = HudSource::streamline,
+                     const CopyOrigin& origin = {}) {
     // Both colour snapshots may already be copy sources without being compute shader inputs.
     const bool color = t.type == 2;
     if (!t.has_index || !t.list || !saving_fg_tags() ||
@@ -2196,6 +2271,7 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSo
     e.qpc = qpc_now();
     e.scene_tag = scene_tag;
     e.source = source;
+    e.origin = origin;
     e.read_until = 0;
     return true;
 }
@@ -2239,6 +2315,129 @@ void read_depth_probes(int oldest, uint64_t done) {
 }
 
 // Takes a free slot, resets its list and picks this frame's HUD-less picture, depth and camera.
+// How good the guesses are. A turn that had to be guessed is kept until the game's camera for that moment is there, then compared with it: the turn that was used,
+// and the one without holding back (the rule before), so that one run tells which is better. In pixels at the middle of the picture, after the limits: what is seen.
+struct GuessCheck {
+    struct Kept {
+        bool on = false;
+        CamParams cam;
+        GameTarget target;
+        View::Guess guess;
+        uint32_t w = 0, h = 0;
+    } kept[32];
+    int next = 0;
+    struct Sum {
+        double off = 0.0, most = 0.0, beyond = 0.0;  // pixels: away from the camera that came; `beyond`: further than it went
+        uint64_t times = 0;                          // more than 3 pixels beyond
+        void add(double ex, double ey, double tx, double ty) {  // the guess, the truth
+            const double error = std::hypot(ex - tx, ey - ty), length = std::hypot(ex, ey);
+            off += error;
+            most = std::max(most, error);
+            const double past = length > 0.0 ? std::max(0.0, ((ex - tx) * ex + (ey - ty) * ey) / length) : 0.0;
+            beyond += past;
+            times += past > 3.0;
+        }
+    } used, held, before;
+    double by_input = 0.0;
+    uint64_t turned = 0, sent = 0, guessed = 0, checked = 0, still = 0, unknown = 0, by_turn = 0, by_mouse = 0, by_stick = 0;
+    double ahead_ms = 0.0;
+} g_guess;  // on the present thread
+
+void keep_guess(const CamParams& c, const GameTarget& target, const View::Guess& guess, uint32_t w, uint32_t h) {
+    ++g_guess.turned;
+    if (!guess.on) return;
+    ++g_guess.guessed;
+    g_guess.ahead_ms += qpc_ms(guess.aim - guess.known);
+    auto& k = g_guess.kept[g_guess.next];
+    g_guess.next = (g_guess.next + 1) % int(std::size(g_guess.kept));
+    if (k.on) ++g_guess.unknown;
+    k.on = true;
+    k.cam = c;
+    k.target = target;
+    k.guess = guess;
+    k.w = w;
+    k.h = h;
+}
+
+void check_guesses() {
+    const int64_t now = qpc_now();
+    for (auto& k : g_guess.kept) {
+        if (!k.on) continue;
+        camera::Motion m;
+        camera::MotionOptions options;
+        options.in_game = true;
+        options.orbit = k.cam.orbit;
+        options.depth_pivot = k.cam.depth_pivot;
+        const bool ok = camera::motion_at(k.guess.aim, k.cam.base, true, m, options);
+        if (ok && !m.sampled && now - k.guess.aim < qpc_freq() / 4) continue;  // not there yet
+        k.on = false;
+        if (!ok || !m.sampled) {  // a cut came, or no camera at all
+            ++g_guess.unknown;
+            continue;
+        }
+        const float tan_y = std::tan(k.cam.vfov * 0.5f), tan_x = tan_y * k.cam.aspect;
+        const auto pixels = [&](float yaw, float pitch, double& x, double& y) {
+            View v;
+            v.yaw = yaw;
+            v.pitch = pitch;
+            v.valid = true;
+            v = limit_game_view(k.cam, v, true);
+            x = std::tan(double(v.yaw)) / (2.0 * tan_x) * k.w;
+            y = std::tan(double(v.pitch)) / (2.0 * tan_y) * k.h;
+        };
+        double tx, ty, ux, uy, hx, hy, bx, by;
+        pixels(m.yaw, m.pitch, tx, ty);
+        pixels(k.guess.yaw, k.guess.pitch, ux, uy);
+        pixels(k.guess.held_yaw, k.guess.held_pitch, hx, hy);
+        pixels(k.guess.free_yaw, k.guess.free_pitch, bx, by);
+        if (std::max({std::hypot(tx, ty), std::hypot(ux, uy), std::hypot(bx, by)}) < 0.5) {
+            ++g_guess.still;
+            continue;
+        }
+        ++g_guess.checked;
+        g_guess.used.add(ux, uy, tx, ty);
+        g_guess.held.add(hx, hy, tx, ty);
+        g_guess.before.add(bx, by, tx, ty);
+        g_guess.by_input += k.guess.by_input;
+        const float hold = std::min({k.guess.hold_turn, k.guess.hold_mouse, k.guess.hold_stick});
+        if (hold < 0.95f) ++(hold == k.guess.hold_mouse ? g_guess.by_mouse : hold == k.guess.hold_stick ? g_guess.by_stick : g_guess.by_turn);
+    }
+}
+
+// Every 10 seconds, next to the other lines of frame generation.
+void log_guesses() {
+    auto& g = g_guess;
+    if (g.turned) {
+        const double n = g.checked ? double(g.checked) : 1.0;
+        logf(Log::info, "turn guesses: %llu pictures with a turn, %llu past the game's newest camera when sent, %llu still at the last update (%.1f ms past it on average); "
+             "%llu compared with the camera that came, %llu without movement, %llu never known",
+             (unsigned long long)g.turned, (unsigned long long)g.sent, (unsigned long long)g.guessed, g.guessed ? g.ahead_ms / double(g.guessed) : 0.0,
+             (unsigned long long)g.checked, (unsigned long long)g.still, (unsigned long long)g.unknown);
+        if (g.checked) {
+            logf(Log::info, "turn guesses, pixels off: now %.1f on average, most %.0f, too far by %.1f, more than 3 too far %llu times; without the input (the rule before): %.1f, most %.0f, "
+                 "too far by %.1f, %llu times; without holding back either: %.1f, most %.0f, too far by %.1f, %llu times",
+                 g.used.off / n, g.used.most, g.used.beyond / n, (unsigned long long)g.used.times, g.held.off / n, g.held.most, g.held.beyond / n, (unsigned long long)g.held.times,
+                 g.before.off / n, g.before.most, g.before.beyond / n, (unsigned long long)g.before.times);
+            const camera::Answered a = camera::answered();
+            char side[2][120];
+            for (int k = 0; k < 2; ++k) {
+                if (a.ok[k])
+                    std::snprintf(side[k], sizeof(side[k]), "%.0f ms late, %.0f%% carried over, %.4f degrees %s, trusted %.0f%%", a.lag_ms[k], a.carry[k] * 100.0f,
+                                  a.stick ? a.gain[k] * 1000.0f * 32767.0f : a.gain[k], a.stick ? "a second at full stick" : "a count", a.share[k] * 100.0f);
+                else
+                    std::snprintf(side[k], sizeof(side[k]), "no match");
+            }
+            logf(Log::info, "turn guesses, the input: %.0f%% of each guess came from it on average; the %s turns the camera sideways %s; up and down %s; held back %llu times for a slowing turn, "
+                 "%llu for the mouse, %llu for the stick", g.by_input / n * 100.0, a.stick ? "stick" : "mouse", side[0], side[1],
+                 (unsigned long long)g.by_turn, (unsigned long long)g.by_mouse, (unsigned long long)g.by_stick);
+        }
+    }
+    g.used = g.held = g.before = {};
+    g.by_input = 0.0;
+    g.turned = g.sent = g.guessed = g.checked = g.still = g.unknown = g.by_turn = g.by_mouse = g.by_stick = 0;
+    g.ahead_ms = 0.0;
+}
+
 bool begin_frame(Prep& p, WarpStatus& st) {
     const int slot_index = g_dev.next_slot;
     Slot& s = g_dev.slots[slot_index];
@@ -2255,6 +2454,8 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     {
         std::lock_guard<std::mutex> lock(s.cam_mutex);
         s.active = false;
+        if (s.turned) keep_guess(s.cam, s.target, s.guess, p.w, p.h);
+        s.turned = false;
     }
     for (auto& r : s.held) r.Reset();
     read_depth_probes(slot_index, done);
@@ -2269,13 +2470,14 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             const bool within = g_last_coverage <= g_settings.hud_max_coverage;
             if (g_fg.on) {
                 if (!within) ++g_fg.rejected;
+                if (!s.stats_native && s.stats_source != HudSource::streamline) count_origin(s.stats_source, s.stats_origin, within, g_last_coverage);
                 if (!s.stats_native) judge_copy(s.stats_source, within, g_last_coverage);
                 if (s.stats_native && g_fg.by_index && g_fg.index - s.stats_index <= kSlots) {
                     g_fg.menu.observe(s.stats_index, !within);
                     g_big_ui_until = g_fg.menu.paused ? p.frame + 16 : 0;
                 }
             } else {
-                const int src = std::clamp(int(s.stats_source), 0, 3);
+                const int src = std::clamp(int(s.stats_source), 0, kHudSources - 1);
                 if (within && g_last_coverage >= kRealHud) g_hud_proven[src] = true;
                 int verdict = 0;
                 if (within) {
@@ -2338,6 +2540,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
                         p.sl_res = tag.res;
                         p.sl_state = tag.state;
                         f.color_source = tag.source;
+                        f.color_origin = tag.origin;
                     }
                 }
             }
@@ -2764,6 +2967,7 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         s.stats_pending = true;
         s.stats_pixels = p.w * p.h;
         s.stats_source = p.hud_source;
+        s.stats_origin = f.color_origin;
         s.stats_native = native;
         s.stats_index = p.present_index;
         if (g_fg.on) {
@@ -3041,7 +3245,7 @@ void track_misses(const Prep& p, const CamParams& c, Miss why) {
                     left += e * e;
                 }
                 const size_t used = std::strlen(run.detail);
-                std::snprintf(run.detail + used, sizeof(run.detail) - used, "; turned %.1f deg, sideways %.1f deg (most 23.1), camera moved %.2f, %.2f of it not from the turn (most %.2f), zoom %.1f deg (most %.1f)",
+                std::snprintf(run.detail + used, sizeof(run.detail) - used, "; turned %.1f deg, sideways %.1f deg (most 23.1, 60 when the camera moved with the turn), camera moved %.2f, %.2f of it not from the turn (most %.2f), zoom %.1f deg (most %.1f)",
                               angle(a.fwd, b.fwd), angle(a.right, b.right), std::sqrt(moved), std::sqrt(left), b.scale > 0.0f ? std::max(50.0f * b.scale, 0.25f * orbit) : 0.0f,
                               (g_fg.current.vfov - g_fg.prev.vfov) / d2r, 0.2f / d2r);
             }
@@ -3180,6 +3384,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     GameTarget target;
     Miss why = Miss::none;
     const bool timed = game_target(p, cam, target, why);
+    if (g_fg.on) check_guesses();
     track_misses(p, cam, why);
     st.movement_warped = timed && target.move;
     const bool composed = g_fg.on && record_compose(p, f.gen.Get(), f.ui.Get(), kNpsr);
@@ -3269,6 +3474,9 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         s.target = target;
         s.fence_value = value;
         s.active = warped && !clean;
+        s.guess = submitted.guess;
+        s.turned = warped && target.lead > 0;
+        if (s.turned && s.guess.on) ++g_guess.sent;
     }
 
     st.record_ms = qpc_ms(qpc_now() - t0);
@@ -3369,15 +3577,19 @@ bool Warp::capture_hudless(ID3D12GraphicsCommandList* list, ID3D12Resource* src,
 // The newest of HSF's own copies with frame generation on: its game frame in the upper half, its HudSource in the lower.
 std::atomic<uint64_t> g_fg_copy{0};
 
+bool Warp::given_up(HudSource source) const { return g_copy_dropped[int(source)].load(std::memory_order_relaxed); }
+
 bool Warp::wants_capture(HudSource source) const {
     if (!g_settings.enabled || !g_settings.hud_enable || !g_dev.ready.load(std::memory_order_relaxed)) return false;
-    if (int(source) < 4 && g_copy_dropped[int(source)].load(std::memory_order_relaxed)) return false;
+    if (given_up(source)) return false;
+    if (source == HudSource::pattern_merge && qpc_now() < g_merge_rest_until.load(std::memory_order_relaxed)) return false;
     if (saving_fg_tags()) return ms_since(hooks::g_info.sl_hudless_qpc.load()) > 1000.0;
     const int cur = g_hud_latest.load();
     return !(cur >= 0 && g_hud_frame[cur].load() == g_presents.load() && g_hud_source[cur].load() > int(source));
 }
 
-bool Warp::capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame) {
+bool Warp::capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame,
+                            uint64_t layer) {
     if (!saving_fg_tags()) return capture_hudless(list, texture, state, source);
     const uint64_t last = g_fg_copy.load();
     if (last >> 32 == uint32_t(game_frame) && int(uint32_t(last)) > int(source)) return false;  // a better one is there
@@ -3388,7 +3600,8 @@ bool Warp::capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* tex
     t.state = state;
     t.has_index = true;
     t.index = uint32_t(game_frame);
-    if (!snapshot_fg_tag(g_tags_hudless, t, 0, source)) return false;
+    const CopyOrigin origin{reinterpret_cast<uint64_t>(texture), layer, state, GetCurrentThreadId()};
+    if (!snapshot_fg_tag(g_tags_hudless, t, 0, source, origin)) return false;
     g_fg_copy = uint64_t(t.index) << 32 | uint32_t(source);
     return true;
 }

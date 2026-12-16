@@ -176,6 +176,10 @@ target_link_libraries(gl_scene PRIVATE opengl32 gdi32)
 target_link_options(gl_scene PRIVATE "/ENTRY:wmainCRTStartup")
 # Offline test of the camera work, no game or GPU needed (build\<arch>\camera_test.exe).
 add_executable(camera_test tests/camera_test.cpp)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  # Offline test of how Reflex 2 turns a picture, no game or GPU needed (build\x64\reflex2_turn_test.exe).
+  add_executable(reflex2_turn_test tests/reflex2_turn_test.cpp src/reflex2/camera.cpp)
+endif()
 # Offline test of what the add-on tells HSF Monitor, no game or GPU needed (build\<arch>\monitor_link_test.exe). With "feed" it plays a made-up game.
 add_executable(monitor_link_test tests/monitor_link_test.cpp)
 # Studies a recording of the camera work made in a game (build\<arch>\camera_replay.exe).

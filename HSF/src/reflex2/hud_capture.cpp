@@ -62,7 +62,15 @@ enum : uint8_t {
 std::shared_mutex g_pipe_mutex;
 std::unordered_map<uint64_t, uint8_t> g_pipes;
 
-std::atomic<uint64_t> g_captures_bb{0}, g_captures_final{0}, g_captures_compute{0}, g_captures_layer{0}, g_invalidated{0};
+std::atomic<uint64_t> g_captures_bb{0}, g_captures_final{0}, g_captures_compute{0}, g_captures_layer{0}, g_captures_merge{0}, g_invalidated{0};
+
+// The draws that put a HUD onto the picture, by their pipeline. Some games (AC Shadows) blend the whole HUD onto the finished picture and then draw that picture full screen into the
+// back buffer. Only that last draw tells which blended draw it was, so it is learned in one frame and copied before in the next ones. Such a game has many cleared screen-sized textures,
+// recorded by several threads, which look like a HUD's layer (watch_layer): those are passed over once this is known.
+constexpr int kMerges = 4;
+std::atomic<uint64_t> g_merges[kMerges];
+std::atomic<uint64_t> g_merge_seen{kNever};  // frame of the last one
+constexpr uint64_t kMergeFresh = 60;
 
 // Screen-sized textures cleared to transparent black: the game draws its HUD into such a layer, then merges it with the finished picture.
 struct Layer {
@@ -89,6 +97,10 @@ struct ListState {
     // A HUD layer merged with the picture: both were drawn into and are now read, on this list.
     uint64_t layer = 0, picture = 0;
     uint32_t picture_state = 0;
+    // The picture being drawn into: its first alpha-blended draw since it became a render target or was last redrawn, and (once it is read) what is learned from it.
+    uint64_t merge_res = 0, merge_pipeline = 0;
+    bool merge_in_pass = false;
+    uint64_t read_res = 0, read_pipeline = 0;
     // Trace: draws into one screen-sized render target, written as one line.
     uint64_t run_res = 0, run_frame = 0, run_pipeline = 0;
     uint32_t run_draws = 0, run_full = 0, run_alpha = 0, run_depth = 0, run_unknown = 0;
@@ -213,11 +225,52 @@ uint8_t describe_pipeline(uint32_t count, const pipeline_subobject* subobjects) 
     return info;
 }
 
+bool known_merge(uint64_t pipeline) {
+    if (!pipeline) return false;
+    for (const auto& m : g_merges)
+        if (m.load(std::memory_order_relaxed) == pipeline) return true;
+    return false;
+}
+
+// Other finders keep off while the merging draw is there.
+bool merge_rules(uint64_t frame) {
+    const uint64_t seen = g_merge_seen.load(std::memory_order_relaxed);
+    return seen != kNever && frame <= seen + kMergeFresh && !g_warp.given_up(HudSource::pattern_merge);
+}
+
+// A full-screen draw into the back buffer: the picture read for it is the one that reaches the screen, and what was blended onto it last is the HUD.
+void learn_merge(ListState& s, uint64_t frame) {
+    const uint64_t pipeline = s.read_pipeline, res = s.read_res;
+    s.read_pipeline = s.read_res = 0;
+    if (!pipeline) return;
+    g_merge_seen = frame;
+    if (known_merge(pipeline)) return;
+    static std::atomic<uint32_t> next{0};
+    const uint32_t n = next++;
+    g_merges[n % kMerges] = pipeline;
+    if (n < 8)
+        logf(Log::info, "HUD: the game blends it onto the picture (texture %llx, pipeline %llx) before the last draw to the screen%s", static_cast<unsigned long long>(res),
+             static_cast<unsigned long long>(pipeline), s.merge_in_pass ? "; inside a render pass, where nothing can be copied" : ": copied before that from now on");
+}
+
+// An alpha-blended draw into a picture texture (a render target now).
+void watch_merge(command_list* cmd, ListState& s, uint64_t res, uint64_t frame) {
+    if (s.merge_res == res) return;  // not the first one
+    s.merge_res = res;
+    s.merge_pipeline = s.pipeline;
+    s.merge_in_pass = s.in_pass;
+    if (s.in_pass || !known_merge(s.pipeline) || !g_warp.wants_capture(HudSource::pattern_merge)) return;
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    if (!list || !g_warp.capture_hud_free(list, reinterpret_cast<ID3D12Resource*>(res), D3D12_RESOURCE_STATE_RENDER_TARGET, HudSource::pattern_merge, frame)) return;
+    ++g_captures_merge;
+    if (tracing(frame)) trace_line(frame, "HUD-less copy of texture %llx (before the draw that puts the HUD onto it)", static_cast<unsigned long long>(res));
+}
+
 // Copies target `ti` (in D3D12 state `state`) as this frame's HUD-less picture.
 bool capture(command_list* cmd, int ti, uint32_t state, uint64_t frame, bool before_compute) {
     Target& t = g_targets[ti];
     const HudSource source = ti < kFinalBase ? HudSource::pattern_backbuffer : HudSource::pattern_final;
-    if (!g_warp.wants_capture(source)) return false;
+    if (merge_rules(frame) || !g_warp.wants_capture(source)) return false;
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
     auto* res = reinterpret_cast<ID3D12Resource*>(t.res.load());
     if (!list || !res || !g_warp.capture_hud_free(list, res, state, source, frame)) return false;
@@ -267,6 +320,7 @@ bool is_layer(uint64_t res, uint64_t frame) {
 void watch_layer(command_list* cmd, ListState& s, uint64_t res, uint32_t before, uint32_t after, uint64_t frame) {
     constexpr uint32_t writes = uint32_t(resource_usage::render_target) | uint32_t(resource_usage::unordered_access) | uint32_t(resource_usage::copy_dest) |
                                 uint32_t(resource_usage::resolve_dest);
+    if (res == s.read_res) s.read_res = s.read_pipeline = 0;  // used for something else before the back buffer was drawn
     if (res == s.picture || res == s.layer) {
         const bool stays = !(after & kSpecialUsage) && !(after & writes);
         if (stays) {
@@ -279,20 +333,25 @@ void watch_layer(command_list* cmd, ListState& s, uint64_t res, uint32_t before,
         !(after & uint32_t(resource_usage::shader_resource))) return;
     const resource_desc d = cmd->get_device()->get_resource_desc(resource{res});
     if (!screen_sized(d) || d.texture.samples != 1 || d.texture.levels != 1 || d.texture.depth_or_layers != 1) return;
+    const uint64_t merged = res == s.merge_res ? s.merge_pipeline : 0;
+    if (res == s.merge_res) s.merge_res = 0;
     if (is_layer(res, frame)) {
         s.layer = res;
+        s.read_pipeline = s.merge_pipeline = 0;  // the layer is merged after what was blended onto the picture: that was not the HUD
     } else if (format_to_typeless(d.texture.format) == format_to_typeless(format(g_bb_format.load()))) {
         s.picture = res;
         s.picture_state = after;
+        s.read_res = res;
+        s.read_pipeline = merged;
     }
 }
 
 // After all barriers of one call, as the picture's and the layer's often come together.
 void capture_layered(command_list* cmd, ListState& s, uint64_t frame) {
-    if (!s.layer || !s.picture || s.in_pass || !g_warp.wants_capture(HudSource::pattern_layer)) return;
+    if (!s.layer || !s.picture || s.in_pass || merge_rules(frame) || !g_warp.wants_capture(HudSource::pattern_layer)) return;
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
     auto* res = reinterpret_cast<ID3D12Resource*>(s.picture);
-    if (!list || !g_warp.capture_hud_free(list, res, s.picture_state, HudSource::pattern_layer, frame)) return;
+    if (!list || !g_warp.capture_hud_free(list, res, s.picture_state, HudSource::pattern_layer, frame, s.layer)) return;
     ++g_captures_layer;
     if (tracing(frame)) {
         char name[128];
@@ -354,6 +413,8 @@ void on_init_pipeline(device* dev, pipeline_layout, uint32_t count, const pipeli
 void on_destroy_pipeline(device*, pipeline pipe) {
     std::unique_lock<std::shared_mutex> lock(g_pipe_mutex);
     g_pipes.erase(pipe.handle);
+    for (auto& m : g_merges)
+        if (m.load() == pipe.handle) m = 0;
 }
 
 void on_bind_pipeline(command_list* cmd, pipeline_stage, pipeline pipe) {
@@ -448,6 +509,12 @@ void on_draw_any(command_list* cmd, bool full_screen) {
     }
     if (!known || depth_tested || !patterns_on()) return;  // depth-tested draws are 3D geometry, not HUD
     const uint64_t frame = hooks::game_frame();
+    if (const uint64_t picture = s.target >= kFinalBase ? s.bound : s.target < 0 ? s.cand : 0; picture) {
+        if (blend == kBlendAlpha)
+            watch_merge(cmd, s, picture, frame);
+        else if (blend == kBlendOff && full_screen && s.merge_res == picture)
+            s.merge_res = 0;  // redrawn
+    }
 
     if (s.target < 0) {
         // A texture of the back buffer's size and format receives a full-screen picture.
@@ -468,6 +535,7 @@ void on_draw_any(command_list* cmd, bool full_screen) {
 
     if (blend == kBlendOff) {
         if (!full_screen) return;
+        if (back_buffer) learn_merge(s, frame);
         // The full picture is (re)drawn. If it was already copied in this frame by the same pass,
         // that copy came too early (what looked like HUD was part of the picture).
         if (t.captured_frame.load() == frame && (t.before_pass.load() || t.scene_pipeline.load() == s.pipeline)) {
@@ -702,10 +770,10 @@ void AtPresent(bool hud_missing) {
         g_trace_to = frame + 2 + kTraceFrames;
         g_trace_from = frame + 2;
         logf(Log::info, "HUD: no picture without the HUD found. What frames %llu to %llu do with screen-sized textures (back buffer %ux%u, format %u; copies so far: back buffer "
-                        "%llu, final texture %llu, before compute %llu, HUD on its own layer %llu, dropped %llu):",
+                        "%llu, final texture %llu, before compute %llu, HUD on its own layer %llu, before it is merged %llu, dropped %llu):",
              static_cast<unsigned long long>(frame + 2), static_cast<unsigned long long>(frame + 1 + kTraceFrames), g_bb_w.load(), g_bb_h.load(), g_bb_format.load(),
              static_cast<unsigned long long>(g_captures_bb.load()), static_cast<unsigned long long>(g_captures_final.load()),
-             static_cast<unsigned long long>(g_captures_compute.load()), static_cast<unsigned long long>(g_captures_layer.load()), static_cast<unsigned long long>(g_invalidated.load()));
+             static_cast<unsigned long long>(g_captures_compute.load()), static_cast<unsigned long long>(g_captures_layer.load()), static_cast<unsigned long long>(g_captures_merge.load()), static_cast<unsigned long long>(g_invalidated.load()));
         return;
     }
     if (frame >= g_trace_to.load() || frame + 1000 < from) {

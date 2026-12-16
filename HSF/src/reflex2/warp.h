@@ -29,11 +29,20 @@ struct device;
 namespace hsf::reflex2 {
 
 // Where this frame's HUD-less picture came from; higher values win when several are seen in a frame.
-enum class HudSource : int { none = 0, pattern_backbuffer = 1, pattern_final = 2, pattern_layer = 3, streamline = 4 };
+enum class HudSource : int { none = 0, pattern_backbuffer = 1, pattern_final = 2, pattern_layer = 3, pattern_merge = 4, streamline = 5 };
+constexpr int kHudSources = int(HudSource::streamline) + 1;
 const char* hud_source_name(HudSource s);
 
 // Where the warp's depth came from.
 enum class DepthSource : int { none = 0, streamline = 1, dlss = 2 };
+
+// Where one of HSF's own HUD-less copies was made, for HSF.log.
+struct CopyOrigin {
+    uint64_t texture = 0;  // what was copied
+    uint64_t layer = 0;    // pattern_layer: what was taken for the HUD's layer
+    uint32_t state = 0, thread = 0;
+    bool operator==(const CopyOrigin& o) const { return texture == o.texture && layer == o.layer && state == o.state; }
+};
 
 // A resource the game tagged for Streamline (slSetTag / slSetTagForFrame).
 struct SlTag {
@@ -107,7 +116,9 @@ public:
 
     // hud_capture.cpp's copies, made before the HUD of the game's frame `game_frame`. Not wanted while the game hands Streamline its own HUD-less picture.
     bool wants_capture(HudSource source) const;
-    bool capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame);
+    bool capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame,
+                          uint64_t layer = 0);
+    bool given_up(HudSource source) const;  // its copies did not match what the game shows
     void invalidate_capture(HudSource source, uint64_t game_frame);  // what looked like the HUD was part of the picture
 
     uint64_t present_count() const;

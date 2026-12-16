@@ -15,8 +15,13 @@
 // --preload <dll> (loaded before anything else: sl.common.dll stands for a game whose Streamline is there before ReShade's add-ons).
 // --shared-ngx: DLSS's NGX parameters hold frame generation's entries too, as in a game that runs both through Streamline (Witcher 3), and DLSS starts at frame 60, as after a menu.
 // --draw-hud: the HUD is alpha-blended draws on the back buffer, and Streamline gets no hudless picture, as in a game whose own frame generation is off.
+// --merge-hud: the HUD's layer is blended onto the picture, which a last draw then puts on the back buffer (AC Shadows); decoy textures look like a layer and a picture, on every
+//   other frame after the real ones.
 // --layer-hud: as --draw-hud, but the HUD goes to a layer of its own, cleared to transparent, which one full-screen draw merges with the picture (Witcher 3).
 // --turn N: the camera turns N degrees a second past coloured columns that stand still in the world, and the constants carry it (for Reflex 2's warp). Without boxes.
+// --sway: with --turn, the camera turns for a second, rests, turns back, rests, and then flicks 35 degrees to the side in 40 ms and back, over and over.
+// --hand: with --turn, the camera swings about as unevenly as a hand moves it. --late N: the camera answers the made-up mouse N ms late (with --sway or --hand).
+// A made-up mouse (in the block HSF's mouse reader writes) does the same, so the real one does not count.
 // --no-fg: Streamline runs, DLSS-G stays off.
 // tests\shown_addon.cpp saves what then reaches the screen.
 // Once a second it logs what DLSS-G says. Exit code 0 when it ran to the end, 3 when it could not start.
@@ -25,6 +30,8 @@
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+
+#include "../src/reflex2/mouse_link.h"
 
 #include <sl.h>
 #include <sl_consts.h>
@@ -43,6 +50,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <string>
+#include <thread>
 
 using Microsoft::WRL::ComPtr;
 
@@ -83,7 +91,11 @@ struct Options {
   bool shared_ngx = false;
   bool draw_hud = false;
   bool layer_hud = false;
+  bool merge_hud = false;
   float turn = 0.0f;  // degrees a second
+  bool sway = false;
+  bool hand = false;
+  double late = 0.0;
   bool no_fg = false;
   bool mirrored_depth = false;  // the depth texture has near at 1 while the projection sent has it at 0 (AC Shadows)
   enum class Dlss { kNone, kSl, kNgx } dlss = Dlss::kNone;
@@ -111,6 +123,10 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--shared-ngx") o.shared_ngx = true;
     else if (a == L"--draw-hud") o.draw_hud = true;
     else if (a == L"--layer-hud") o.draw_hud = o.layer_hud = true;
+    else if (a == L"--merge-hud") o.draw_hud = o.layer_hud = o.merge_hud = true;
+    else if (a == L"--sway") o.sway = true;
+    else if (a == L"--hand") o.sway = o.hand = true;
+    else if (a == L"--late" && i + 1 < argc) o.late = _wtof(argv[++i]);
     else if (a == L"--turn" && more) o.turn = static_cast<float>(_wtof(argv[++i]));
     else if (a == L"--no-fg") o.no_fg = true;
     else if (a == L"--mirrored-depth") o.mirrored_depth = true;
@@ -210,6 +226,15 @@ void FeatureFunction(sl::Feature feature, const char* name, T*& out) {
 // ---- Window ----
 
 bool g_quit = false;
+
+// Where the camera looks at a moment, in radians.
+float Yaw(const Options& o, double t) {
+  if (!o.sway) return static_cast<float>(t) * o.turn * 0.01745329f;
+  if (o.hand) return static_cast<float>(o.turn * (0.16 * std::sin(t * 4.1) + 0.07 * std::sin(t * 10.7 + 1.0) + 0.025 * std::sin(t * 23.0 + 2.0)) * 0.01745329);
+  const double p = std::fmod(std::max(t, 0.0), 4.0);
+  const double flick = 35.0 * (std::clamp((p - 3.2) / 0.04, 0.0, 1.0) - std::clamp((p - 3.6) / 0.04, 0.0, 1.0));
+  return static_cast<float>((std::clamp(p, 0.0, 1.0) - std::clamp(p - 1.5, 0.0, 1.0)) * o.turn + flick) * 0.01745329f;
+}
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
   if (message == WM_CLOSE || (message == WM_KEYDOWN && w == VK_ESCAPE)) {
@@ -487,7 +512,7 @@ int wmain(int argc, wchar_t** argv) {
   // Render targets: the scene (hudless), depth, motion.
   D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
   rtv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-  rtv_desc.NumDescriptors = BUFFERS + 4;
+  rtv_desc.NumDescriptors = BUFFERS + 6;
   ComPtr<ID3D12DescriptorHeap> rtv_heap;
   D3D12_DESCRIPTOR_HEAP_DESC dsv_desc{};
   dsv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
@@ -568,7 +593,8 @@ int wmain(int argc, wchar_t** argv) {
   ComPtr<ID3D12Resource> picture, layer;
   ComPtr<ID3D12DescriptorHeap> merge_heap;
   ComPtr<ID3D12RootSignature> merge_root;
-  ComPtr<ID3D12PipelineState> merge_pipeline;
+  ComPtr<ID3D12PipelineState> merge_pipeline, blend_pipeline, show_pipeline;
+  ComPtr<ID3D12Resource> decoy_picture, decoy_layer;
   if (o.layer_hud) {
     picture = MakeTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
     layer = MakeTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
@@ -587,7 +613,9 @@ int wmain(int argc, wchar_t** argv) {
         "#define ROOT \"DescriptorTable(SRV(t0,numDescriptors=2))\"\n"
         "Texture2D picture:register(t0);Texture2D layer:register(t1);"
         "[RootSignature(ROOT)] float4 vs(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,0,1);}"
-        "[RootSignature(ROOT)] float4 ps(float4 p:SV_Position):SV_Target{float4 h=layer[uint2(p.xy)];return float4(lerp(picture[uint2(p.xy)].rgb,h.rgb,h.a),1);}";
+        "[RootSignature(ROOT)] float4 ps(float4 p:SV_Position):SV_Target{float4 h=layer[uint2(p.xy)];return float4(lerp(picture[uint2(p.xy)].rgb,h.rgb,h.a),1);}"
+        "[RootSignature(ROOT)] float4 hud(float4 p:SV_Position):SV_Target{return layer[uint2(p.xy)];}"
+        "[RootSignature(ROOT)] float4 show(float4 p:SV_Position):SV_Target{return float4(picture[uint2(p.xy)].rgb,1);}";
     ComPtr<ID3DBlob> vs, ps, errors;
     if (FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_1", 0, 0, &vs, &errors)) ||
         FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_1", 0, 0, &ps, &errors)) ||
@@ -608,6 +636,25 @@ int wmain(int argc, wchar_t** argv) {
     p.RTVFormats[0] = format;
     p.SampleDesc.Count = 1;
     if (FAILED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&merge_pipeline)))) return 3;
+    if (o.merge_hud) {
+      ComPtr<ID3DBlob> hud_ps, show_ps;
+      if (FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "hud", "ps_5_1", 0, 0, &hud_ps, &errors)) ||
+          FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "show", "ps_5_1", 0, 0, &show_ps, &errors))) return 3;
+      p.PS = {show_ps->GetBufferPointer(), show_ps->GetBufferSize()};
+      if (FAILED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&show_pipeline)))) return 3;
+      p.PS = {hud_ps->GetBufferPointer(), hud_ps->GetBufferSize()};
+      D3D12_RENDER_TARGET_BLEND_DESC& b = p.BlendState.RenderTarget[0];
+      b.BlendEnable = TRUE;
+      b.SrcBlend = b.SrcBlendAlpha = D3D12_BLEND_ONE;
+      b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+      b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+      if (FAILED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&blend_pipeline)))) return 3;
+      decoy_picture = MakeTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
+      decoy_layer = MakeTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
+      if (!decoy_picture || !decoy_layer) return 3;
+      device->CreateRenderTargetView(decoy_picture.Get(), nullptr, rtv(BUFFERS + 4));
+      device->CreateRenderTargetView(decoy_layer.Get(), nullptr, rtv(BUFFERS + 5));
+    }
   }
 
   Frame frames[BUFFERS];
@@ -639,6 +686,25 @@ int wmain(int argc, wchar_t** argv) {
   LARGE_INTEGER freq, start, now;
   QueryPerformanceFrequency(&freq);
   QueryPerformanceCounter(&start);
+  if (o.sway) {
+    std::thread([&o, start, freq] {  // ends with the process
+      wchar_t name[64];
+      swprintf_s(name, hsf::reflex2::kMouseMappingFormat, static_cast<unsigned long>(GetCurrentProcessId()));
+      hsf::reflex2::MouseShared* mouse = nullptr;
+      for (;; Sleep(1)) {
+        if (mouse == nullptr) {
+          const HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+          if (mapping != nullptr) mouse = static_cast<hsf::reflex2::MouseShared*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(*mouse)));
+          continue;
+        }
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const double t = static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart);
+        InterlockedExchange64(&mouse->acc_x, static_cast<int64_t>(Yaw(o, t + o.late / 1000.0) / 0.01745329f * 45.0f));  // 45 counts a degree
+        InterlockedExchange64(&mouse->acc_y, 0);
+      }
+    }).detach();
+  }
   double next_frame = 0.0;
   UINT next_report = 1;
   UINT presents_this_second = 0;
@@ -651,7 +717,7 @@ int wmain(int argc, wchar_t** argv) {
       DispatchMessageW(&msg);
     }
     QueryPerformanceCounter(&now);
-    const double t = static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart);
+    double t = static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart);
     if (t >= o.seconds) break;
     if (t >= next_report) {
       // DLSS-G makes nothing while the window has no focus, so each line says whether it had it.
@@ -683,6 +749,9 @@ int wmain(int argc, wchar_t** argv) {
       const uint32_t index = static_cast<uint32_t>(count);
       g_sl.new_token(token, &index);
       if (g_sl.reflex_sleep != nullptr) g_sl.reflex_sleep(*token);
+      // The camera of this frame is the one after the sleep, as in a game: what the simulation marker stands for.
+      QueryPerformanceCounter(&now);
+      t = static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart);
       if (g_sl.marker != nullptr) g_sl.marker(sl::PCLMarker::eSimulationStart, *token);
       if (g_sl.marker != nullptr) g_sl.marker(sl::PCLMarker::eSimulationEnd, *token);
       if (g_sl.marker != nullptr) g_sl.marker(sl::PCLMarker::eRenderSubmitStart, *token);
@@ -707,7 +776,7 @@ int wmain(int argc, wchar_t** argv) {
     list->ClearRenderTargetView(rtv(BUFFERS + 1), still_motion, 0, nullptr);
     list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, o.mirrored_depth ? 1.0f - 1.0f : 1.0f, 0, 0, nullptr);
     // A turning camera: columns every 10 degrees around it, far away, each in one of six colours. Its time is this frame's, as a game's simulation has it.
-    const float yaw = static_cast<float>(t) * o.turn * 0.01745329f;
+    const float yaw = Yaw(o, t);
     const float vfov = 1.0f, focal = static_cast<float>(rh) * 0.5f / std::tan(vfov * 0.5f);
     if (o.turn != 0.0f) {
       const int first = static_cast<int>(std::floor(yaw / 0.1745329f));
@@ -721,7 +790,7 @@ int wmain(int argc, wchar_t** argv) {
         const float colour[4] = {hue == 0 || hue == 1 || hue == 5 ? 0.9f : 0.1f, hue == 1 || hue == 2 || hue == 3 ? 0.9f : 0.1f, hue == 3 || hue == 4 || hue == 5 ? 0.9f : 0.1f, 1.0f};
         list->ClearRenderTargetView(rtv(BUFFERS), colour, 1, &r);
       }
-      const float pan[4] = {focal * o.turn * 0.01745329f / static_cast<float>(o.fps), 0, 0, 0};
+      const float pan[4] = {focal * (yaw - Yaw(o, t - 1.0 / o.fps)), 0, 0, 0};
       list->ClearRenderTargetView(rtv(BUFFERS + 1), pan, 0, nullptr);
     }
     // Still blocks behind, at middle depth.
@@ -901,7 +970,36 @@ int wmain(int argc, wchar_t** argv) {
       list->SetGraphicsRoot32BitConstants(0, 8, constants, 0);
       list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
       list->DrawInstanced(6, 1, 0, 0);
-      if (o.layer_hud) {
+      if (o.merge_hud) {
+        const auto decoys = [&] {
+          const D3D12_RESOURCE_BARRIER in[] = {Transition(decoy_picture.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET), Transition(decoy_layer.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+          list->ResourceBarrier(2, in);
+          const float normals[4] = {0.5f, 0.5f, 1.0f, 0.0f}, none[4] = {};
+          list->ClearRenderTargetView(rtv(BUFFERS + 4), normals, 0, nullptr);
+          list->ClearRenderTargetView(rtv(BUFFERS + 5), none, 0, nullptr);
+          const D3D12_RESOURCE_BARRIER out[] = {Transition(decoy_picture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ), Transition(decoy_layer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ)};
+          list->ResourceBarrier(2, out);
+        };
+        if (count % 2 == 0) decoys();
+        const D3D12_RESOURCE_BARRIER to_merge[] = {Transition(layer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ), Transition(picture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ),
+                                                   Transition(picture.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+        for (const D3D12_RESOURCE_BARRIER& b : to_merge) list->ResourceBarrier(1, &b);
+        const D3D12_CPU_DESCRIPTOR_HANDLE onto = rtv(BUFFERS + 2), screen = rtv(i);
+        ID3D12DescriptorHeap* heaps[] = {merge_heap.Get()};
+        list->OMSetRenderTargets(1, &onto, FALSE, nullptr);
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetGraphicsRootSignature(merge_root.Get());
+        list->SetGraphicsRootDescriptorTable(0, merge_heap->GetGPUDescriptorHandleForHeapStart());
+        list->SetPipelineState(blend_pipeline.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        const D3D12_RESOURCE_BARRIER to_screen[] = {Transition(picture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ),
+                                                    Transition(back[i].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+        list->ResourceBarrier(2, to_screen);
+        list->OMSetRenderTargets(1, &screen, FALSE, nullptr);
+        list->SetPipelineState(show_pipeline.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        if (count % 2 != 0) decoys();
+      } else if (o.layer_hud) {
         // One barrier call each, in Witcher 3's order.
         const D3D12_RESOURCE_BARRIER merge[] = {Transition(back[i].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
                                                 Transition(picture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ),

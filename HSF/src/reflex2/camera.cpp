@@ -6,6 +6,7 @@
 #include "feed.h"
 #include "mouse.h"
 #include "settings.h"
+#include "turn_model.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@ constexpr int kRatios = 31;   // recent sensitivity measurements (their median i
 constexpr int kMouse = 2048;  // mouse history: about two seconds at the late-latch thread's 1 kHz
 constexpr double kDegrees = 57.29577951308232;
 constexpr float kCut = 0.4f;  // radians: a larger change between two frames is a camera cut, not a turn
+constexpr float kFlickDot = 0.5f;  // cosine of 60 degrees: up to here it can still be a fast turn (is_flick)
 
 using input::Step;
 
@@ -73,6 +75,33 @@ void log_pad(int kind) {
     logf(Log::info, "controller: sticks in use, %s", names[kind]);
 }
 
+// The XInput pad whose stick was last in use, for record_stick.
+std::atomic<int> g_pad_slot{-1};
+std::atomic<int64_t> g_pad_qpc{0};
+
+struct XPad {
+    uint16_t buttons;
+    uint8_t lt, rt;
+    int16_t lx, ly, rx, ry;
+};
+struct XState {
+    uint32_t packet;
+    XPad pad;
+};
+using XGetState = uint32_t(WINAPI*)(uint32_t, XState*);
+XGetState xinput() {
+    static const XGetState get = [] {
+        for (const wchar_t* name : {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"}) {
+            HMODULE m = LoadLibraryW(name);
+            if (!m) continue;
+            auto fn = reinterpret_cast<XGetState>(GetProcAddress(m, "XInputGetState"));
+            if (fn) return fn;
+        }
+        return static_cast<XGetState>(nullptr);
+    }();
+    return get;
+}
+
 // A controller supplies camera motion while the mouse rests (a gamepad). Poll XInput directly so an idle pad
 // does not make a scripted cutscene camera look like player input. A pad outside XInput comes from the mouse reader.
 bool gamepad_active() {
@@ -81,25 +110,7 @@ bool gamepad_active() {
         log_pad(kind);
         return true;
     }
-    struct Pad {
-        uint16_t buttons;
-        uint8_t lt, rt;
-        int16_t lx, ly, rx, ry;
-    };
-    struct State {
-        uint32_t packet;
-        Pad pad;
-    };
-    using GetState = uint32_t(WINAPI*)(uint32_t, State*);
-    static const GetState get = [] {
-        for (const wchar_t* name : {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"}) {
-            HMODULE m = LoadLibraryW(name);
-            if (!m) continue;
-            auto fn = reinterpret_cast<GetState>(GetProcAddress(m, "XInputGetState"));
-            if (fn) return fn;
-        }
-        return static_cast<GetState>(nullptr);
-    }();
+    const XGetState get = xinput();
     if (!get) return false;
     // A held stick can keep the same packet number for seconds. Read its value every frame.
     // Avoid querying empty slots at render frequency.
@@ -107,14 +118,16 @@ bool gamepad_active() {
     const int64_t now = qpc_now();
     for (uint32_t i = 0; i < 4; ++i) {
         if (now < retry[i]) continue;
-        State s{};
+        XState s{};
         if (get(i, &s) != 0) {
             retry[i] = now + qpc_freq();
             continue;
         }
-        const Pad& p = s.pad;
+        const XPad& p = s.pad;
         if (input::stick_active(p.lx, p.ly, p.rx, p.ry)) {
             log_pad(0);
+            g_pad_slot = int(i);
+            g_pad_qpc = now;
             return true;
         }
     }
@@ -135,9 +148,92 @@ std::atomic<int> g_sens_yaw_n{0}, g_sens_pitch_n{0};
 struct MouseSample {
     int64_t qpc = 0, x = 0, y = 0;
 };
-std::mutex g_mouse_mutex;
-MouseSample g_mouse[kMouse];
-int g_mouse_next = 0, g_mouse_n = 0;
+// Running sums with the time of each: mouse counts, or how long and how far a stick was held.
+struct History {
+    std::mutex mutex;
+    MouseSample ring[kMouse];
+    int next = 0, n = 0;
+
+    void add(int64_t qpc, int64_t x, int64_t y);
+    bool at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled);
+    // How often it moves between two moments: the average time from one change to the next (0: it did not move).
+    int64_t pace(int64_t from, int64_t to) {
+        std::lock_guard<std::mutex> lock(mutex);
+        int changes = 0;
+        for (int i = 1; i < n; ++i) {  // from the newest back
+            const MouseSample& b = ring[(next + kMouse - i) % kMouse];
+            const MouseSample& a = ring[(next + kMouse - i - 1) % kMouse];
+            if (b.qpc <= from) break;
+            changes += b.qpc <= to && (a.x != b.x || a.y != b.y);
+        }
+        return changes ? (to - from) / changes : 0;
+    }
+    int64_t newest() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return n ? ring[(next + kMouse - 1) % kMouse].qpc : 0;
+    }
+};
+History g_mouse, g_stick;
+
+// How the camera answers each input (turn_model.h): the mouse and the stick, to the side and up.
+struct Answer {
+    History* input = nullptr;
+    double least = 0.0;      // how far the input has to move in a millisecond to count (as in still_moving)
+    TurnModel axis[2];
+    int64_t moved = 0;       // the newest camera time at which it moved
+} g_answer[2] = {{&g_mouse, 0.02}, {&g_stick, 100.0}};
+bool g_last_turn_ok = false;
+double g_last_turn[2] = {}, g_turn_before[2] = {};  // turn rates of the newest two steps, radians per second
+int64_t g_turn_start[2] = {};                       // when the step before the newest one began, and the newest
+void learn(const FrameCam& a, const FrameCam& b);
+double input_turn(History& h, const TurnLaw& law, bool vertical, int64_t last, int64_t span, int64_t now, double rate, bool& ok);
+std::atomic<int64_t> g_stick_x{0}, g_stick_y{0}, g_stick_last{0};
+
+// The camera turned while this input moved, between `from` and `last` (the newest two cameras). Does the input still go
+// the same way at `to`? 1: yes, or it cannot tell (the input did not move enough, or is not known); 0: it stopped or went
+// back. `least`: how much the input has to move in a millisecond to say anything.
+float still_moving(History& h, int64_t from, int64_t last, int64_t to, double least) {
+    const int64_t f = qpc_freq();
+    const int64_t newest = h.newest();
+    if (newest < to - f * 12 / 1000) return 1.0f;  // not read lately
+    to = std::min(to, newest);
+    // Since the newest camera, but long enough for a few reports: an 8 ms mouse looks stopped between two of them.
+    const int64_t pace = h.pace(from, last);
+    if (!pace) return 1.0f;
+    const int64_t window = std::max(to - last, std::clamp(pace * 5 / 2, f * 4 / 1000, f * 16 / 1000));
+    int64_t x0, y0, x1, y1, x2, y2, x3, y3;
+    if (!h.at(from, x0, y0, nullptr) || !h.at(last, x1, y1, nullptr) || !h.at(to - window, x2, y2, nullptr) || !h.at(to, x3, y3, nullptr)) return 1.0f;
+    const double k = double(window) / double(last - from);
+    const double bx = double(x1 - x0) * k, by = double(y1 - y0) * k;  // what it would have moved at the same speed
+    const double ax = double(x3 - x2), ay = double(y3 - y2);
+    const double b2 = bx * bx + by * by;
+    const double enough = least * qpc_ms(window);
+    if (b2 < enough * enough) return 1.0f;
+    // A quarter less is still the same movement: a hand is never quite even.
+    return float(std::clamp((ax * bx + ay * by) / b2 / 0.75, 0.0, 1.0));
+}
+
+// How much of the last turn rate is left, from the two turns before: a turn that slows down is expected to go on doing so.
+float still_turning(float yaw0, float pitch0, float yaw1, float pitch1) {
+    const float before = yaw0 * yaw0 + pitch0 * pitch0, now = yaw1 * yaw1 + pitch1 * pitch1;
+    if (before < 1e-12f || now >= before) return 1.0f;
+    const float left = (yaw0 * yaw1 + pitch0 * pitch1) / before;
+    return left <= 0.0f ? 0.5f : std::min(left / 0.95f, 1.0f);  // just turned back: half, its new speed is not known yet
+}
+
+// A change of direction too big for an ordinary turn (kCut) is a fast flick and not a cut when the eye moved the way that
+// turn moves it: around a point `orbit` in front of it, or not at all in first person. A cut puts the eye elsewhere.
+bool is_flick(const float fwd_a[3], const float fwd_b[3], const float pos_a[3], const float pos_b[3], float scale, float orbit) {
+    if (!(scale > 0.0f)) return false;
+    float dot = 0.0f, off2 = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        dot += fwd_a[i] * fwd_b[i];
+        const float d = (pos_b[i] - pos_a[i]) + orbit * (fwd_b[i] - fwd_a[i]);
+        off2 += d * d;
+    }
+    const float most = std::min(std::max(0.35f * orbit, 10.0f * scale), 50.0f * scale);
+    return dot >= kFlickDot && off2 <= most * most;
+}
 
 // Did the camera turn while the mouse moved? The mouse counts of the last 80 ms are left out of the
 // "no" test: the camera of a frame shows input read some time before the frame's constants arrive.
@@ -368,6 +464,9 @@ void on_constants(const FrameCam& c) {
         g_stretch = {};
         g_follow = g_pending_follow = -1;
         reset_pivot();
+        for (Answer& a : g_answer)
+            for (TurnModel& m : a.axis) m.clear();
+        g_last_turn_ok = false;
     }
     g_last_qpc = c.qpc;
     // A repeated call for the same frame replaces its entry.
@@ -389,6 +488,8 @@ void on_constants(const FrameCam& c) {
     const bool same_frame = g_prev.valid && (c.has_index && g_prev.has_index ? c.index == g_prev.index : qpc_ms(c.qpc - g_prev.qpc) < 1.0);
     if (same_frame) return;
     if (g_prev.valid) step(g_prev, c, x - g_prev_x, y - g_prev_y, marker == g_prev_marker);
+    if (g_prev.valid && marker == g_prev_marker && !c.ngx) learn(g_prev, g_frames[slot]);
+    else g_last_turn_ok = false;
     g_prev = g_frames[slot];
     g_prev.valid = true;
     g_prev_x = x;
@@ -510,7 +611,95 @@ Rel relative(const Pose& base, const Sample& s, float flip, bool moves, float or
     return r;
 }
 
+// The turn rate of the step that starts at camera `last` and takes `span`, from the input that makes it: what is known of it at `now`.
+double input_turn(History& h, const TurnLaw& law, bool vertical, int64_t last, int64_t span, int64_t now, double rate, bool& ok) {
+    ok = false;
+    if (!law.ok) return 0.0;
+    const int64_t f = qpc_freq();
+    const int64_t from = last - int64_t(TurnModel::lag_ms(law.lag) * double(f) / 1000.0);
+    const int64_t to = std::min({from + span, now, h.newest()});
+    if (to - from < f * 4 / 1000) return 0.0;  // too little of it: a mouse reports every 1 to 8 ms
+    int64_t x0, y0, x1, y1;
+    if (!h.at(from, x0, y0, nullptr) || !h.at(to, x1, y1, nullptr)) return 0.0;
+    ok = true;
+    return law.gain * double(vertical ? y1 - y0 : x1 - x0) * double(f) / double(to - from) + law.carry * rate;
+}
+
+// A new camera: checks what the input said about this turn against the plain guess, then learns from it.
+void learn(const FrameCam& a, const FrameCam& b) {
+    const int64_t f = qpc_freq(), span = b.input_qpc - a.input_qpc;
+    if (a.ngx || b.ngx || a.up_axis != b.up_axis || span < f / 1000 || span > f / 10) {
+        g_last_turn_ok = false;
+        return;
+    }
+    Sample s;
+    std::memcpy(s.fwd, b.fwd, sizeof(s.fwd));
+    s.pitch = b.pitch;
+    const Rel r = relative(pose_of(a), s, 1.0f, false, 0.0f);
+    if (std::fabs(r.yaw) > kCut || std::fabs(r.pitch) > kCut) {
+        g_last_turn_ok = false;
+        return;
+    }
+    const double per = double(f) / double(span);
+    const double turn[2] = {double(r.yaw) * per, double(r.pitch) * per};
+    const int64_t sent = a.input_qpc + std::min(span / 2, f / 60);  // about when the guess was needed
+    if (g_last_turn_ok) {
+        // The plain guess, as in motion_at().
+        double hold = still_turning(float(g_turn_before[0]), float(g_turn_before[1]), float(g_last_turn[0]), float(g_last_turn[1]));
+        hold = std::min({hold, double(still_moving(g_mouse, g_turn_start[1], a.input_qpc, sent, 0.4)), double(still_moving(g_stick, g_turn_start[1], a.input_qpc, sent, 4000.0))});
+        for (Answer& input : g_answer) {
+            double x[TurnModel::kLags], y[TurnModel::kLags];
+            bool known[TurnModel::kLags];
+            double most = 0.0;
+            for (int i = 0; i < TurnModel::kLags; ++i) {
+                const int64_t lag = int64_t(TurnModel::lag_ms(i) * double(f) / 1000.0);
+                int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                bool s0 = false, s1 = false;
+                known[i] = input.input->at(a.input_qpc - lag, x0, y0, &s0) && input.input->at(b.input_qpc - lag, x1, y1, &s1) && s0 && s1;
+                x[i] = known[i] ? double(x1 - x0) * per : 0.0;
+                y[i] = known[i] ? double(y1 - y0) * per : 0.0;
+                most = std::max({most, std::fabs(x[i]), std::fabs(y[i])});
+            }
+            if (most > input.least * 1000.0) input.moved = b.input_qpc;
+            if (!input.moved || b.input_qpc - input.moved > f / 5) continue;  // not in use: what it learned stays
+            for (int k = 0; k < 2; ++k) {
+                TurnModel& m = input.axis[k];
+                const double* rates = k ? y : x;
+                const bool any = std::any_of(rates, rates + TurnModel::kLags, [](double v) { return v != 0.0; });
+                if (!any && std::fabs(turn[k]) < 0.002 && std::fabs(g_last_turn[k]) < 0.002) continue;  // nothing to learn from a rest
+                bool ok = false;
+                const double said = input_turn(*input.input, m.law(), k != 0, a.input_qpc, span, sent, g_last_turn[k], ok);
+                if (ok) m.judge(said, g_last_turn[k] * hold, turn[k]);
+                m.add(turn[k], g_last_turn[k], rates, known);
+            }
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        g_turn_before[k] = g_last_turn_ok ? g_last_turn[k] : turn[k];
+        g_last_turn[k] = turn[k];
+    }
+    g_turn_start[0] = g_turn_start[1];
+    g_turn_start[1] = a.input_qpc;
+    g_last_turn_ok = true;
+}
+
 }  // namespace
+
+Answered answered() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Answered r;
+    const Answer& in = g_answer[g_answer[1].moved > g_answer[0].moved];
+    r.stick = &in == &g_answer[1];
+    for (int k = 0; k < 2; ++k) {
+        const TurnLaw& l = in.axis[k].law();
+        r.ok[k] = l.ok;
+        r.lag_ms[k] = float(TurnModel::lag_ms(l.lag));
+        r.carry[k] = float(l.carry);
+        r.share[k] = float(l.share);
+        r.gain[k] = float(l.gain * kDegrees);
+    }
+    return r;
+}
 
 Pose pose_of(const FrameCam& c) {
     Pose o;
@@ -529,9 +718,14 @@ Pose pose_of(const FrameCam& c) {
     return o;
 }
 
+// A direct DLSS camera has no frame number, so there every big change stays a cut.
+static bool flick(const Pose& a, const Pose& b, float orbit) {
+    return !a.ngx && !b.ngx && a.pos_ok && b.pos_ok && dot3(a.right, b.right) >= kFlickDot && is_flick(a.fwd, b.fwd, a.pos, b.pos, b.scale, orbit);
+}
+
 bool continuous(const Pose& a, const Pose& b, float orbit) {
     if (!a.ok || !b.ok || a.ngx != b.ngx || a.axis != b.axis || a.up_side != b.up_side || b.t <= a.t) return false;
-    if (dot3(a.fwd, b.fwd) < 0.92f || dot3(a.right, b.right) < 0.92f) return false;
+    if ((dot3(a.fwd, b.fwd) < 0.92f || dot3(a.right, b.right) < 0.92f) && !flick(a, b, orbit)) return false;
     if (a.pos_ok && b.pos_ok && b.scale > 0.0f) {
         float d[3];
         for (int i = 0; i < 3; ++i) d[i] = (b.pos[i] - a.pos[i]) + orbit * (b.fwd[i] - a.fwd[i]);
@@ -544,7 +738,14 @@ bool continuous(const Pose& a, const Pose& b, float orbit) {
 Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit) {
     if (!a.ok || !b.ok || a.ngx != b.ngx || a.axis != b.axis || a.up_side != b.up_side) return b;
     const float dot = a.fwd[0] * b.fwd[0] + a.fwd[1] * b.fwd[1] + a.fwd[2] * b.fwd[2];
-    if (dot < 0.92f) return b;  // a cut: not interpolated
+    float ka = 1.0f - t, kb = t;
+    if (dot < 0.92f) {
+        if (!flick(a, b, orbit)) return b;  // a cut: not interpolated
+        // Over a big angle the straight line between the two directions is not an even turn.
+        const float angle = std::acos(dot);
+        ka = std::sin((1.0f - t) * angle) / std::sin(angle);
+        kb = std::sin(t * angle) / std::sin(angle);
+    }
     const auto unit = [](float v[3]) {
         const float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (n > 1e-6f)
@@ -552,8 +753,8 @@ Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit) {
     };
     Pose r = b;
     for (int i = 0; i < 3; ++i) {
-        r.fwd[i] = a.fwd[i] + (b.fwd[i] - a.fwd[i]) * t;
-        r.right[i] = a.right[i] + (b.right[i] - a.right[i]) * t;
+        r.fwd[i] = a.fwd[i] * ka + b.fwd[i] * kb;
+        r.right[i] = a.right[i] * ka + b.right[i] * kb;
     }
     unit(r.fwd);
     const float along = r.right[0] * r.fwd[0] + r.right[1] * r.fwd[1] + r.right[2] * r.fwd[2];
@@ -578,8 +779,12 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
     if (base.ngx && (qpc < base.t || qpc - base.t > qpc_freq() / 10)) return false;
     Sample s[kFrames];
     int n = 0;
+    TurnLaw laws[2][2];
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (options.careful && !base.ngx)
+            for (int i = 0; i < 2; ++i)
+                for (int k = 0; k < 2 && g_answer[i].moved && g_last_qpc.load() - g_answer[i].moved < qpc_freq() / 5; ++k) laws[i][k] = g_answer[i].axis[k].law();
         for (const FrameCam& f : g_frames) {
             if (!f.valid || !f.orientation_ok || !f.input_qpc || f.ngx != base.ngx || f.up_axis != base.axis) continue;
             Sample& e = s[n++];
@@ -632,7 +837,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         if (base.ngx && s[i].present != s[i - 1].present + base.present_step) return true;
         const Rel& a = r[i - 1];
         const Rel& b = r[i];
-        if (std::fabs(b.yaw - a.yaw) > kCut || std::fabs(b.pitch - a.pitch) > kCut) return true;
+        if ((std::fabs(b.yaw - a.yaw) > kCut || std::fabs(b.pitch - a.pitch) > kCut) &&
+            (base.ngx || !moves || !s[i].pos_ok || !s[i - 1].pos_ok || !is_flick(s[i - 1].fwd, s[i].fwd, s[i - 1].pos, s[i].pos, base.scale, orbit))) return true;
         if (!moves) return false;
         const float dx = b.move[0] - a.move[0], dy = b.move[1] - a.move[1], dz = b.move[2] - a.move[2];
         if (dx * dx + dy * dy + dz * dz <= jump * jump) return false;
@@ -725,6 +931,39 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             if (continue_turn) {
                 out.predicted_yaw = (last.yaw - prev.yaw) * k;
                 out.predicted_pitch = (last.pitch - prev.pitch) * k;
+                out.guessed = true;
+                out.free_yaw = out.yaw + out.predicted_yaw;
+                out.free_pitch = out.pitch + out.predicted_pitch;
+                if (options.careful && !base.ngx) {
+                    if (n >= 3 && !cut(n - 2) && s[n - 2].t > s[n - 3].t && s[n - 2].t - s[n - 3].t <= freq / 10) {
+                        const float even = float(double(span) / double(s[n - 2].t - s[n - 3].t));  // both turns over the same time
+                        out.hold_turn = still_turning((prev.yaw - r[n - 3].yaw) * even, (prev.pitch - r[n - 3].pitch) * even, last.yaw - prev.yaw, last.pitch - prev.pitch);
+                    }
+                    out.hold_mouse = still_moving(g_mouse, s[n - 2].t, s[n - 1].t, qpc, 0.4);
+                    out.hold_stick = still_moving(g_stick, s[n - 2].t, s[n - 1].t, qpc, 4000.0);
+                    const float hold = std::min({out.hold_turn, out.hold_mouse, out.hold_stick});
+                    out.predicted_yaw *= hold;
+                    out.predicted_pitch *= hold;
+                    out.held_yaw = out.yaw + out.predicted_yaw;
+                    out.held_pitch = out.pitch + out.predicted_pitch;
+                    // The input that makes the next turn, as far as it has been the better guess (learn()).
+                    const double seconds = double(ahead) / double(freq), per = double(freq) / double(span);
+                    const int64_t now = qpc_now();
+                    for (int side = 0; side < 2; ++side) {
+                        const double sign = side ? 1.0 : double(flip);
+                        const double rate = double(side ? last.pitch - prev.pitch : last.yaw - prev.yaw) * sign * per;
+                        double turn = 0.0, share = 0.0;
+                        for (int i = 0; i < 2; ++i) {
+                            bool ok = false;
+                            const double t = input_turn(i ? g_stick : g_mouse, laws[i][side], side != 0, s[n - 1].t, span, now, rate, ok);
+                            if (ok && laws[i][side].share > share) turn = t, share = laws[i][side].share;
+                        }
+                        float& predicted = side ? out.predicted_pitch : out.predicted_yaw;
+                        const double most = double(kCut);
+                        predicted = float(double(predicted) * (1.0 - share) + std::clamp(turn * sign * seconds, -most, most) * share);
+                        out.by_input = std::max(out.by_input, float(share));
+                    }
+                }
                 out.yaw += out.predicted_yaw;
                 out.pitch += out.predicted_pitch;
             }
@@ -756,21 +995,56 @@ bool take_sensitivity_update() {
     return changed;
 }
 
-void record_mouse(int64_t qpc, int64_t x, int64_t y) {
-    std::lock_guard<std::mutex> lock(g_mouse_mutex);
-    if (g_mouse_n && qpc <= g_mouse[(g_mouse_next + kMouse - 1) % kMouse].qpc) return;
-    g_mouse[g_mouse_next] = MouseSample{qpc, x, y};
-    g_mouse_next = (g_mouse_next + 1) % kMouse;
-    g_mouse_n = std::min(g_mouse_n + 1, kMouse);
+void record_mouse(int64_t qpc, int64_t x, int64_t y) { g_mouse.add(qpc, x, y); }
+
+bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) { return g_mouse.at(qpc, x, y, sampled); }
+
+void add_stick(int64_t qpc, int x, int y) {
+    const int64_t last = g_stick_last.exchange(qpc);
+    const int64_t f = qpc_freq();
+    // A stick is a speed, the mouse a distance: summed over the milliseconds it was held, the two read the same.
+    if (last && qpc > last && qpc - last < f / 10 && input::stick_active(0, 0, x, y)) {
+        const double ms = qpc_ms(qpc - last);
+        g_stick_x += std::llround(double(x) * ms);
+        g_stick_y += std::llround(double(y) * ms);
+    }
+    g_stick.add(qpc, g_stick_x, g_stick_y);
 }
 
-bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
-    std::lock_guard<std::mutex> lock(g_mouse_mutex);
+void record_stick(int64_t qpc) {
+    const int64_t f = qpc_freq();
+    if (qpc - g_stick_last.load() < f * 4 / 1000) return;
+    int x = 0, y = 0;
+    if (g_input.right_stick(x, y)) return add_stick(qpc, x, y);
+    // gamepad_active() finds the pad; an empty slot is slow to ask, so only the one in use is read here.
+    const int slot = g_pad_slot.load();
+    if (slot < 0 || qpc - g_pad_qpc.load() > f) return;
+    const XGetState get = xinput();
+    XState s{};
+    if (!get || get(uint32_t(slot), &s) != 0) {
+        g_pad_slot = -1;
+        return;
+    }
+    add_stick(qpc, s.pad.rx, s.pad.ry);
+}
+
+namespace {
+
+void History::add(int64_t qpc, int64_t x, int64_t y) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (n && qpc <= ring[(next + kMouse - 1) % kMouse].qpc) return;
+    ring[next] = MouseSample{qpc, x, y};
+    next = (next + 1) % kMouse;
+    n = std::min(n + 1, kMouse);
+}
+
+bool History::at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
+    std::lock_guard<std::mutex> lock(mutex);
     if (sampled) *sampled = false;
-    if (!g_mouse_n) return false;
-    const int oldest = (g_mouse_next + kMouse - g_mouse_n) % kMouse;
-    const MouseSample& last = g_mouse[(g_mouse_next + kMouse - 1) % kMouse];
-    const MouseSample& first = g_mouse[oldest];
+    if (!n) return false;
+    const int oldest = (next + kMouse - n) % kMouse;
+    const MouseSample& last = ring[(next + kMouse - 1) % kMouse];
+    const MouseSample& first = ring[oldest];
     if (sampled) *sampled = qpc >= first.qpc && qpc <= last.qpc;
     if (qpc >= last.qpc) {
         x = last.x;
@@ -782,20 +1056,22 @@ bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
         y = first.y;
         return false;
     }
-    int lo = 0, hi = g_mouse_n - 1;  // ages from the oldest sample
+    int lo = 0, hi = n - 1;  // ages from the oldest sample
     while (hi - lo > 1) {
         const int mid = (lo + hi) / 2;
-        if (g_mouse[(oldest + mid) % kMouse].qpc <= qpc)
+        if (ring[(oldest + mid) % kMouse].qpc <= qpc)
             lo = mid;
         else
             hi = mid;
     }
-    const MouseSample& a = g_mouse[(oldest + lo) % kMouse];
-    const MouseSample& b = g_mouse[(oldest + hi) % kMouse];
+    const MouseSample& a = ring[(oldest + lo) % kMouse];
+    const MouseSample& b = ring[(oldest + hi) % kMouse];
     const double t = b.qpc > a.qpc ? double(qpc - a.qpc) / double(b.qpc - a.qpc) : 0.0;
     x = a.x + std::llround(double(b.x - a.x) * t);
     y = a.y + std::llround(double(b.y - a.y) * t);
     return true;
 }
+
+}  // namespace
 
 }  // namespace hsf::reflex2::camera

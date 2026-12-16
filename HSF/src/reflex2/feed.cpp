@@ -551,7 +551,15 @@ void handle_constants(const void* values, uint32_t index, uint32_t vp) {
     }
     if (unit(fwd) && unit(right) && unit(up)) {
         // The world's up axis is the one the camera's right vector has (almost) none of.
-        const int axis = std::fabs(right[2]) < std::fabs(right[1]) ? 2 : 1;
+        // Looking along a world axis it has (almost) none of either, and a slight roll would swap the two: a false cut, so a few pictures without a turn.
+        // The axis found before therefore stays until the right vector clearly points along it.
+        static std::atomic<int> found{0};
+        const float ry = std::fabs(right[1]), rz = std::fabs(right[2]);
+        int axis = found.load(std::memory_order_relaxed);
+        if (!axis || (axis == 2 ? rz > 0.35f && ry < rz : ry > 0.35f && rz < ry)) {
+            axis = std::fabs(ry - rz) < 0.08f ? (std::fabs(up[2]) > std::fabs(up[1]) ? 2 : 1) : (rz < ry ? 2 : 1);
+            found.store(axis, std::memory_order_relaxed);
+        }
         c.up_axis = axis;
         // Up is the side of that axis the camera's up vector points to (a world may have -y up).
         const float side = up[axis] < 0.0f ? -1.0f : 1.0f;

@@ -97,7 +97,12 @@ void OnPad(HANDLE device, const RAWHID& hid) {
     const BYTE* const report = hid.bRawData + size_t(hid.dwCount - 1) * hid.dwSizeHid;  // the newest
     pads::Sticks s;
     if (!pads::decode(pad.kind, report, hid.dwSizeHid, s) && !ReadDescribed(pad, report, hid.dwSizeHid, s)) return;
+    const bool was_active = pad.active;
     pad.active = camera::input::stick_active(s.lx, s.ly, s.rx, s.ry);
+    if (pad.active || was_active) {  // the report that lets go counts too: the warp has to know at once
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shared->right_x), s.rx);
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shared->right_y), s.ry);
+    }
     if (pad.active) MarkPad(pad);
 }
 

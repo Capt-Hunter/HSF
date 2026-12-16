@@ -24,6 +24,14 @@ public:
         kind = s ? s->pad_kind : 0;
         return s && s->pad_qpc && ms_since(s->pad_qpc) < 250.0;
     }
+    // Where the right stick of that controller is now. False: none was used within the last second.
+    bool right_stick(int& x, int& y) const {
+        const MouseShared* const s = shared_;
+        if (!s || !s->pad_qpc || ms_since(s->pad_qpc) > 1000.0) return false;
+        x = s->right_x;
+        y = s->right_y;
+        return true;
+    }
     bool alive();  // the reader's heartbeat moved within the last second
 
 private:

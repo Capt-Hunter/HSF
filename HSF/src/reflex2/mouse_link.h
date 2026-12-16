@@ -11,7 +11,7 @@
 namespace hsf::reflex2 {
 
 constexpr uint32_t kMouseMagic = 0x4D465348u;  // "HSFM"
-constexpr uint32_t kMouseVersion = 2;
+constexpr uint32_t kMouseVersion = 3;
 
 struct alignas(64) MouseShared {
     uint32_t magic;
@@ -23,7 +23,9 @@ struct alignas(64) MouseShared {
     volatile int32_t quit;       // set to 1 by the add-on to stop the reader
     volatile int64_t pad_qpc;    // when a stick was last away from the middle (QPC); renewed every 100 ms while it is held still
     volatile int32_t pad_kind;   // the last such controller: pads::Kind + 1
-    int32_t unused[3];
+    volatile int32_t right_x;    // where that controller's right stick is now (-32768 to 32767, 0 in the middle)
+    volatile int32_t right_y;
+    int32_t unused[1];
 };
 
 // Name of the file mapping; %lu is the game's process id.

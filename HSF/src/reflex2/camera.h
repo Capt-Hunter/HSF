@@ -89,11 +89,12 @@ struct Pose {
 };
 Pose pose_of(const FrameCam& c);
 
-// Whether two consecutive game cameras can describe the same continuous motion.
+// Whether two consecutive game cameras can describe the same continuous motion. A turn of more than about 23 degrees
+// in one frame is a fast flick, not a cut, when the eye moved the way the turn moves it (up to 60 degrees).
 bool continuous(const Pose& a, const Pose& b, float orbit = 0.0f);
 
 // A pose part of the way (`t`, 0..1) from `a` to `b`: the camera of a picture DLSS Frame Generation made between two
-// of the game's frames. `b` itself across a cut (a turn of about 23 degrees or more) or when `a` is unusable.
+// of the game's frames. `b` itself across a cut (see continuous()) or when `a` is unusable.
 Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit = 0.0f);
 
 // The game's camera at some moment, relative to a frame's camera.
@@ -106,7 +107,21 @@ struct Motion {
     float phase = 1.0f;              // fraction of the source interval, frozen at the prediction limit
     bool sampled = false;            // exact sample or interpolation within one continuous shot
     bool steady = false;             // two consecutive angular velocities agree
+    // Past the newest camera the turn is a guess. With MotionOptions::careful it is held back by the smallest of these
+    // (1: not held back), and free_yaw/free_pitch is the turn without holding back.
+    bool guessed = false;
+    float hold_turn = 1.0f, hold_mouse = 1.0f, hold_stick = 1.0f;
+    float free_yaw = 0.0f, free_pitch = 0.0f;
+    float held_yaw = 0.0f, held_pitch = 0.0f;  // the turn with holding back, but without the input below
+    float by_input = 0.0f;                     // how much of the guess came from the input that makes the next turn (turn_model.h), 0 to 1
 };
+
+// What was learned about how the camera answers the input in use (turn_model.h), for the log: to the side and up.
+struct Answered {
+    bool stick = false, ok[2] = {};
+    float lag_ms[2] = {}, carry[2] = {}, share[2] = {}, gain[2] = {};  // gain: degrees per mouse count
+};
+Answered answered();
 
 // The game's camera at time `qpc` (on the frames' input-time scale) relative to `base`: interpolated between the
 // cameras of the frames around that moment (the game usually has computed a few frames past the one on screen).
@@ -118,12 +133,16 @@ struct MotionOptions {
     bool fit_local = false;
     bool depth_pivot = false;
     bool smooth_picture = false;
+    bool careful = false;  // take the input that makes the next turn; without it guess less when the turn slows down, and nothing when the input has stopped
 };
 bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, MotionOptions options = {});
 
 // Mouse history: raw counts with the time they were read (the late-latch thread records them), so the
 // presenter can aim at where the mouse was a moment ago.
 void record_mouse(int64_t qpc, int64_t x, int64_t y);
+// Reads the right stick for the same purpose; called with every mouse sample, reads about every 4 ms.
+void record_stick(int64_t qpc);
+void add_stick(int64_t qpc, int x, int y);  // one reading (-32768 to 32767)
 // A time past the newest sample still returns its counts, with *sampled false.
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled = nullptr);
 
