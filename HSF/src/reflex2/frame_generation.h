@@ -41,6 +41,27 @@ struct Cadence {
     float fraction() const { return generated() ? float(place + 1) / float(size) : 1.0f; }
 };
 
+// HSF's own: with frame generation switched on but not running yet, the warp waits for it. Both then start at once, instead of the warp first and a hitch when
+// frame generation joins. Where it does not come, the warp goes on without it, and does not wait again before it has run once.
+struct FgWait {
+    static constexpr double kMostMs = 10000.0;  // longer than the 5 s HSF holds frame generation after the game comes back to the front
+    double since = -1.0;
+    bool gave_up = false;
+
+    // Once per present that could be warped. True: wait.
+    bool hold(bool wanted, bool running, double now_ms) {
+        if (!wanted || running) {
+            *this = {};
+            return false;
+        }
+        if (gave_up) return false;
+        if (since < 0.0) since = now_ms;
+        if (now_ms - since > kMostMs) gave_up = true;
+        return !gave_up;
+    }
+    void paused() { since = -1.0; }  // a menu or a cutscene: the time in it does not count
+};
+
 // Only the game's alpha mask can confirm a menu under FG. A difference
 // between interpolated and rendered colour can cover the entire scene.
 struct Menu {

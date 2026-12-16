@@ -3,6 +3,9 @@
 // frame_checks_test.exe; exit code 0 = passed.
 
 #include "../src/frame_checks.h"
+#include "../src/reflex2/camera_input.h"
+#include "../src/reflex2/frame_generation.h"
+#include "../src/reflex2/pad_sticks.h"
 
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -539,7 +542,67 @@ void TestGameChecks() {
 
 }  // namespace
 
+// Reflex 2: a controller's sticks from its raw reports (src/reflex2/pad_sticks.h).
+void TestPads() {
+  using namespace hsf::reflex2;
+  const auto check = [](bool ok, const char* what) {
+    std::printf("pads: %-52s %s\n", what, ok ? "ok" : "FAILED");
+    if (!ok) ++g_failed;
+  };
+  const auto active = [](const pads::Sticks& s) { return camera::input::stick_active(s.lx, s.ly, s.rx, s.ry); };
+  const auto ps = pads::Kind::playstation;
+  check(pads::kind_of(0x054C, 0x0CE6) == ps && pads::kind_of(0x054C, 0x09CC) == ps && pads::kind_of(0x045E, 0x0B12) == pads::Kind::other, "known by name");
+  for (const auto& [id, at] : {std::pair<int, int>{0x01, 1}, {0x31, 2}, {0x11, 3}}) {
+    uint8_t r[78] = {uint8_t(id)};
+    for (int i = 0; i < 4; ++i) r[at + i] = uint8_t(126 + i);  // at rest, never exactly in the middle
+    pads::Sticks s;
+    const bool rest = pads::decode(ps, r, sizeof(r), s) && !active(s);
+    r[at + 2] = 255;
+    const bool right = pads::decode(ps, r, sizeof(r), s) && active(s) && s.rx > 30000 && std::abs(s.lx) < 1000;
+    char what[64];
+    std::snprintf(what, sizeof(what), "PlayStation report 0x%02X, at rest and right stick", id);
+    check(rest && right, what);
+  }
+  uint8_t other[64] = {0x05};
+  pads::Sticks s;
+  check(!pads::decode(ps, other, sizeof(other), s) && !pads::decode(ps, other, 2, s), "unknown and short reports are refused");
+  uint8_t n[64] = {0x30};
+  const auto put = [&](int at, int x, int y) { n[at] = uint8_t(x); n[at + 1] = uint8_t((x >> 8) | (y << 4)); n[at + 2] = uint8_t(y >> 4); };
+  put(6, 2100, 1990);
+  put(9, 2000, 2090);
+  const bool rest = pads::decode(pads::Kind::switch_pro, n, sizeof(n), s) && !active(s);
+  put(9, 2000, 3400);
+  check(rest && pads::decode(pads::Kind::switch_pro, n, sizeof(n), s) && active(s) && s.ry > 20000, "Switch Pro, at rest and right stick");
+  pads::PairGate gate;
+  int a = -32768, b = -32768;  // triggers at rest
+  const bool held = !gate.pass(a, b) && a == 0 && b == 0;
+  a = 100, b = -200;
+  gate.pass(a, b);
+  a = 30000, b = 0;
+  check(held && gate.pass(a, b) && a == 30000, "triggers are not taken for a stick");
+}
+
+// Reflex 2 starts together with frame generation (FgWait).
+void TestFgWait() {
+  const auto check = [](bool ok, const char* what) {
+    std::printf("wait: %-52s %s\n", what, ok ? "ok" : "FAILED");
+    if (!ok) ++g_failed;
+  };
+  hsf::reflex2::fg::FgWait w;
+  check(!w.hold(false, false, 0), "frame generation off: no wait");
+  check(w.hold(true, false, 100) && w.hold(true, false, 5100) && !w.hold(true, true, 5200), "waits until it runs");
+  check(w.hold(true, false, 6000), "it stopped: waits again");
+  w.paused();
+  check(w.hold(true, false, 60000) && w.hold(true, false, 69000), "time in a menu does not count");
+  check(!w.hold(true, false, 70100) && !w.hold(true, false, 70200), "goes on without it after 10 s");
+  w.paused();
+  check(!w.hold(true, false, 90000), "and does not wait again after the next menu");
+  check(!w.hold(true, true, 91000) && w.hold(true, false, 92000), "until it has run once");
+}
+
 int wmain() {
+  TestPads();
+  TestFgWait();
   ComPtr<IDXGIFactory6> factory;
   ComPtr<IDXGIAdapter1> adapter;
   CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));

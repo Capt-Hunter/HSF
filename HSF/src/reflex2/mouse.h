@@ -18,6 +18,12 @@ public:
         x = s ? s->acc_x : 0;
         y = s ? s->acc_y : 0;
     }
+    // A stick of a controller outside XInput is away from the middle. `kind`: pads::Kind + 1.
+    bool pad_active(int& kind) const {
+        const MouseShared* const s = shared_;
+        kind = s ? s->pad_kind : 0;
+        return s && s->pad_qpc && ms_since(s->pad_qpc) < 250.0;
+    }
     bool alive();  // the reader's heartbeat moved within the last second
 
 private:

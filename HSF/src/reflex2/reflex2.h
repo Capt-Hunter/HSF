@@ -20,6 +20,8 @@ namespace hsf::reflex2 {
 void Start(const wchar_t* ini_path, const wchar_t* helper_folder);
 // Every present, on the thread that presents.
 void SetEnabled(bool on);
+// The same: frame generation is switched on. The warp then starts together with it and not before (FgWait in frame_generation.h).
+void SetFrameGeneration(bool wanted);
 // The add-on is unloaded while the game goes on.
 void Stop();
 

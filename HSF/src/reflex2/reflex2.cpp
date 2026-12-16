@@ -115,6 +115,8 @@ void SetEnabled(bool on) {
     logf(Log::info, on ? "on" : "off");
 }
 
+void SetFrameGeneration(bool wanted) { g_settings.fg_wanted = wanted; }
+
 void Stop() {
     g_settings.enabled = false;
     if (!g_hooked) return;

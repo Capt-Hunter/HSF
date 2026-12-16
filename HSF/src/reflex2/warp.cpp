@@ -745,6 +745,26 @@ thread_local ID3D12GraphicsCommandList* t_native_list = nullptr;
 std::atomic<int64_t> g_mouse_moved{0};  // when the mouse last moved (QPC, latch thread)
 std::atomic<int> g_turn_source{0};      // 1 mouse, 2 game camera, 3 both
 
+// Why a picture was shown without a turn while frame generation runs (game_target). HSF.log counts them, and tells each stretch of them on its own line.
+enum class Miss : uint8_t { none, no_marker, group_size, extra_picture, no_previous, no_current, character_depth, camera_previous, camera_current, camera_picture, cut, time_zero, time_long, count };
+const char* miss_name(Miss m) {
+    switch (m) {
+    case Miss::no_marker: return "no frame number";
+    case Miss::group_size: return "group size not known yet";
+    case Miss::extra_picture: return "more pictures than the group should have";
+    case Miss::no_previous: return "frame before is missing";
+    case Miss::no_current: return "this frame has no camera model";
+    case Miss::character_depth: return "no matching depth for the character";
+    case Miss::camera_previous: return "no camera for the frame before";
+    case Miss::camera_current: return "no camera for this frame";
+    case Miss::camera_picture: return "no camera for this picture";
+    case Miss::cut: return "camera cut or zoom";
+    case Miss::time_zero: return "camera times out of order";
+    case Miss::time_long: return "more than 100 ms between the cameras";
+    default: return "none";
+    }
+}
+
 // Snapshot the marker once per present. The render thread can advance while ReShade runs.
 // Generated pictures precede the rendered one (chasmlol's reflex2-framewarp-reshade, MIT).
 struct FgState {
@@ -758,6 +778,8 @@ struct FgState {
     bool prev_ok = false, current_ok = false;
     uint64_t made = 0, own = 0, unknown = 0, unmatched = 0, composed = 0, sizes[8] = {};
     uint64_t recovered = 0, untimed = 0, paired_depth = 0, protected_pictures = 0;
+    uint32_t step = 0;  // how far the frame number moved at the last new group: 1 is normal
+    uint64_t misses[size_t(Miss::count)] = {}, runs = 0, big_ui = 0;
     uint64_t masks = 0, differences = 0, rejected = 0, lost = 0;
     // The HUD-less tag of a group's game frame, looked for at the group's first picture: found there, not tagged yet,
     // only newer frames tagged; found at a later picture of the group. Pictures that kept the HUD in place with an
@@ -823,6 +845,7 @@ void track_fg() {
     } else {
         if (!cadence.have_index || g_fg.index != cadence.index) {
             g_fg.direct_camera = {};
+            g_fg.step = cadence.have_index ? g_fg.index - cadence.index : 0;
             g_fg.prev_ok = g_fg.current_ok && cadence.have_index && g_fg.index == cadence.index + 1;
             if (g_fg.prev_ok) g_fg.prev = g_fg.current;
             g_fg.current_ok = false;
@@ -851,6 +874,19 @@ void track_fg() {
         logf(Log::info, "FG pictures: recovered previous camera for %llu groups, %llu pictures without a safe correction, "
              "%llu with matched depth, %llu with character protection", g_fg.recovered, g_fg.untimed,
              g_fg.paired_depth, g_fg.protected_pictures);
+        if (g_fg.untimed || g_fg.big_ui) {
+            char why[512] = "";
+            size_t used = 0;
+            for (size_t i = 1; i < size_t(Miss::count); ++i) {
+                if (!g_fg.misses[i] || used >= sizeof(why)) continue;
+                const int n = std::snprintf(why + used, sizeof(why) - used, "%s%s %llu", used ? ", " : "", miss_name(Miss(i)), (unsigned long long)g_fg.misses[i]);
+                if (n > 0) used += size_t(n);
+            }
+            logf(Log::info, "FG pictures without a turn: %llu in %llu stretches: %s; shown as drawn for a menu or other large UI %llu",
+                 (unsigned long long)g_fg.untimed, (unsigned long long)g_fg.runs, used ? why : "none", (unsigned long long)g_fg.big_ui);
+        }
+        std::memset(g_fg.misses, 0, sizeof(g_fg.misses));
+        g_fg.runs = g_fg.big_ui = 0;
         g_fg.recovered = g_fg.untimed = g_fg.paired_depth = g_fg.protected_pictures = 0;
         std::memset(g_fg.sizes, 0, sizeof(g_fg.sizes));
         g_fg.made = g_fg.own = g_fg.unknown = g_fg.lost = g_fg.unmatched = g_fg.composed = 0;
@@ -2920,28 +2956,86 @@ void fg_camera(const Prep& p, CamParams& c) {
 // A generated picture was drawn between the two game cameras. Advance it by at most one
 // picture interval, including the original at the end of the group. An unstable group gets
 // no warp until it has a reliable reference again. Still cache its depth, HUD and camera.
-bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
+bool game_target(const Prep& p, const CamParams& c, GameTarget& target, Miss& why) {
     target = {};
+    why = Miss::none;
+    const auto miss = [&why](Miss m) {
+        why = m;
+        return false;
+    };
     target.follow = g_settings.follow_game_camera && c.base.ok;
     target.move = target.follow && movement_warped() && p.depth_source != DepthSource::none &&
                   !(p.fg_depth_cached && p.depth_match != 2) && c.base.pos_ok && c.base.scale > 0.0f;
     if (!g_fg.on) return true;
     const auto& cadence = g_fg.cadence;
-    if (!p.by_index || cadence.size < 2 || cadence.place >= cadence.size || !g_fg.prev_ok || !g_fg.current_ok ||
-        c.missing_subject_depth) return false;
+    if (!p.by_index) return miss(Miss::no_marker);
+    if (cadence.size < 2) return miss(Miss::group_size);
+    if (cadence.place >= cadence.size) return miss(Miss::extra_picture);
+    if (!g_fg.prev_ok) return miss(Miss::no_previous);
+    if (!g_fg.current_ok) return miss(Miss::no_current);
+    if (c.missing_subject_depth) return miss(Miss::character_depth);
     const auto& a = g_fg.prev;
     const auto& b = g_fg.current;
     if (g_settings.follow_game_camera && (!a.base.ok || !b.base.ok || !c.base.ok) &&
-        (a.base.ok || b.base.ok || c.direct || p.cam.has_index)) return false;
+        (a.base.ok || b.base.ok || c.direct || p.cam.has_index))
+        return miss(!a.base.ok ? Miss::camera_previous : !b.base.ok ? Miss::camera_current : Miss::camera_picture);
     if (a.base.ok && b.base.ok && (!camera::continuous(a.base, b.base, b.orbit) ||
-        std::fabs(a.vfov - b.vfov) > 0.2f)) return false;
+        std::fabs(a.vfov - b.vfov) > 0.2f)) return miss(Miss::cut);
     const int64_t before = target.follow ? a.base.t : a.ref_qpc;
     const int64_t after = target.follow ? b.base.t : b.ref_qpc;
     const int64_t span = after - before;
-    if (before <= 0 || span <= 0 || span > qpc_freq() / 10) return false;
+    if (before <= 0 || span <= 0) return miss(Miss::time_zero);
+    if (span > qpc_freq() / 10) return miss(Miss::time_long);
     target.lead = std::min(span / cadence.size, qpc_freq() / 60);
-    return target.lead > 0;
+    return target.lead > 0 ? true : miss(Miss::time_zero);
 }
+
+// A stretch of pictures without a turn is a jump back and a jump forward of the camera. Told when it ends, with what its first picture looked like.
+void track_misses(const Prep& p, const CamParams& c, Miss why) {
+    static struct Run { uint64_t pictures = 0; int64_t start = 0; Miss first = Miss::none; char detail[480] = ""; } run;
+    static int64_t second = 0;
+    static int told = 0;
+    if (why != Miss::none) {
+        ++g_fg.untimed;
+        ++g_fg.misses[size_t(why)];
+        if (!run.pictures++) {
+            ++g_fg.runs;
+            run.start = qpc_now();
+            run.first = why;
+            const auto& a = g_fg.prev.base;
+            const auto& b = g_fg.current.base;
+            std::snprintf(run.detail, sizeof(run.detail), "frame %u, number moved by %u, picture %u of %u, cameras before/now/picture %d/%d/%d, %.1f ms apart, camera match %d, depth %d match %d cached %d",
+                          p.present_index, g_fg.step, g_fg.cadence.place + 1, g_fg.cadence.size, int(g_fg.prev_ok && a.ok), int(g_fg.current_ok && b.ok), int(c.base.ok),
+                          a.ok && b.ok ? qpc_ms(b.t - a.t) : 0.0, int(p.cam_match), int(c.depth), int(p.depth_match), int(p.fg_depth_cached));
+            if (why == Miss::cut) {
+                constexpr float d2r = 3.14159265f / 180.0f;
+                // What camera::continuous() and the zoom test looked at.
+                const auto angle = [](const float u[3], const float v[3]) { return std::acos(std::clamp(u[0] * v[0] + u[1] * v[1] + u[2] * v[2], -1.0f, 1.0f)) / d2r; };
+                float moved = 0.0f, left = 0.0f;
+                const float orbit = g_fg.current.orbit;
+                for (int i = 0; i < 3; ++i) {
+                    const float d = b.pos[i] - a.pos[i], e = d + orbit * (b.fwd[i] - a.fwd[i]);
+                    moved += d * d;
+                    left += e * e;
+                }
+                const size_t used = std::strlen(run.detail);
+                std::snprintf(run.detail + used, sizeof(run.detail) - used, "; turned %.1f deg, sideways %.1f deg (most 23.1), camera moved %.2f, %.2f of it not from the turn (most %.2f), zoom %.1f deg (most %.1f)",
+                              angle(a.fwd, b.fwd), angle(a.right, b.right), std::sqrt(moved), std::sqrt(left), b.scale > 0.0f ? std::max(50.0f * b.scale, 0.25f * orbit) : 0.0f,
+                              (g_fg.current.vfov - g_fg.prev.vfov) / d2r, 0.2f / d2r);
+            }
+        }
+        return;
+    }
+    if (!run.pictures) return;
+    if (ms_since(second) >= 1000.0) {
+        second = qpc_now();
+        told = 0;
+    }
+    if (told++ < 5)  // a second at most: the 10 second line has them all
+        logf(Log::info, "FG pictures without a turn: %llu in a row, %.0f ms, first because: %s (%s)", (unsigned long long)run.pictures, ms_since(run.start), miss_name(run.first), run.detail);
+    run = {};
+}
+
 
 // The blit's root parameters: its constants, the warp's matrix buffer (the edge smear works out where the warp made
 // pixels up with it) and its textures.
@@ -3062,8 +3156,9 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     CamParams cam = make_cam(p, st);
     fg_camera(p, cam);
     GameTarget target;
-    const bool timed = game_target(p, cam, target);
-    if (!timed) ++g_fg.untimed;
+    Miss why = Miss::none;
+    const bool timed = game_target(p, cam, target, why);
+    track_misses(p, cam, why);
     st.movement_warped = timed && target.move;
     const bool composed = g_fg.on && record_compose(p, f.gen.Get(), f.ui.Get(), kNpsr);
     if (g_fg.on && !composed) p.hud_used = false;
@@ -3083,6 +3178,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     in.w = w;
     in.h = h;
     const bool big_ui = frame < g_big_ui_until;  // a menu or another large UI: the frame as the game drew it
+    if (g_fg.on && big_ui) ++g_fg.big_ui;
     View submitted;
     if (!big_ui && timed) {
         const int64_t now = qpc_now();
@@ -3455,12 +3551,21 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
     st.width = uint32_t(bbd.Width);
     st.height = bbd.Height;
 
+    static fg::FgWait fg_wait;
     if (const char* skip = skip_reason(is_foreground())) {
         st.paused = true;
         std::snprintf(st.state, sizeof(st.state), "%s", skip);
+        fg_wait.paused();
         publish(st, frame);
         return;
     }
+    const bool gave_up = fg_wait.gave_up;
+    if (fg_wait.hold(g_settings.fg_wanted, g_fg.on, qpc_ms(qpc_now()))) {
+        std::snprintf(st.state, sizeof(st.state), "waiting for frame generation to start");
+        publish(st, frame);
+        return;
+    }
+    if (fg_wait.gave_up && !gave_up) logf(Log::info, "frame generation did not start in %.0f s: warping without it", fg::FgWait::kMostMs / 1000.0);
     if (bbd.SampleDesc.Count != 1 || !bbd.Width || !bbd.Height) {
         std::snprintf(st.state, sizeof(st.state), "unsupported back buffer (multisampled)");
         publish(st, frame);

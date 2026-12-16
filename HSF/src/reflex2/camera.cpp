@@ -63,9 +63,24 @@ std::atomic<int> g_follow{-1};
 int g_pending_follow = -1;
 int64_t g_pending_since = 0;
 
+// HSF.log tells once which way each kind of controller comes in.
+void log_pad(int kind) {
+    static bool told[4] = {};
+    if (kind < 0 || kind > 3 || told[kind]) return;
+    told[kind] = true;
+    static const char* const names[] = {"through XInput (Xbox, Steam Input or a virtual Xbox pad)", "read directly (neither PlayStation nor Switch)", "read directly (PlayStation)",
+                                        "read directly (Switch Pro)"};
+    logf(Log::info, "controller: sticks in use, %s", names[kind]);
+}
+
 // A controller supplies camera motion while the mouse rests (a gamepad). Poll XInput directly so an idle pad
-// does not make a scripted cutscene camera look like player input.
+// does not make a scripted cutscene camera look like player input. A pad outside XInput comes from the mouse reader.
 bool gamepad_active() {
+    int kind = 0;
+    if (g_input.pad_active(kind)) {
+        log_pad(kind);
+        return true;
+    }
     struct Pad {
         uint16_t buttons;
         uint8_t lt, rt;
@@ -98,7 +113,10 @@ bool gamepad_active() {
             continue;
         }
         const Pad& p = s.pad;
-        if (input::stick_active(p.lx, p.ly, p.rx, p.ry)) return true;
+        if (input::stick_active(p.lx, p.ly, p.rx, p.ry)) {
+            log_pad(0);
+            return true;
+        }
     }
     return false;
 }

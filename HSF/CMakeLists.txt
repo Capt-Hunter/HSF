@@ -57,7 +57,7 @@ else()
                  src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp src/reflex2/mouse_reader.cpp)
   set_target_properties(hsf_dlssg_helper PROPERTIES OUTPUT_NAME "hsf-dlssg-helper64")
   target_include_directories(hsf_dlssg_helper SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
-  target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hsf_minhook)
+  target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hid hsf_minhook)
   target_link_options(hsf_dlssg_helper PRIVATE "/ENTRY:wmainCRTStartup" "/DELAYLOAD:sl.interposer.dll")
   # HSF Monitor, the pop-out stats window (src/monitor): a program of its own that reads what the add-on writes (monitor_link.h). Goes in HSF_streamline.
   add_executable(hsf_monitor WIN32 src/monitor/monitor.cpp src/monitor/canvas.cpp src/monitor/session.cpp src/monitor/recorder.cpp src/monitor/session_view.cpp src/monitor/pc_stats.cpp src/monitor/monitor.rc)

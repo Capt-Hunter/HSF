@@ -5518,6 +5518,7 @@ void RunSlChecks(effect_runtime* runtime) {
 // Before ReShade's effects and overlays, so those are not turned with the camera.
 void OnReflex2Present(command_queue* queue, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
   hsf::reflex2::SetEnabled(g_reflex2);
+  hsf::reflex2::SetFrameGeneration(g_sl_drive && FgNow());
   hsf::reflex2::OnPresent(queue, swap);
 }
 

@@ -8,6 +8,7 @@ namespace hsf::reflex2 {
 
 struct Settings {
     std::atomic<bool> enabled{false};  // the REFLEX 2 switch
+    std::atomic<bool> fg_wanted{false};  // frame generation is switched on, running or not
 
     // While the mouse rests, and always with frame generation, turns follow the game's own camera (Streamline constants): a gamepad, keys, or the game turning it.
     bool follow_game_camera = true;
