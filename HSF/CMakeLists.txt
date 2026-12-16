@@ -44,15 +44,17 @@ else()
   set(HSF_STREAMLINE "${CMAKE_SOURCE_DIR}/../Streamline SDK")
   # NVIDIA Optical Flow SDK 5.0 interface headers (NVIDIA's permissive licence, in each file). The engine itself is the driver's nvofapi64.dll.
   set(HSF_NVOF "${CMAKE_SOURCE_DIR}/third_party/nvof")
-  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp)
+  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
+                 src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp)
   target_compile_definitions(hsf_addon PRIVATE HSF_SL_GAME)
-  target_include_directories(hsf_addon SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
+  # Reflex 2's warp (src/reflex2) uses NVIDIA's NGX headers, which come with the Streamline SDK.
+  target_include_directories(hsf_addon SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_STREAMLINE}/external/ngx-sdk/include" "${HSF_NVOF}")
   target_link_libraries(hsf_addon PRIVATE "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version)
   target_link_options(hsf_addon PRIVATE "/DELAYLOAD:sl.interposer.dll")
   # DLSS-G for D3D11 and DX9 games: this 64-bit helper runs next to Streamline's DLLs in <game>\HSF_streamline; the add-on starts it
   # (dlssg_remote.cpp, dlssg_link.h). A Windows-subsystem exe, so no console window ever takes the foreground (DLSS-G stops without focus).
   add_executable(hsf_dlssg_helper WIN32 src/dlssg_helper.cpp src/dlssg_core.cpp src/hsf_log.cpp src/hdr_out.cpp src/compose.cpp src/frame_checks.cpp src/nvof_flow.cpp
-                 src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp)
+                 src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp src/reflex2/mouse_reader.cpp)
   set_target_properties(hsf_dlssg_helper PROPERTIES OUTPUT_NAME "hsf-dlssg-helper64")
   target_include_directories(hsf_dlssg_helper SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
   target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hsf_minhook)
@@ -141,11 +143,17 @@ else()
     add_executable(d3d12_scene tests/d3d12_scene.cpp)
     target_include_directories(d3d12_scene SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NGX}")
     target_link_options(d3d12_scene PRIVATE "/ENTRY:wmainCRTStartup")
-    target_link_libraries(d3d12_scene PRIVATE "${HSF_NGX}/libs/nvsdk_ngx_d.lib")
+    target_link_libraries(d3d12_scene PRIVATE d3dcompiler "${HSF_NGX}/libs/nvsdk_ngx_d.lib")
     set_property(TARGET d3d12_scene PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
   else()
     message(STATUS "No NGX SDK at ${HSF_NGX}: d3d12_scene (the stack sweep's stand-in game) is skipped")
   endif()
+
+  # Saves the pictures that really reach the screen of the stand-in game (build\x64\shown.addon64). For tests by hand, never part of a release.
+  add_library(shown_addon SHARED tests/shown_addon.cpp)
+  set_target_properties(shown_addon PROPERTIES OUTPUT_NAME "shown" SUFFIX ".addon64")
+  target_include_directories(shown_addon SYSTEM PRIVATE "${HSF_RESHADE_INCLUDE}" "${HSF_IMGUI_INCLUDE}")
+  target_compile_definitions(shown_addon PRIVATE ImTextureID=ImU64 IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
 
   # HSF's Vulkan layer: adds the shared-semaphore extension to a Vulkan game's device, so the bridge hands frames over in the same frame.
   # Its manifest (hsf_vk_layer64.json) goes next to it.

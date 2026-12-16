@@ -38,6 +38,7 @@
 #include "hook_patch.h"
 #include "mfg_unlock.h"
 #include "ngx_input.h"
+#include "reflex2/reflex2.h"
 #include "frame_checks.h"
 #include "sl_game.h"
 #include "xmx.h"
@@ -199,6 +200,8 @@ bool g_vk_dlss_depth_empty = false;
 bool g_vk_dlss_depth_good = false;      // a read-back of the DLSS depth was not flat: it is kept
 uint32_t g_vk_dlss_depth_since = 0;     // the read-back count from which Current() is of the DLSS depth, 0 before the first set with it
 uint32_t g_mfg_key = VK_F7;   // HSF.ini MfgKey: virtual-key code that cycles DlssgFrames in game (0 = none)
+bool g_reflex2 = false;        // HSF.ini Reflex2: NVIDIA's Frame Warp on every picture shown (reflex2/reflex2.h). In-game route only
+uint32_t g_reflex2_key = 0;    // HSF.ini Reflex2Key: turns it on and off in game (0 = none)
 uint32_t g_fg_key = 0;        // HSF.ini FrameGenKey: turns frame generation (Extra) on and off in game (0 = none)
 uint32_t g_osd_key = 0;       // HSF.ini OsdKey: turns the on-screen overlay off, and back to the look it had (0 = none)
 uint32_t g_osd_corner_key = 0;  // HSF.ini OsdCornerKey: moves the shown overlay to the next corner, clockwise (0 = none)
@@ -603,6 +606,8 @@ void SaveIni() {
   wchar_t key[8];
   swprintf(key, std::size(key), L"%u", g_mfg_key);
   WritePrivateProfileStringW(L"HSF", L"MfgKey", key, g_ini_path);
+  swprintf(key, std::size(key), L"%u", g_reflex2_key);
+  WritePrivateProfileStringW(L"HSF", L"Reflex2Key", key, g_ini_path);
   swprintf(key, std::size(key), L"%u", g_fg_key);
   WritePrivateProfileStringW(L"HSF", L"FrameGenKey", key, g_ini_path);
   swprintf(key, std::size(key), L"%u", g_osd_key);
@@ -635,6 +640,7 @@ void SaveIni() {
   WritePrivateProfileStringW(L"HSF", L"FpsCap", cap, g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"GpuReserve", g_gpu_reserve ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"ReflexBoost", g_reflex_boost ? L"1" : L"0", g_ini_path);
+  WritePrivateProfileStringW(L"HSF", L"Reflex2", g_reflex2 ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"GameQueue1", g_queue_one ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"ReflexSleep", g_reflex_sleep ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"Score", g_score_enabled ? L"1" : L"0", g_ini_path);
@@ -758,6 +764,8 @@ void PollIni() {
   g_fps_cap = CapRule(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"FpsCap", 0, g_ini_path)));
   g_gpu_reserve = GetPrivateProfileIntW(L"HSF", L"GpuReserve", 1, g_ini_path) != 0;
   g_reflex_boost = GetPrivateProfileIntW(L"HSF", L"ReflexBoost", 0, g_ini_path) != 0;
+  g_reflex2 = GetPrivateProfileIntW(L"HSF", L"Reflex2", 0, g_ini_path) != 0;
+  g_reflex2_key = std::min<UINT>(GetPrivateProfileIntW(L"HSF", L"Reflex2Key", 0, g_ini_path), 255);
   g_vk_overlay_window = GetPrivateProfileIntW(L"HSF", L"VkOverlayWindow", 1, g_ini_path) != 0;
   g_overlay_window = GetPrivateProfileIntW(L"HSF", L"OverlayWindow", 1, g_ini_path) != 0;
   g_xemfg_runs_on = hsf::xmx::RunsOnFromIni(g_ini_path);
@@ -837,6 +845,11 @@ void HandleToggleKeys(effect_runtime* runtime) {
     last = now;
     g_extra_enabled = !g_extra_enabled;
     Log(g_extra_enabled ? "FrameGenKey: frame generation on" : "FrameGenKey: frame generation off");
+    SaveIni();
+  }
+  if (g_reflex2_key != 0 && runtime->is_key_pressed(g_reflex2_key)) {
+    last = now;
+    g_reflex2 = !g_reflex2;
     SaveIni();
   }
   if (g_osd_key != 0 && runtime->is_key_pressed(g_osd_key)) {
@@ -5291,6 +5304,9 @@ void ReleaseDx9ForReset() {
 
 void OnDestroySwapchain(swapchain* swap) {
   if (swap->get_device()->get_api() == device_api::d3d9) ReleaseDx9ForReset();
+#ifdef HSF_SL_GAME
+  if (swap->get_device()->get_api() == device_api::d3d12) hsf::reflex2::OnDestroySwapchain(swap);
+#endif
 }
 
 // A device or an effect runtime goes away: the state kept for that one goes back to its first values, so the next one starts as the first did.
@@ -5497,6 +5513,12 @@ void RunSlChecks(effect_runtime* runtime) {
     }
   }
   ReleaseSRWLockShared(&g_sl_checks_lock);
+}
+
+// Before ReShade's effects and overlays, so those are not turned with the camera.
+void OnReflex2Present(command_queue* queue, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
+  hsf::reflex2::SetEnabled(g_reflex2);
+  hsf::reflex2::OnPresent(queue, swap);
 }
 
 // Every frame: ReShade's effect events do not fire in a game with no effects loaded, as Shadows showed.
@@ -7737,7 +7759,7 @@ bool KeyBind(effect_runtime* runtime, const char* id, uint32_t* key) {
     if (vk == VK_ESCAPE) return false;
     *key = vk == VK_BACK ? 0 : vk;
     if (*key != 0) {
-      uint32_t* const others[] = {&g_mfg_key, &g_fg_key, &g_osd_key, &g_osd_corner_key, &g_view_key, &g_input_key, &g_depth_key, &g_record_key,
+      uint32_t* const others[] = {&g_mfg_key, &g_fg_key, &g_reflex2_key, &g_osd_key, &g_osd_corner_key, &g_view_key, &g_input_key, &g_depth_key, &g_record_key,
 #ifdef HSF_SL_GAME
                                   &g_sl_camera_key,
 #endif
@@ -8205,6 +8227,48 @@ void PickXemfgRunsOn(int runs_on) {
   Log(("XEMFG RUNS ON set to " + std::string(runs_on == hsf::xmx::RUNS_ON_SHADERS ? "SHADERS" : "TENSOR") + " (XemfgTensor=" + std::to_string(runs_on) + ")").c_str());
 }
 
+// REFLEX 2 at the end of the REFLEX row: NVIDIA's Frame Warp (reflex2/reflex2.h). Green while it runs, amber with the reason under the row while it cannot. True when
+// it was switched. ReShade's menu pauses the warp, so the colour says how it did just before the menu opened.
+bool DrawReflex2() {
+  namespace ui = hsf::ui;
+  namespace c = hsf::ui::colour;
+  constexpr const char* WHAT = "NVIDIA Reflex 2 (Frame Warp): each picture is turned to your newest mouse or controller input right before it is shown, so the game answers faster.\n"
+                               "With it on, every generated picture is warped too. HSF adds it, not the game.";
+  bool changed = false;
+  ImGui::SameLine(0.f, ImGui::GetFontSize() * 0.9f);
+#ifdef HSF_SL_GAME
+  using State = hsf::reflex2::Status::State;
+  const hsf::reflex2::Status warp = hsf::reflex2::Snapshot();
+  const bool there = warp.state != State::NOT_HERE && warp.state != State::NO_DLL;
+  const State now = warp.state == State::PAUSED ? warp.playing : warp.state;
+  if (ui::FeatureButton("##reflex2", "REFLEX 2", g_reflex2, now == State::RUNNING ? c::GREEN : c::AMBER, !there)) {
+    g_reflex2 = !g_reflex2;
+    changed = true;
+  }
+  const bool hovered = ImGui::IsItemHovered();
+  if (warp.state == State::NOT_HERE) {
+    if (hovered) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a Direct3D 12 game with its own Streamline (DLSS).", WHAT);
+    return changed;
+  }
+  if (warp.state == State::NO_DLL) {
+    if (hovered) ImGui::SetTooltip("%s\n\nIt needs NVIDIA's nvngx_latewarp.dll, which HSF may not ship. Put yours in:\n%ls\nthen restart the game.", WHAT, warp.folder);
+    ui::Small("REFLEX 2 NEEDS NVIDIA'S NVNGX_LATEWARP.DLL // HOVER THE BUTTON FOR THE FOLDER", g_reflex2 ? c::AMBER : c::FAINT);
+    return changed;
+  }
+  if (hovered) {
+    if (!g_reflex2) ImGui::SetTooltip("%s", WHAT);
+    else if (now == State::RUNNING) ImGui::SetTooltip("%s\n\nWorking. It pauses while a menu is open.", WHAT);
+    else ImGui::SetTooltip("%s\n\nNot running yet: %s", WHAT, warp.why);
+  }
+  if (g_reflex2 && now == State::RUNNING && warp.hud_moves) ui::SmallWrapped("IF THE HUD MOVES: TURN ON THE GAME'S OWN FRAME GENERATION TOO, WHERE IT HAS ONE", c::AMBER);
+  if (g_reflex2 && now == State::FAILED) ui::SmallWrapped("REFLEX 2 DID NOT START: RESTART THE GAME IF YOU ONLY JUST ADDED THE DLL, ELSE SEE HSF.LOG", c::AMBER);
+#else
+  ui::FeatureButton("##reflex2", "REFLEX 2", false, c::GREEN, true);
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a 64-bit Direct3D 12 game with its own Streamline (DLSS).", WHAT);
+#endif
+  return changed;
+}
+
 void DrawPanel(effect_runtime* runtime) {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
@@ -8228,7 +8292,8 @@ void DrawPanel(effect_runtime* runtime) {
   const StackScan& stack = StackNow();
   // A game with its own DLSS frame generation (HSF drives the game's own Streamline). HSF can't reliably tell whether the game's FG setting is on (Shadows sets it before
   // HSF's hook is in), so this is advice on every such game until the player presses OK, which HSF.ini keeps for this game.
-  if (now.drive && !g_game_fg_ok) {
+  // Not with REFLEX 2 on: the game's own frame generation makes it hand over its picture without the HUD, which keeps the HUD still.
+  if (now.drive && !g_game_fg_ok && !g_reflex2) {
     if (ui::AlertBox("##gamefgok", "THIS GAME HAS ITS OWN FRAME GENERATION", "TURN IT OFF IN THE GAME'S SETTINGS TO USE HSF", "OK")) {
       g_game_fg_ok = true;
       WritePrivateProfileStringW(L"HSF", L"GameFgWarningOk", L"1", g_ini_path);
@@ -8551,7 +8616,8 @@ void DrawPanel(effect_runtime* runtime) {
     }
   }
 
-  // ---- Reflex. The game's own Streamline runs the game's Reflex: HSF only adds boost there.
+  // ---- Reflex. The game's own Streamline runs the game's Reflex: HSF only adds boost there. Reflex 2 (NVIDIA's Frame Warp) is a switch of its own, so it goes
+  // with or without boost.
   ui::RowLabel("REFLEX", c::PURPLE);
   static const char* const REFLEX[] = {"OFF", "ON", "ON+BOOST"};
   int reflex = now.drive ? (g_reflex_boost ? 2 : 1) : !g_reflex_sleep ? 0 : g_reflex_boost ? 2 : 1;
@@ -8560,6 +8626,7 @@ void DrawPanel(effect_runtime* runtime) {
     g_reflex_boost = reflex == 2;
     changed = true;
   }
+  changed |= DrawReflex2();
   if (!now.d3d12 && hsf::dlssg::Running() && g_dlssg_stats.report_frames != 0) {
     char latency[48];
     std::snprintf(latency, sizeof(latency), "LATENCY %.1f MS", g_dlssg_stats.report_total_ms);
@@ -8827,6 +8894,12 @@ void DrawPanel(effect_runtime* runtime) {
   if (ui::Section("##keybinds", "KEYBINDS", "// CLICK, THEN PRESS A KEY", &keybinds)) {
     ui::SettingLabel("FRAME GEN ON / OFF");
     if (KeyBind(runtime, "##FrameGenKey", &g_fg_key)) changed = true;
+#ifdef HSF_SL_GAME
+    if (g_sl_ngx) {
+      ui::SettingLabel("REFLEX 2 ON / OFF");
+      if (KeyBind(runtime, "##Reflex2Key", &g_reflex2_key)) changed = true;
+    }
+#endif
     ui::SettingLabel("MULTIPLIER");
     if (KeyBind(runtime, "##MfgKey", &g_mfg_key)) changed = true;
     if (mod_sets_multiplier) ui::RightNote("> SET BY MFG-UNLOCKER", c::FAINT);
@@ -9507,6 +9580,17 @@ void DrawOverlay(bool advanced) {
     section(x, y1, "REFLEX");
     const char* reflex_mode = v.drive ? (g_reflex_boost ? "GAME + BOOST" : "GAME") : !g_reflex_sleep ? "OFF" : g_reflex_boost ? "ON + BOOST" : "ON";
     line(x, w, y1, "MODE", c::DIM, reflex_mode, c::TEXT);
+#ifdef HSF_SL_GAME
+    if (g_reflex2) {
+      const hsf::reflex2::Status warp = hsf::reflex2::Snapshot();
+      using State = hsf::reflex2::Status::State;
+      if (warp.state == State::RUNNING) line(x, w, y1, "REFLEX 2", c::DIM, "RUNNING", c::GREEN);
+      else if (warp.state == State::PAUSED) line(x, w, y1, "REFLEX 2", c::DIM, "PAUSED", c::DIM);
+      else if (warp.state == State::WAITING) line(x, w, y1, "REFLEX 2", c::DIM, "WAITING", c::AMBER);
+      else if (warp.state == State::FAILED) line(x, w, y1, "REFLEX 2", c::DIM, "FAILED", c::RED);
+      else if (warp.state == State::NO_DLL) line(x, w, y1, "REFLEX 2", c::DIM, "NO DLL", c::AMBER);
+    }
+#endif
     if (hsf::dlssg::Running()) {
       const hsf::dlssg::Stats& d = g_dlssg_stats;
       const char* verdict = "WORKING";
@@ -9929,6 +10013,12 @@ void RegisterEvents() {
   reshade::register_event<reshade::addon_event::execute_command_list>(OnVkSubmit);
   if (g_sl_game) {
     reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
+    if (g_sl_ngx) {
+      reshade::register_event<reshade::addon_event::present>(OnReflex2Present);
+      hsf::reflex2::RegisterEvents();
+      reshade::register_event<reshade::addon_event::init_command_list>(hsf::reflex2::OnInitCommandList);
+      reshade::register_event<reshade::addon_event::destroy_device>(hsf::reflex2::OnDestroyDevice);
+    }
     if (g_sl_drive) {
       reshade::register_event<reshade::addon_event::init_pipeline>(OnSlhInitPipeline);
       reshade::register_event<reshade::addon_event::destroy_pipeline>(OnSlhDestroyPipeline);
@@ -10108,6 +10198,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
           g_sl_ngx = g_ngx_input && hsf::safetry::Allowed("T2_ngx_game_streamline");
           // Its lines go through Log. The hook patcher hands them over with no lock held (hook_patch.h).
           if (g_sl_ngx) hsf::ngx::Start(&Log);
+          if (g_sl_ngx) hsf::reflex2::Start(g_ini_path, g_sl_folder);
         }
       }
 #endif
@@ -10122,6 +10213,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
 #ifdef HSF_SL_GAME
       hsf::xmx::StopDiscovery();
       hsf::unlock::Stop();
+      if (reserved == nullptr) hsf::reflex2::Stop();
       if (g_sl_game) hsf::slgame::Stop(reserved != nullptr);
       if ((g_sl_bring && g_ngx_input) || g_sl_ngx) hsf::ngx::Stop(reserved != nullptr);
       hsf::ngx::Stop11(reserved != nullptr);

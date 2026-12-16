@@ -1,0 +1,195 @@
+// See reflex2.h.
+#include "reflex2.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+#include "../hsf_log.h"
+#include "common.h"
+#include "feed.h"
+#include "hud_capture.h"
+#include "mouse.h"
+#include "settings.h"
+#include "warp.h"
+
+namespace hsf::reflex2 {
+
+Settings g_settings;
+
+namespace {
+
+wchar_t g_ini[MAX_PATH] = L"";
+wchar_t g_helper[MAX_PATH] = L"";
+bool g_started = false;
+std::atomic<bool> g_hooked{false};  // the hooks hand over, and the mouse is read
+constexpr const wchar_t* DLL = L"nvngx_latewarp.dll";
+std::mutex g_lock;  // the three below
+bool g_paused = false;
+Status::State g_playing = Status::WAITING;
+char g_why[256] = "";
+bool g_hud_moves = false;
+
+std::wstring FolderOf(HMODULE module) {
+    wchar_t path[MAX_PATH] = L"";
+    GetModuleFileNameW(module, path, MAX_PATH);
+    const std::wstring p = path;
+    const size_t slash = p.find_last_of(L'\\');
+    return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
+}
+bool Holds(const std::wstring& folder, const wchar_t* file) {
+    return !folder.empty() && GetFileAttributesW((folder + L"\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// NGX looks for the DLL only where the game's Streamline told it to as the game started: its own folder (tried with the stand-in game: next to the game's exe, or in
+// HSF_streamline, NGX answers 0xBAD0000B). So that folder when it holds DLSS files, else the loaded nvngx_dlss.dll's, unless that is NVIDIA's own store (the NVIDIA
+// App's override), else the game's.
+std::wstring DllFolder() {
+    if (const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll")) {
+        const std::wstring folder = FolderOf(streamline);
+        if (Holds(folder, L"nvngx_dlss.dll") || Holds(folder, L"nvngx_dlssg.dll") || Holds(folder, L"nvngx_dlssd.dll")) return folder;
+    }
+    for (const wchar_t* name : {L"nvngx_dlss.dll", L"nvngx_dlssd.dll", L"nvngx_dlssg.dll"}) {
+        const HMODULE module = GetModuleHandleW(name);
+        if (module == nullptr) continue;
+        const std::wstring folder = FolderOf(module);
+        if (folder.find(L"\\NVIDIA\\NGX\\") == std::wstring::npos && folder.find(L"\\DriverStore\\") == std::wstring::npos) return folder;
+    }
+    return FolderOf(nullptr);
+}
+
+float ReadFloat(const wchar_t* key, float otherwise) {
+    wchar_t text[32] = L"";
+    GetPrivateProfileStringW(L"HSF", key, L"", text, 32, g_ini);
+    const float value = text[0] != L'\0' ? static_cast<float>(_wtof(text)) : 0.f;
+    return value > 0.0005f && value < 3.f ? value : otherwise;
+}
+
+}  // namespace
+
+void logf(Log level, const char* fmt, ...) {
+    char text[1024];
+    const int prefix = std::snprintf(text, sizeof(text), "Reflex 2: %s", level == Log::error ? "ERROR: " : "");
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(text + prefix, sizeof(text) - size_t(prefix), fmt, args);
+    va_end(args);
+    hsflog::Write(hsflog::HSF, text);
+}
+
+void save_sensitivity() {
+    wchar_t text[32];
+    swprintf_s(text, L"%.6g", double(g_settings.sens_yaw));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2MouseYaw", text, g_ini);
+    swprintf_s(text, L"%.6g", double(g_settings.sens_pitch));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2MousePitch", text, g_ini);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2MouseInvert", g_settings.invert_y ? L"1" : L"0", g_ini);
+}
+
+void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
+    wcscpy_s(g_ini, ini_path);
+    wcscpy_s(g_helper, helper_folder);
+    g_settings.sens_yaw = ReadFloat(L"Reflex2MouseYaw", g_settings.sens_yaw);
+    g_settings.sens_pitch = ReadFloat(L"Reflex2MousePitch", g_settings.sens_pitch);
+    g_settings.invert_y = GetPrivateProfileIntW(L"HSF", L"Reflex2MouseInvert", 0, g_ini) != 0;
+    // Test only (tests/d3d12_scene.cpp): hidden, never written. Degrees every picture is turned by, with no pause for menus.
+    g_settings.test_yaw = static_cast<float>(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2TestTurn", 0, g_ini)));
+    hooks::remember_features();
+    g_started = true;
+}
+
+void SetEnabled(bool on) {
+    if (!g_started || on == g_settings.enabled) return;
+    if (on && !g_hooked) {
+        g_hooked = true;
+        hooks::start();
+        g_input.start(g_helper);
+    }
+    g_settings.enabled = on;
+    logf(Log::info, on ? "on" : "off");
+}
+
+void Stop() {
+    g_settings.enabled = false;
+    if (!g_hooked) return;
+    hooks::stop();
+    g_input.stop();
+    g_warp.stop();
+}
+
+void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap) {
+    if (!g_hooked) return;
+    g_warp.on_present(queue, swap);
+    if (!g_settings.enabled) return;
+    const WarpStatus w = g_warp.status();
+    // With frame generation some pictures go out as they are (a cut, a hitch), so running holds for a second.
+    static int64_t warped_at = 0;
+    if (w.warping) warped_at = qpc_now();
+    hud::AtPresent(w.warping && w.hud_source == HudSource::none);
+    // Why it warps or not, each time that changes (numbers in it aside), at most every 2 s.
+    static char logged[256] = "";
+    static int64_t logged_at = 0;
+    if (std::strncmp(logged, w.state, 24) != 0 && ms_since(logged_at) > 2000.0) {
+        logged_at = qpc_now();
+        strcpy_s(logged, w.state);
+        logf(Log::info, "now %s", w.state);
+    }
+    static int64_t hud_still_at = 0;
+    if (w.warping && w.hud_source != HudSource::none) hud_still_at = qpc_now();
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_paused = w.paused;
+    if (w.paused) {
+        if (g_why[0] == 0) strcpy_s(g_why, "close this menu and turn the camera");
+        return;
+    }
+    g_playing = ms_since(warped_at) < 1000.0 ? Status::RUNNING : w.latewarp_error != 0 ? Status::FAILED : Status::WAITING;
+    std::snprintf(g_why, sizeof(g_why), "%s", w.state);
+    if (w.warping) g_hud_moves = ms_since(hud_still_at) > 3000.0;
+}
+void RegisterEvents() { hud::RegisterEvents(); }
+void OnDestroySwapchain(reshade::api::swapchain* swap) {
+    if (g_hooked) g_warp.on_destroy_swapchain(swap);
+}
+void OnDestroyDevice(reshade::api::device* dev) {
+    if (g_hooked) g_warp.on_destroy_device(dev);
+}
+void OnInitCommandList(reshade::api::command_list* list) {
+    if (g_hooked) g_warp.on_init_command_list(list);
+}
+
+Status Snapshot() {
+    Status s;
+    if (!g_started) return s;
+    // The file is looked for every 2 s: the menu asks every frame while it is open.
+    static std::wstring folder;
+    static bool found = false;
+    static int64_t looked = 0;
+    if (ms_since(looked) > 2000.0) {
+        looked = qpc_now();
+        folder = DllFolder();
+        found = GetModuleHandleW(DLL) != nullptr || Holds(folder, DLL);
+    }
+    wcsncpy_s(s.folder, folder.c_str(), _TRUNCATE);
+    if (!found) {
+        s.state = Status::NO_DLL;
+        return s;
+    }
+    if (!g_settings.enabled) {
+        s.state = Status::OFF;
+        return s;
+    }
+    std::lock_guard<std::mutex> lock(g_lock);
+    s.playing = g_playing;
+    s.hud_moves = g_hud_moves;
+    s.state = g_paused ? Status::PAUSED : g_playing;
+    std::snprintf(s.why, sizeof(s.why), "%s", g_why);
+    return s;
+}
+
+}  // namespace hsf::reflex2

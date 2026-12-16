@@ -80,6 +80,12 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `dxgi_guard.h`, `dxgi_guard.cpp` | Keeps ReShade's DXGI factory from wrapping adapter interfaces it does not know (d3d11.dll asks for one when RTSS makes its device), which crashed the game. |
 | `ngx_input.h`, `ngx_input.cpp` | Hooks `_nvngx.dll`'s DLSS evaluate (D3D12 and D3D11) and copies the game's motion and depth. D24 and D16 depth goes through a conversion shader. |
 | `ngx_call.h` | One reading of a DLSS call (part in use, scale, jitter, flags, reset) for all three NGX hooks. |
+| `reflex2/reflex2.h`, `reflex2/reflex2.cpp` | Reflex 2's public face: on and off, its state for the menu, where the player's DLL goes. |
+| `reflex2/warp.h`, `reflex2/warp.cpp`, `reflex2/shaders.h` | The warp: NVIDIA's Frame Warp on the game's NGX context, HUD mask, character mask, depth, the camera each picture is turned to. Ported from Reflex2Warp. |
+| `reflex2/camera.h`, `reflex2/camera.cpp`, `reflex2/camera_input.h`, `reflex2/frame_generation.h` | The game's camera over time, mouse sensitivity and third-person pivot measured from it, and the count of generated pictures per real frame. |
+| `reflex2/feed.h`, `reflex2/feed.cpp` | What the warp gets from the game: tags and constants from `sl_game`, DLSS calls from `ngx_input`, and the Reflex markers. |
+| `reflex2/hud_capture.h`, `reflex2/hud_capture.cpp` | Finds a game's picture before its HUD, for games that hand over no HUD-less picture. Ported from Reflex2Warp; HUDs on a layer of their own are HSF's addition. |
+| `reflex2/mouse.h`, `reflex2/mouse.cpp`, `reflex2/mouse_link.h`, `reflex2/mouse_reader.h`, `reflex2/mouse_reader.cpp` | Raw mouse motion, read by a second copy of the helper. |
 | `debug_view.h`, `debug_view.cpp` | The D3D12 DEPTH and MOTION views: exactly what DLSS-G was tagged with, drawn over the picture. |
 | `xmx.h`, `xmx.cpp` | XeMFG (EXPERIMENTAL, `FgEngine=xemfg`): the preflight of Intel's files, the hook on `nvngx_dlssg.dll`'s evaluate, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
 | `xmx_discovery.h`, `xmx_discovery.cpp` | Background generator discovery for the XeMFG add-on and helper. |

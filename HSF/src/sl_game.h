@@ -84,6 +84,13 @@ void SetReflex(uint32_t fps_cap, bool boost);
 // Called with each frame's vectors on the game's open command list, before they are tagged. Clear it before what it points at goes away; Stop waits for calls in flight.
 using VectorsHook = void (*)(void* command_list, void* motion, uint32_t state, const uint32_t extent[4], const float scale[2]);
 void SetVectorsHook(VectorsHook hook);
+// For Reflex 2's warp (reflex2/feed.cpp): the game's own tags and constants, as it sent them, before they go on to Streamline. `cmd` is the game's open command list
+// or null; `index` the frame token's number (has_index false for slSetTag, which names no frame). With no lock held, on the game's threads.
+struct GameWatch {
+  void (*tags)(const void* tags, uint32_t count, void* cmd, bool has_index, uint32_t index);
+  void (*constants)(const void* values, uint32_t index, uint32_t viewport);
+};
+void SetGameWatch(const GameWatch* watch);  // null: none. What it points at stays valid.
 // What the checks on the game's device found (frame_checks.h GameChecks). kind: 0 counted, 1 still, 2 a cut.
 void NoteScore(float warp, float none, float better, float worse, float moving, int kind);
 void NotePictureCut(float changed, float shape);

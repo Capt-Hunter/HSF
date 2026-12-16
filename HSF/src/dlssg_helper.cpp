@@ -12,6 +12,8 @@
 #include "dlssg_link.h"
 #include "hsf_log.h"
 #include "mfg_unlock.h"
+#include "reflex2/mouse_link.h"
+#include "reflex2/mouse_reader.h"
 #include "version.h"
 #include "xmx.h"
 
@@ -376,6 +378,8 @@ bool LoadSystemGraphicsDlls() {
 }
 
 int wmain(int argc, wchar_t** argv) {
+  // Reflex 2's mouse reader: a second copy of this program that does nothing else (reflex2/mouse_link.h).
+  if (argc >= 3 && wcscmp(argv[1], hsf::reflex2::kMouseArgument) == 0) return hsf::reflex2::RunMouseReader(argv[2]);
   wchar_t exe[MAX_PATH];
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   g_folder = exe;

@@ -93,6 +93,8 @@ bool Button(const char* id, const char* text, ImU32 accent = colour::TEXT);
 void Note(const char* text, ImU32 colour);
 // An outlined button that stays lit while `lit` (OFF on the FPS cap while there is no cap).
 bool LitButton(const char* id, const char* text, bool lit);
+// The same for a feature with a state of its own: lit in `lit_colour`. `disabled` crosses it out and blocks it, as Choice does.
+bool FeatureButton(const char* id, const char* text, bool lit, ImU32 lit_colour, bool disabled);
 // `colour` with its alpha pulsing about once a second, never below a third, so pulsing text stays readable. For warnings the player must notice.
 ImU32 Pulsing(ImU32 colour);
 // A filled warning triangle with a "!" cut out of it, `size` high, centred on `centre`.

@@ -547,6 +547,22 @@ bool LitButton(const char* id, const char* text, bool lit) {
   return clicked;
 }
 
+bool FeatureButton(const char* id, const char* text, bool lit, ImU32 lit_colour, bool disabled) {
+  ImDrawList* const draw = ImGui::GetWindowDrawList();
+  const float h = RowHeight(), size = Font() * 0.8f, pad = Font() * 0.7f;
+  const float w = CapsWidth(text, size) + pad * 2.f;
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+  const bool hovered = !disabled && ImGui::IsItemHovered();
+  lit = lit && !disabled;
+  const ImVec2 end(at.x + w, at.y + h);
+  if (lit) draw->AddRectFilled(at, end, WithAlpha(lit_colour, 36));
+  draw->AddRect(at, end, lit ? lit_colour : hovered ? colour::DIM : colour::FAINT, 0.f, 0, 1.f);
+  DrawCaps(draw, ImVec2(at.x + pad, at.y + (h - size) * 0.5f), text, disabled ? colour::FAINT : lit ? lit_colour : hovered ? colour::TEXT : colour::DIM, size);
+  if (disabled) draw->AddLine(ImVec2(at.x + pad * 0.6f, at.y + h * 0.5f), ImVec2(end.x - pad * 0.6f, at.y + h * 0.5f), colour::FAINT, 1.f);
+  return clicked && !disabled;
+}
+
 void KeyChip(const char* text) {
   float y = 0.f, h = 0.f;
   LastRow(&y, &h);

@@ -11,11 +11,18 @@
 // without --sl). That wakes what hooks NGX: RenoDX DLSS (SF's NR mod), GITC Uplift and HSF's NGX route. nvngx_dlss.dll goes next to the exe or Streamline.
 // Options: --size WxH (1280x720), --borderless, --hdr10, --fp16, --flags 0xNNN (swap chain flags, e.g. 0x842 as Resident Evil 7 asks), --fps N (60),
 // --sl-log (what Streamline and NGX say, in the log), --frames-gen N (frames DLSS-G makes per real frame, default its most), --seconds N (20), --log <path> (d3d12_scene.log next to the exe),
-// --fake-focus (this process is told its window has the focus: DLSS-G then also works on a hidden Windows desktop, where nothing shows on the screen),
+// --fake-focus (this process is told its window has the focus: DLSS-G then also works behind other windows, where this one then opens, or on a hidden Windows desktop),
 // --preload <dll> (loaded before anything else: sl.common.dll stands for a game whose Streamline is there before ReShade's add-ons).
+// --shared-ngx: DLSS's NGX parameters hold frame generation's entries too, as in a game that runs both through Streamline (Witcher 3), and DLSS starts at frame 60, as after a menu.
+// --draw-hud: the HUD is alpha-blended draws on the back buffer, and Streamline gets no hudless picture, as in a game whose own frame generation is off.
+// --layer-hud: as --draw-hud, but the HUD goes to a layer of its own, cleared to transparent, which one full-screen draw merges with the picture (Witcher 3).
+// --turn N: the camera turns N degrees a second past coloured columns that stand still in the world, and the constants carry it (for Reflex 2's warp). Without boxes.
+// --no-fg: Streamline runs, DLSS-G stays off.
+// tests\shown_addon.cpp saves what then reaches the screen.
 // Once a second it logs what DLSS-G says. Exit code 0 when it ran to the end, 3 when it could not start.
 #include <windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
@@ -73,6 +80,11 @@ struct Options {
   UINT frames_gen = 0;  // 0 = DLSS-G's most
   UINT seconds = 20;
   std::wstring log;
+  bool shared_ngx = false;
+  bool draw_hud = false;
+  bool layer_hud = false;
+  float turn = 0.0f;  // degrees a second
+  bool no_fg = false;
   enum class Dlss { kNone, kSl, kNgx } dlss = Dlss::kNone;
 };
 
@@ -95,6 +107,11 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--frames-gen" && more) o.frames_gen = static_cast<UINT>(_wtoi(argv[++i]));
     else if (a == L"--seconds" && more) o.seconds = std::max(1u, static_cast<UINT>(_wtoi(argv[++i])));
     else if (a == L"--log" && more) o.log = argv[++i];
+    else if (a == L"--shared-ngx") o.shared_ngx = true;
+    else if (a == L"--draw-hud") o.draw_hud = true;
+    else if (a == L"--layer-hud") o.draw_hud = o.layer_hud = true;
+    else if (a == L"--turn" && more) o.turn = static_cast<float>(_wtof(argv[++i]));
+    else if (a == L"--no-fg") o.no_fg = true;
     else if (a == L"--dlss" && more) {
       const std::wstring how = argv[++i];
       if (how == L"sl") o.dlss = Options::Dlss::kSl;
@@ -233,11 +250,15 @@ HWND MakeWindow(const Options& o) {
   } else {
     AdjustWindowRect(&rect, style, FALSE);
   }
-  HWND window = CreateWindowExW(0, wc.lpszClassName, L"HSF D3D12 scene", style | WS_VISIBLE, x, y, rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr,
+  HWND window = CreateWindowExW(g_fake_focus ? WS_EX_NOACTIVATE : 0, wc.lpszClassName, L"HSF D3D12 scene", style | (g_fake_focus ? 0 : WS_VISIBLE), x, y, rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr,
                                 wc.hInstance, nullptr);
   if (window != nullptr) {
-    SetForegroundWindow(window);
-    SetFocus(window);
+    if (g_fake_focus) {  // behind the other windows, and the focus stays where it is
+      SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+      SetForegroundWindow(window);
+      SetFocus(window);
+    }
     g_window = window;
     if (g_fake_focus) FakeFocus();
   }
@@ -456,6 +477,7 @@ int wmain(int argc, wchar_t** argv) {
       if (!NVSDK_NGX_FAILED(caps)) NVSDK_NGX_Parameter_GetI(ngx_params, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
       Line("NGX parameters: 0x%08x, DLSS available %d", static_cast<unsigned>(caps), available);
       ngx_ready = !NVSDK_NGX_FAILED(caps) && available != 0;
+      if (ngx_ready && o.shared_ngx) ngx_params->Set("DLSSG.EnableInterp", 1u);
     }
   }
   UINT64 dlss_ok = 0, dlss_failed = 0;
@@ -463,7 +485,7 @@ int wmain(int argc, wchar_t** argv) {
   // Render targets: the scene (hudless), depth, motion.
   D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
   rtv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-  rtv_desc.NumDescriptors = BUFFERS + 2;
+  rtv_desc.NumDescriptors = BUFFERS + 4;
   ComPtr<ID3D12DescriptorHeap> rtv_heap;
   D3D12_DESCRIPTOR_HEAP_DESC dsv_desc{};
   dsv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
@@ -500,6 +522,91 @@ int wmain(int argc, wchar_t** argv) {
   dsv.Format = DXGI_FORMAT_D32_FLOAT;
   dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
   device->CreateDepthStencilView(depth.Get(), &dsv, dsv_heap->GetCPUDescriptorHandleForHeapStart());
+
+  // --draw-hud: one box, its corners in pixels as root constants.
+  ComPtr<ID3D12RootSignature> hud_root;
+  ComPtr<ID3D12PipelineState> hud_pipeline;
+  if (o.draw_hud) {
+    const char HLSL[] =
+        "#define ROOT \"RootConstants(num32BitConstants=8,b0)\"\n"
+        "cbuffer C:register(b0){float4 box;float4 colour;};"
+        "[RootSignature(ROOT)] float4 vs(uint i:SV_VertexID):SV_Position{const uint2 c[6]={{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};"
+        "return float4(lerp(box.xy,box.zw,float2(c[i])),0,1);}"
+        "[RootSignature(ROOT)] float4 ps():SV_Target{return colour;}";
+    ComPtr<ID3DBlob> vs, ps, errors;
+    if (FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_1", 0, 0, &vs, &errors)) ||
+        FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_1", 0, 0, &ps, &errors)) ||
+        FAILED(device->CreateRootSignature(0, vs->GetBufferPointer(), vs->GetBufferSize(), IID_PPV_ARGS(&hud_root)))) {
+      Line("HUD shaders not made: %s", errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+      return 3;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
+    p.pRootSignature = hud_root.Get();
+    p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    auto& blend = p.BlendState.RenderTarget[0];
+    blend.BlendEnable = TRUE;
+    blend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+    blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    p.SampleMask = UINT_MAX;
+    p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    p.NumRenderTargets = 1;
+    p.RTVFormats[0] = format;
+    p.SampleDesc.Count = 1;
+    if (FAILED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&hud_pipeline)))) return 3;
+  }
+
+  // --layer-hud: the finished picture, the HUD's layer and the draw that merges both into the back buffer.
+  ComPtr<ID3D12Resource> picture, layer;
+  ComPtr<ID3D12DescriptorHeap> merge_heap;
+  ComPtr<ID3D12RootSignature> merge_root;
+  ComPtr<ID3D12PipelineState> merge_pipeline;
+  if (o.layer_hud) {
+    picture = MakeTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
+    layer = MakeTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
+    D3D12_DESCRIPTOR_HEAP_DESC h{};
+    h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    h.NumDescriptors = 2;
+    h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (!picture || !layer || FAILED(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&merge_heap)))) return 3;
+    device->CreateRenderTargetView(picture.Get(), nullptr, rtv(BUFFERS + 2));
+    device->CreateRenderTargetView(layer.Get(), nullptr, rtv(BUFFERS + 3));
+    D3D12_CPU_DESCRIPTOR_HANDLE srv = merge_heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(picture.Get(), nullptr, srv);
+    srv.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    device->CreateShaderResourceView(layer.Get(), nullptr, srv);
+    const char HLSL[] =
+        "#define ROOT \"DescriptorTable(SRV(t0,numDescriptors=2))\"\n"
+        "Texture2D picture:register(t0);Texture2D layer:register(t1);"
+        "[RootSignature(ROOT)] float4 vs(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,0,1);}"
+        "[RootSignature(ROOT)] float4 ps(float4 p:SV_Position):SV_Target{float4 h=layer[uint2(p.xy)];return float4(lerp(picture[uint2(p.xy)].rgb,h.rgb,h.a),1);}";
+    ComPtr<ID3DBlob> vs, ps, errors;
+    if (FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_1", 0, 0, &vs, &errors)) ||
+        FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_1", 0, 0, &ps, &errors)) ||
+        FAILED(device->CreateRootSignature(0, vs->GetBufferPointer(), vs->GetBufferSize(), IID_PPV_ARGS(&merge_root)))) {
+      Line("merge shaders not made: %s", errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+      return 3;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
+    p.pRootSignature = merge_root.Get();
+    p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    p.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    p.SampleMask = UINT_MAX;
+    p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    p.NumRenderTargets = 1;
+    p.RTVFormats[0] = format;
+    p.SampleDesc.Count = 1;
+    if (FAILED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&merge_pipeline)))) return 3;
+  }
 
   Frame frames[BUFFERS];
   for (Frame& f : frames)
@@ -597,8 +704,26 @@ int wmain(int argc, wchar_t** argv) {
     const float still_motion[4] = {0, 0, 0, 0};
     list->ClearRenderTargetView(rtv(BUFFERS + 1), still_motion, 0, nullptr);
     list->ClearDepthStencilView(dsv_heap->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    // A turning camera: columns every 10 degrees around it, far away, each in one of six colours. Its time is this frame's, as a game's simulation has it.
+    const float yaw = static_cast<float>(t) * o.turn * 0.01745329f;
+    const float vfov = 1.0f, focal = static_cast<float>(rh) * 0.5f / std::tan(vfov * 0.5f);
+    if (o.turn != 0.0f) {
+      const int first = static_cast<int>(std::floor(yaw / 0.1745329f));
+      for (int k = first - 7; k <= first + 8; ++k) {
+        const float angle = static_cast<float>(k) * 0.1745329f - yaw;
+        if (std::fabs(angle) > 1.4f) continue;
+        const LONG x = static_cast<LONG>(static_cast<float>(rw) * 0.5f + focal * std::tan(angle));
+        const D3D12_RECT r{std::clamp(x - 8L, 0L, static_cast<LONG>(rw)), 0, std::clamp(x + 8L, 0L, static_cast<LONG>(rw)), static_cast<LONG>(rh)};
+        if (r.right <= r.left) continue;
+        const int hue = ((k % 6) + 6) % 6;
+        const float colour[4] = {hue == 0 || hue == 1 || hue == 5 ? 0.9f : 0.1f, hue == 1 || hue == 2 || hue == 3 ? 0.9f : 0.1f, hue == 3 || hue == 4 || hue == 5 ? 0.9f : 0.1f, 1.0f};
+        list->ClearRenderTargetView(rtv(BUFFERS), colour, 1, &r);
+      }
+      const float pan[4] = {focal * o.turn * 0.01745329f / static_cast<float>(o.fps), 0, 0, 0};
+      list->ClearRenderTargetView(rtv(BUFFERS + 1), pan, 0, nullptr);
+    }
     // Still blocks behind, at middle depth.
-    for (LONG y = box / 2; y + box / 2 < static_cast<LONG>(rh); y += box * 2) {
+    for (LONG y = box / 2; o.turn == 0.0f && y + box / 2 < static_cast<LONG>(rh); y += box * 2) {
       for (LONG x = box / 2; x + box / 2 < static_cast<LONG>(rw); x += box * 2) {
         const D3D12_RECT r{x, y, x + box / 2, y + box / 2};
         const float grey[4] = {0.3f * bright, 0.3f * bright, 0.3f * bright, 1.0f};
@@ -607,7 +732,7 @@ int wmain(int argc, wchar_t** argv) {
       }
     }
     // Moving boxes in front: motion points back to where each pixel was last frame, in pixels.
-    for (UINT b = 0; b < BOXES; ++b) {
+    for (UINT b = 0; b < BOXES && o.turn == 0.0f; ++b) {
       const float travel = std::fmod(static_cast<float>(count) * speed * (1.0f + 0.5f * b), static_cast<float>(rw + box));
       const LONG x = static_cast<LONG>(travel) - box;
       const LONG y = static_cast<LONG>(rh) * static_cast<LONG>(b + 1) / (BOXES + 1) - box / 2;
@@ -636,7 +761,7 @@ int wmain(int argc, wchar_t** argv) {
                                       sl::ResourceTag(&hudless_res, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent),
                                       sl::ResourceTag(&input_res, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent),
                                       sl::ResourceTag(&output_res, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent)};
-      const uint32_t tag_count = o.dlss == Options::Dlss::kSl ? 5u : 3u;
+      const uint32_t tag_count = o.draw_hud ? 2u : o.dlss == Options::Dlss::kSl ? 5u : 3u;
       const sl::Result tagged = g_sl.tag(*token, viewport, tags, tag_count, reinterpret_cast<sl::CommandBuffer*>(list.Get()));
       if (count < 3) Line("slSetTagForFrame: %d", static_cast<int>(tagged));
       sl::Constants c{};
@@ -657,13 +782,26 @@ int wmain(int argc, wchar_t** argv) {
       c.cameraFOV = 1.0f;
       c.cameraAspectRatio = static_cast<float>(width) / static_cast<float>(height);
       c.motionVectorsInvalidValue = 0.0f;
+      if (o.turn != 0.0f) {
+        const float n = c.cameraNear, fp = c.cameraFar, ys = 1.0f / std::tan(vfov * 0.5f), xs = ys / c.cameraAspectRatio;
+        c.cameraRight = {std::cos(yaw), 0, -std::sin(yaw)};
+        c.cameraFwd = {std::sin(yaw), 0, std::cos(yaw)};
+        c.cameraViewToClip[0] = sl::float4(xs, 0, 0, 0);
+        c.cameraViewToClip[1] = sl::float4(0, ys, 0, 0);
+        c.cameraViewToClip[2] = sl::float4(0, 0, fp / (fp - n), 1);
+        c.cameraViewToClip[3] = sl::float4(0, 0, -n * fp / (fp - n), 0);
+        c.clipToCameraView[0] = sl::float4(1 / xs, 0, 0, 0);
+        c.clipToCameraView[1] = sl::float4(0, 1 / ys, 0, 0);
+        c.clipToCameraView[2] = sl::float4(0, 0, 0, -(fp - n) / (n * fp));
+        c.clipToCameraView[3] = sl::float4(0, 0, 1, 1 / n);
+      }
       c.depthInverted = sl::Boolean::eFalse;
       c.cameraMotionIncluded = sl::Boolean::eTrue;
       c.motionVectors3D = sl::Boolean::eFalse;
       c.reset = count == 0 ? sl::Boolean::eTrue : sl::Boolean::eFalse;
       const sl::Result set = g_sl.constants(c, *token, viewport);
       if (count < 3) Line("slSetConstants: %d", static_cast<int>(set));
-      if (!options_sent && g_sl.dlssg_options != nullptr) {
+      if (!options_sent && !o.no_fg && g_sl.dlssg_options != nullptr) {
         sl::DLSSGOptions dlssg{};
         dlssg.mode = sl::DLSSGMode::eOn;
         dlssg.numFramesToGenerate = std::max(1u, o.frames_gen != 0 ? std::min(o.frames_gen, std::max(gen_max, 1u)) : gen_max);
@@ -691,7 +829,7 @@ int wmain(int argc, wchar_t** argv) {
         const sl::Result r = g_sl.evaluate(sl::kFeatureDLSS, *token, inputs, 1, reinterpret_cast<sl::CommandBuffer*>(list.Get()));
         if (count < 3 || (r != sl::Result::eOk && dlss_failed < 3)) Line("slEvaluateFeature(DLSS): %d", static_cast<int>(r));
         done = r == sl::Result::eOk;
-      } else if (o.dlss == Options::Dlss::kNgx && ngx_ready) {
+      } else if (o.dlss == Options::Dlss::kNgx && ngx_ready && (!o.shared_ngx || count >= 60)) {
         if (ngx_handle == nullptr) {
           NVSDK_NGX_DLSS_Create_Params create{};
           create.Feature.InWidth = rw;
@@ -730,16 +868,55 @@ int wmain(int argc, wchar_t** argv) {
       const D3D12_RESOURCE_BARRIER to_copy = Transition(scene.Get(), READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
       list->ResourceBarrier(1, &to_copy);
     }
-    const D3D12_RESOURCE_BARRIER to_dest = Transition(back[i].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource* const finished = o.layer_hud ? picture.Get() : back[i].Get();
+    const D3D12_RESOURCE_BARRIER to_dest = Transition(finished, o.layer_hud ? READ : D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
     list->ResourceBarrier(1, &to_dest);
-    list->CopyResource(back[i].Get(), final_picture);
+    list->CopyResource(finished, final_picture);
     D3D12_RESOURCE_BARRIER after_copy[] = {Transition(final_picture, D3D12_RESOURCE_STATE_COPY_SOURCE, READ),
-                                           Transition(back[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+                                           Transition(finished, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)};
     list->ResourceBarrier(2, after_copy);
+    if (o.layer_hud) {
+      const D3D12_RESOURCE_BARRIER to_layer = Transition(layer.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      list->ResourceBarrier(1, &to_layer);
+      const float transparent[4] = {};
+      list->ClearRenderTargetView(rtv(BUFFERS + 3), transparent, 0, nullptr);
+    }
     // The HUD: on the screen only.
     const D3D12_RECT hud{16, 16, 16 + hud_box, 16 + hud_box / 3};
     const float hud_colour[4] = {0.9f * bright, 0.9f * bright, 0.2f * bright, 1.0f};
-    list->ClearRenderTargetView(rtv(i), hud_colour, 1, &hud);
+    if (o.draw_hud) {
+      const auto x = [&](LONG v) { return 2.0f * static_cast<float>(v) / static_cast<float>(width) - 1.0f; };
+      const auto y = [&](LONG v) { return 1.0f - 2.0f * static_cast<float>(v) / static_cast<float>(height); };
+      const float constants[8] = {x(hud.left), y(hud.top), x(hud.right), y(hud.bottom), hud_colour[0], hud_colour[1], hud_colour[2], 1.0f};
+      const D3D12_VIEWPORT viewport_hud{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+      const D3D12_RECT all{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+      const D3D12_CPU_DESCRIPTOR_HANDLE target = rtv(o.layer_hud ? BUFFERS + 3 : i);
+      list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+      list->RSSetViewports(1, &viewport_hud);
+      list->RSSetScissorRects(1, &all);
+      list->SetGraphicsRootSignature(hud_root.Get());
+      list->SetPipelineState(hud_pipeline.Get());
+      list->SetGraphicsRoot32BitConstants(0, 8, constants, 0);
+      list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      list->DrawInstanced(6, 1, 0, 0);
+      if (o.layer_hud) {
+        // One barrier call each, in Witcher 3's order.
+        const D3D12_RESOURCE_BARRIER merge[] = {Transition(back[i].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                                                Transition(picture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ),
+                                                Transition(layer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ)};
+        for (const D3D12_RESOURCE_BARRIER& b : merge) list->ResourceBarrier(1, &b);
+        const D3D12_CPU_DESCRIPTOR_HANDLE screen = rtv(i);
+        ID3D12DescriptorHeap* heaps[] = {merge_heap.Get()};
+        list->OMSetRenderTargets(1, &screen, FALSE, nullptr);
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetGraphicsRootSignature(merge_root.Get());
+        list->SetPipelineState(merge_pipeline.Get());
+        list->SetGraphicsRootDescriptorTable(0, merge_heap->GetGPUDescriptorHandleForHeapStart());
+        list->DrawInstanced(3, 1, 0, 0);
+      }
+    } else {
+      list->ClearRenderTargetView(rtv(i), hud_colour, 1, &hud);
+    }
 
     const D3D12_RESOURCE_BARRIER to_present = Transition(back[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     list->ResourceBarrier(1, &to_present);

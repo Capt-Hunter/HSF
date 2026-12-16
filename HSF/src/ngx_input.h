@@ -4,7 +4,9 @@
 
 #include <d3d12.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 struct ID3D11Resource;
 struct ID3D11ShaderResourceView;
@@ -67,6 +69,28 @@ int FoundCalls();
 bool Loaded();
 // Try the hooks that did not go in again on the next Poll (RESCAN). Hooks already in stay.
 void Rescan();
+
+// For Reflex 2's warp (reflex2/feed.cpp), which works on the game's own NGX context: it sees each Direct3D 12 call that goes through the hooks, and makes its own
+// calls past them. While a watch is set, every call into NGX holds CallMutex, so the warp's calls on the present thread never meet a game render thread's in there.
+constexpr size_t WATCH_BYTES = 192;
+struct Watch {
+  // `bytes` (WATCH_BYTES, aligned to 16): what `before` keeps for `after` of the same call, as calls can nest.
+  void (*before)(const void* handle, const Parameter* parameters, void* bytes);
+  void (*after)(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, int result, const void* bytes);
+};
+// Each feature made, from the start of the run and with no watch set: a call only says which handle it is for, and what its parameters hold cannot tell the kind
+// (Streamline gives DLSS and frame generation the same parameter block).
+using CreatedFn = void (*)(int feature, const Parameter* parameters, const void* handle);
+void SetCreated(CreatedFn created);
+void SetWatch(const Watch* watch);  // null: none. What it points at stays valid.
+std::recursive_mutex& CallMutex();
+// The way into NGX past HSF's hooks, and _nvngx.dll itself. False until the hooks were tried.
+struct CoreCalls {
+  void* module;    // HMODULE
+  void* create;    // NVSDK_NGX_D3D12_CreateFeature
+  void* evaluate;  // NVSDK_NGX_D3D12_EvaluateFeature
+};
+bool Core(CoreCalls* out);
 
 // Each DLSS feature made through HSF's hooks this run (NGX feature number: 1 DLSS super resolution, 11 frame generation, 13 ray
 // reconstruction), with the file name of the module that called, and how often. For the menu's MOD STACK.

@@ -419,6 +419,7 @@ std::atomic<bool> g_camera_rebuild{false};
 std::atomic<bool> g_cut_check{true}, g_quick_off{false}, g_score_guard{false};
 std::atomic<bool> g_vectors_doubted{false};
 std::atomic<VectorsHook> g_vectors_hook{nullptr};
+std::atomic<const GameWatch*> g_game_watch{nullptr};
 std::atomic<float> g_mvec_scale_x{0.0f}, g_mvec_scale_y{0.0f};
 // Optical motion: wanted, when TagOptical last ran, and what the constants then get.
 std::atomic<bool> g_optical{false};
@@ -621,6 +622,7 @@ ULONGLONG LastGameData() { return std::max(g_last_evaluate.load(std::memory_orde
 
 sl::Result HookSetTag(const sl::ViewportHandle& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd) {
   InFlight in_flight;
+  if (const GameWatch* const watch = g_game_watch.load(std::memory_order_acquire)) watch->tags(tags, count, cmd, false, 0);
   {
     Lock lock;
     const uint32_t vp = SafeViewport(&viewport);
@@ -636,6 +638,7 @@ sl::Result HookSetTag(const sl::ViewportHandle& viewport, const sl::ResourceTag*
 
 sl::Result HookTagForFrame(const sl::FrameToken& frame, const sl::ViewportHandle& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd) {
   InFlight in_flight;
+  if (const GameWatch* const watch = g_game_watch.load(std::memory_order_acquire)) watch->tags(tags, count, cmd, true, SafeToken(&frame));
   {
     Lock lock;
     SeeToken(SafeToken(&frame));
@@ -748,6 +751,7 @@ sl::Result HookConstants(const sl::Constants& values, const sl::FrameToken& fram
   alignas(16) unsigned char fixed_bytes[CONSTANTS_BYTES] = {};
   bool use_fixed = false;
   g_last_game_constants.store(GetTickCount64(), std::memory_order_relaxed);
+  if (const GameWatch* const watch = g_game_watch.load(std::memory_order_acquire)) watch->constants(&values, SafeToken(&frame), SafeViewport(&viewport));
   {
     Lock lock;
     const uint32_t token = SafeToken(&frame);
@@ -1688,6 +1692,7 @@ void SetScoreGuard(bool on) {
 }
 
 void SetVectorsHook(VectorsHook hook) { g_vectors_hook.store(hook, std::memory_order_release); }
+void SetGameWatch(const GameWatch* watch) { g_game_watch.store(watch, std::memory_order_release); }
 
 void NoteScore(float warp, float none, float better, float worse, float moving, int kind) {
   Lock lock;

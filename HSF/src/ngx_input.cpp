@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cwchar>
 #include <iterator>
@@ -217,8 +218,20 @@ void CopyOn(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resou
   Barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, GAME_STATE);
 }
 
+std::atomic<const Watch*> g_watch{nullptr};
+std::atomic<CreatedFn> g_created_fn{nullptr};
+std::recursive_mutex g_call_mutex;
+
 int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Parameter* parameters, void** handle) {
-  const int result = g_real_create(list, feature, parameters, handle);
+  const Watch* const watch = g_watch.load(std::memory_order_acquire);
+  int result;
+  {
+    std::unique_lock<std::recursive_mutex> alone(g_call_mutex, std::defer_lock);
+    if (watch != nullptr) alone.lock();
+    result = g_real_create(list, feature, parameters, handle);
+  }
+  const CreatedFn created = g_created_fn.load(std::memory_order_acquire);
+  if (created != nullptr && result == NGX_SUCCESS && handle != nullptr) created(feature, parameters, *handle);
   if (result == NGX_SUCCESS) NoteMade(feature, MADE_D3D12, _ReturnAddress());
   if (result == NGX_SUCCESS) {
     Lock lock;
@@ -234,19 +247,27 @@ void Publish(const Frame& f);
 // The copies are recorded BEFORE the call goes on. Another mod's DLSS can sit under this hook (RenoDX's DLSS runs its own work inside the
 // call), and after it the game's vectors and depth are no longer sure to be in NGX's state, or to hold what the game gave. Before the call they
 // are, as NGX's rule says. The copy is handed over only if the call worked.
-int __cdecl HookEvaluate(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
+int Evaluate(EvaluateFn real, ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
   Frame f;
   const bool taken = Record(list, parameters, f);
-  const int result = g_real_evaluate(list, handle, parameters, callback);
+  const Watch* const watch = g_watch.load(std::memory_order_acquire);
+  alignas(16) unsigned char watch_bytes[WATCH_BYTES];
+  if (watch != nullptr) watch->before(handle, parameters, watch_bytes);
+  int result;
+  {
+    std::unique_lock<std::recursive_mutex> alone(g_call_mutex, std::defer_lock);
+    if (watch != nullptr) alone.lock();
+    result = real(list, handle, parameters, callback);
+  }
+  if (watch != nullptr) watch->after(list, handle, parameters, result, watch_bytes);
   if (taken && result == NGX_SUCCESS) Publish(f);
   return result;
 }
+int __cdecl HookEvaluate(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
+  return Evaluate(g_real_evaluate, list, handle, parameters, callback);
+}
 int __cdecl HookEvaluateC(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
-  Frame f;
-  const bool taken = Record(list, parameters, f);
-  const int result = g_real_evaluate_c(list, handle, parameters, callback);
-  if (taken && result == NGX_SUCCESS) Publish(f);
-  return result;
+  return Evaluate(g_real_evaluate_c, list, handle, parameters, callback);
 }
 
 }  // namespace
@@ -264,6 +285,7 @@ namespace {
 int g_hooked = 0;
 int g_found = 0;  // of the three calls, how many this driver's _nvngx.dll has
 bool g_tried = false;
+HMODULE g_core = nullptr;  // _nvngx.dll, pinned
 hookpatch::HookSet g_hooks;  // NGX's D3D12 calls: removed by Stop only
 
 // The vectors and depth of one call copied on its list, and what HSF reads of the call in `out`. False when the call is not taken (not the
@@ -354,6 +376,16 @@ bool Latest(Frame* out) {
   return true;
 }
 
+void SetCreated(CreatedFn created) { g_created_fn.store(created, std::memory_order_release); }
+void SetWatch(const Watch* watch) { g_watch.store(watch, std::memory_order_release); }
+std::recursive_mutex& CallMutex() { return g_call_mutex; }
+bool Core(CoreCalls* out) {
+  if (!g_tried || g_core == nullptr) return false;
+  const auto way = [](void* real, const char* name) { return real != nullptr ? real : reinterpret_cast<void*>(GetProcAddress(g_core, name)); };
+  *out = {g_core, way(reinterpret_cast<void*>(g_real_create), "NVSDK_NGX_D3D12_CreateFeature"), way(reinterpret_cast<void*>(g_real_evaluate), "NVSDK_NGX_D3D12_EvaluateFeature")};
+  return true;
+}
+
 int HookedCalls() { return g_hooked; }
 int FoundCalls() { return g_found; }
 bool Loaded() { return g_tried; }
@@ -379,6 +411,7 @@ void Poll() {
   if (module == nullptr) module = GetModuleHandleW(L"nvngx.dll");
   if (module == nullptr) return;
   g_tried = true;
+  g_core = module;
   HMODULE pinned = nullptr;
   wchar_t path[MAX_PATH] = L"";
   GetModuleFileNameW(module, path, MAX_PATH);
