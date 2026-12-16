@@ -52,9 +52,11 @@ int wmain(int argc, wchar_t** argv) {
   RegisterClassW(&wc);
   RECT rect{0, 0, static_cast<LONG>(W), static_cast<LONG>(H)};
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
-  const HWND window = CreateWindowExW(vsync ? WS_EX_NOACTIVATE : 0, L"HSF_EXIT_TEST", L"HSF helper exit test", WS_OVERLAPPEDWINDOW | (vsync ? 0 : WS_VISIBLE), 100, 100, rect.right - rect.left,
+  const HWND window = CreateWindowExW(WS_EX_NOACTIVATE, L"HSF_EXIT_TEST", L"HSF helper exit test", WS_OVERLAPPEDWINDOW, 100, 100, rect.right - rect.left,
                                     rect.bottom - rect.top, nullptr, nullptr, wc.hInstance, nullptr);
+  // Never takes the focus. Behind the other windows too, except for vsync, which is looked at.
   if (vsync) ShowWindow(window, SW_SHOWNOACTIVATE);
+  else SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> immediate;

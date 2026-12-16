@@ -19,6 +19,23 @@ void Check(bool ok, const char* what) {
   printf("%s %s\n", ok ? "ok  " : "FAIL", what);
   if (!ok) ++g_failures;
 }
+
+// DLSS-G generates nothing for a window without focus. This program answers GetForegroundWindow with its own window, in this process only, so the test runs behind other windows and takes
+// no focus from the person at the PC.
+HWND g_window = nullptr;
+HWND WINAPI OwnWindow() { return g_window; }
+bool FakeFocus() {
+  auto* const at = reinterpret_cast<BYTE*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetForegroundWindow"));
+  DWORD old = 0;
+  if (at == nullptr || !VirtualProtect(at, 14, PAGE_EXECUTE_READWRITE, &old)) return false;
+  BYTE jump[14] = {0xFF, 0x25, 0, 0, 0, 0};
+  const auto target = reinterpret_cast<ULONG_PTR>(&OwnWindow);
+  memcpy(jump + 6, &target, sizeof(target));
+  memcpy(at, jump, sizeof(jump));
+  VirtualProtect(at, 14, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), at, 14);
+  return true;
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -32,8 +49,11 @@ int wmain(int argc, wchar_t** argv) {
   wc.hInstance = GetModuleHandleW(nullptr);
   wc.lpszClassName = kClass;
   RegisterClassW(&wc);
-  const HWND hwnd = CreateWindowW(kClass, L"HSF bring test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+  const HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE, kClass, L"HSF bring test", WS_OVERLAPPEDWINDOW, 40, 40, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
   Check(hwnd != nullptr, "window");
+  g_window = hwnd;
+  Check(FakeFocus(), "focus, as this program sees it");
+  SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
   IDXGIFactory2* first_factory = nullptr;
   Check(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&first_factory))), "a plain factory, made before HSF starts");
@@ -130,8 +150,6 @@ int wmain(int argc, wchar_t** argv) {
     const HRESULT space_hr = with_index->SetColorSpace1(hdr10);
     with_index->SetPrivateData(SKID, sizeof(hdr10), &hdr10);
     printf("     game's swap chain set to HDR10: 0x%08lx\n", space_hr);
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    SetForegroundWindow(hwnd);
     int frames_with_focus = 0;
     uint32_t most_shown = 0, most_shown_partial = 0;
     int fed = 0;
