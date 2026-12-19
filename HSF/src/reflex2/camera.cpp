@@ -181,6 +181,9 @@ struct History {
     }
 };
 History g_mouse, g_stick;
+History g_stick_shaped[kStickCurves][kStickRamps];  // stick_at
+double g_shaped_x[kStickCurves][kStickRamps] = {}, g_shaped_y[kStickCurves][kStickRamps] = {};
+double g_ramp_x[kStickCurves][kStickRamps] = {}, g_ramp_y[kStickCurves][kStickRamps] = {};  // the push followed with each ramp
 std::atomic<int64_t> g_input_delay{0};  // the newest frame's FrameCam::input_delay, for mouse_flick
 
 // How the camera answers each input (turn_model.h): the mouse and the stick, to the side and up.
@@ -988,6 +991,38 @@ void add_stick(int64_t qpc, int x, int y) {
         g_stick_y += std::llround(double(y) * ms);
     }
     g_stick.add(qpc, g_stick_x, g_stick_y);
+    // The same through each response curve a game may give its stick (stick_at).
+    if (last && qpc > last && qpc - last < f / 10) {
+        const double ms = qpc_ms(qpc - last);
+        constexpr double kDead = 8689.0;
+        const auto push = [&](int v) {
+            const double a = std::fabs(double(v));
+            return a <= kDead ? 0.0 : std::min(1.0, (a - kDead) / (32767.0 - kDead)) * (v < 0 ? -1.0 : 1.0);
+        };
+        const double px = push(x), py = push(y);
+        for (int c = 0; c < kStickCurves; ++c) {
+            const double k = double(c + 1);
+            const double vx = std::copysign(std::pow(std::fabs(px), k), px), vy = std::copysign(std::pow(std::fabs(py), k), py);
+            for (int r = 0; r < kStickRamps; ++r) {
+                const double follow = kStickRampMs[r] > 0 ? 1.0 - std::exp(-ms / double(kStickRampMs[r])) : 1.0;
+                g_ramp_x[c][r] += (vx - g_ramp_x[c][r]) * follow;
+                g_ramp_y[c][r] += (vy - g_ramp_y[c][r]) * follow;
+                g_shaped_x[c][r] += g_ramp_x[c][r] * ms * 1000.0;
+                g_shaped_y[c][r] += g_ramp_y[c][r] * ms * 1000.0;
+            }
+        }
+    } else {
+        // A gap in the readings (no controller for a while): the ramps start again from rest.
+        for (int c = 0; c < kStickCurves; ++c)
+            for (int r = 0; r < kStickRamps; ++r) g_ramp_x[c][r] = g_ramp_y[c][r] = 0.0;
+    }
+    for (int c = 0; c < kStickCurves; ++c)
+        for (int r = 0; r < kStickRamps; ++r) g_stick_shaped[c][r].add(qpc, std::llround(g_shaped_x[c][r]), std::llround(g_shaped_y[c][r]));
+}
+
+bool stick_at(int curve, int ramp, int64_t qpc, int64_t& x, int64_t& y) {
+    if (curve < 0 || curve >= kStickCurves || ramp < 0 || ramp >= kStickRamps) return false;
+    return g_stick_shaped[curve][ramp].at(qpc, x, y, nullptr);
 }
 
 void record_stick(int64_t qpc) {

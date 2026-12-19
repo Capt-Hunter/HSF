@@ -103,6 +103,9 @@ void save_sensitivity();
 // measured in. False when there is none or it is for another exe.
 bool load_flow_camera(float& yaw, float& pitch, int& delay_ms);
 void save_flow_camera(float yaw, float pitch, int delay_ms);
+// The same for the right stick: degrees per unit of camera::stick_at, which of its models (curve * kStickRamps + ramp) and the game's delay for it.
+bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms);
+void save_flow_stick(float yaw, float pitch, int model, int delay_ms);
 
 // Third-person character protection is on (it needs the game's depth; the first-person weapon mask replaces it).
 inline bool character_protection(const Settings& s) { return s.protect_character && s.use_depth && !s.weapon_mask; }

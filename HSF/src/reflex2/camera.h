@@ -155,6 +155,13 @@ void record_stick(int64_t qpc);
 void add_stick(int64_t qpc, int x, int y);  // one reading (-32768 to 32767)
 // A time past the newest sample still returns its counts, with *sampled false.
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled = nullptr);
+// The right stick summed over time through each of kStickCurves response curves and kStickRamps ramps, for HSF's flow camera (flow_camera.cpp), which finds the
+// ones the game uses: outside XInput's dead zone, the stick's push from there to the edge (0 to 1) raised to the power curve + 1, followed with the ramp's
+// time constant (kStickRampMs: a game that speeds the turn up after the push, or slows it down after the release), times the milliseconds, times 1000.
+// x to the right, y as the stick reports it. False where the history does not reach (no controller read yet).
+constexpr int kStickCurves = 3, kStickRamps = 5;
+constexpr int kStickRampMs[kStickRamps] = {0, 40, 80, 140, 220};
+bool stick_at(int curve, int ramp, int64_t qpc, int64_t& x, int64_t& y);
 
 // How far the mouse travelled since a picture, both legs of a reversal included (Reflex2Warp v0.7.4, MIT). With `live` the counts passed in are the end;
 // else they are replaced with the history's at `end`. has_start false: the history does not reach back to `start`, only the net turn is known.

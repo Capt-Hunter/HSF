@@ -21,6 +21,7 @@
 #include "../hsf_log.h"
 #include "common.h"
 #include "feed.h"
+#include "camera.h"
 #include "flow_camera.h"
 #include "hud_capture.h"
 #include "mouse.h"
@@ -133,6 +134,37 @@ void save_flow_camera(float yaw, float pitch, int delay_ms) {
     WritePrivateProfileStringW(L"HSF", L"Reflex2FlowPitch", text, g_ini);
     swprintf_s(text, L"%d", delay_ms);
     WritePrivateProfileStringW(L"HSF", L"Reflex2FlowDelay", text, g_ini);
+}
+
+bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms) {
+    wchar_t exe[MAX_PATH] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", exe, MAX_PATH, g_ini);
+    if (exe[0] == L'\0' || _wcsicmp(exe, ExeName().c_str()) != 0) return false;
+    wchar_t text[32] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowStickYaw", L"", text, 32, g_ini);
+    yaw = static_cast<float>(_wtof(text));
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowStickPitch", L"", text, 32, g_ini);
+    pitch = static_cast<float>(_wtof(text));
+    model = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2FlowStickModel", -1, g_ini));
+    delay_ms = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2FlowStickDelay", 0, g_ini));
+    // Full push for a millisecond is 1000 units: a stick turns well under 10 and over 0.0001 degrees per millisecond.
+    const auto fine = [](float v) { return std::fabs(v) > 1e-7f && std::fabs(v) < 1e-2f; };
+    // The up and down turn may be unmeasured (0).
+    return fine(yaw) && (pitch == 0.0f || fine(pitch)) && model >= 0 && model < camera::kStickCurves * camera::kStickRamps;
+}
+
+void save_flow_stick(float yaw, float pitch, int model, int delay_ms) {
+    wchar_t text[32];
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowExe", ExeName().c_str(), g_ini);
+    swprintf_s(text, L"%.6g", double(yaw));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickYaw", text, g_ini);
+    swprintf_s(text, L"%.6g", double(pitch));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickPitch", text, g_ini);
+    swprintf_s(text, L"%d", model);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickModel", text, g_ini);
+    swprintf_s(text, L"%d", delay_ms);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickDelay", text, g_ini);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickCurve", nullptr, g_ini);  // an earlier test build's
 }
 
 void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {

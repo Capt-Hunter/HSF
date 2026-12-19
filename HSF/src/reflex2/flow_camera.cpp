@@ -48,6 +48,13 @@ constexpr float kFitGood = 0.3f;               // at most this share of the side
 constexpr float kFitGoodPitch = 0.35f;
 constexpr int kFitTurnsSide = 8, kFitTurnsUp = 6;  // turns with a clear mouse step that way, for a fit to say anything about it
 constexpr double kSaveEveryMs = 10000.0;
+// The right stick (2026-12-20): a turn follows how long and how far it was held (camera::stick_at, 1000 units for a full push held a millisecond), through the
+// game's response curve and the ramp with which it speeds the turn up after a push. Village ramps up: fitted with no ramp and sharing the mouse's delay, the
+// fit took the longest delay, which spoiled the mouse, and the warp jumped ahead at the start of each push. So the stick has a fit of its own: its own turns
+// (no mouse step), its own delay, and the curve and ramp that explain them best.
+constexpr int kModels = camera::kStickCurves * camera::kStickRamps;  // model = curve * kStickRamps + ramp
+constexpr int64_t kStickClear = 1000;  // a stick step smaller than this says too little (a full push for 1 ms, a third of one for about 3)
+constexpr int kStickPairs = 96;
 
 struct State {
     ID3D12Device* device = nullptr;
@@ -59,7 +66,7 @@ struct State {
     float submitted_scale[2] = {};
     bool submitted_inverted = false;
 
-    bool trusted = false;
+    bool mouse_ok = false;  // the mouse's sensitivity is measured or loaded
     bool loaded = false;  // the sensitivity came from HSF.ini, measured in an earlier session of this game; the first good fit replaces it
     float sens_yaw = 0.0f, sens_pitch = 0.0f;  // degrees per count
     int miss = 0, hit = 0;
@@ -73,6 +80,23 @@ struct State {
 
     bool have_last = false;
     int64_t last_x = 0, last_y = 0;
+
+    // The stick.
+    bool stick_ok = false, stick_loaded = false;
+    float stick_yaw = 0.0f, stick_pitch = 0.0f;  // degrees per unit of camera::stick_at; pitch 0 until measured (which way is up differs between readers)
+    int model = 0, stick_delay_ms = 0;
+    int64_t stick_delay = 0;
+    float saved_stick_yaw = 0.0f, saved_stick_pitch = 0.0f;
+    int saved_model = -1, saved_stick_delay = 0;
+    int64_t stick_saved_at = 0;
+    float stick_error_side = 1.0f, stick_error_up = 1.0f;
+    int stick_side = 0, stick_up = 0;
+    struct StickPair { float yaw, pitch; int32_t sx[kModels][kDelays], sy[kModels][kDelays]; };
+    StickPair stick_pairs[kStickPairs] = {};
+    int stick_count = 0, stick_next = 0, stick_new = 0;
+    bool have_stick = false;
+    int stick_model_used = -1;
+    int64_t last_sx = 0, last_sy = 0;
     float cam_yaw = 0.0f, cam_pitch = 0.0f;  // radians
     int64_t log_at = 0;
 
@@ -84,6 +108,7 @@ struct State {
     int64_t delay = 0;        // qpc ticks: the camera of a frame is the mouse this long before its input marker
     int delay_ms = 0;
     float delay_error = 0.0f, none_error = 0.0f;  // the rest of the error with that delay and with none, as a share of the turns (squared)
+    int64_t mixed = 0;  // turns with both inputs moving: neither fit takes them
     int published = 0, no_marker = 0, grids = 0, used = 0;
 };
 State g;
@@ -133,6 +158,19 @@ int delay_slot(int ms) { return std::clamp((ms - kDelayLeastMs) / kDelayStepMs, 
 void load_saved() {
     if (g.load_tried) return;
     g.load_tried = true;
+    float syaw = 0.0f, spitch = 0.0f;
+    int model = 0, sdelay = 0;
+    if (load_flow_stick(syaw, spitch, model, sdelay)) {
+        g.stick_yaw = g.saved_stick_yaw = syaw;
+        g.stick_pitch = g.saved_stick_pitch = spitch;
+        g.model = g.saved_model = model;
+        g.stick_delay_ms = g.saved_stick_delay = kDelayLeastMs + delay_slot(sdelay) * kDelayStepMs;
+        g.stick_delay = int64_t(g.stick_delay_ms) * (qpc_freq() / 1000);
+        g.stick_ok = g.stick_loaded = true;
+        g_trusted = true;
+        logf(Log::info, "camera from HSF's flow: this game's saved controller measurement, %.6f / %.6f degrees per stick unit, curve %d, ramp %d ms, delay %d ms",
+             syaw, spitch, model / camera::kStickRamps + 1, camera::kStickRampMs[model % camera::kStickRamps], g.stick_delay_ms);
+    }
     float yaw = 0.0f, pitch = 0.0f;
     int delay_ms = 0;
     if (!load_flow_camera(yaw, pitch, delay_ms)) return;
@@ -143,15 +181,29 @@ void load_saved() {
     g.saved_yaw = yaw;
     g.saved_pitch = pitch;
     g.saved_delay = g.delay_ms;
-    g.trusted = g.loaded = true;
+    g.mouse_ok = g.loaded = true;
     g_trusted = true;
     logf(Log::info, "camera from HSF's flow: this game's saved measurement, %.5f / %.5f degrees per mouse count, the game's delay %d ms (measured again while you play)",
          yaw, pitch, g.delay_ms);
 }
 
 // Writes the measurement to HSF.ini when it changed, at most every ten seconds: the next session of this game starts with it and needs no measuring.
+void save_stick_if_changed() {
+    if (!g.stick_ok || g.stick_loaded) return;
+    const bool changed = std::fabs(g.stick_yaw - g.saved_stick_yaw) > 0.05f * std::fabs(g.stick_yaw) ||
+                         std::fabs(g.stick_pitch - g.saved_stick_pitch) > 0.05f * std::fabs(g.stick_pitch) || g.model != g.saved_model ||
+                         std::abs(g.stick_delay_ms - g.saved_stick_delay) >= 4;
+    if (!changed || (g.stick_saved_at && ms_since(g.stick_saved_at) < kSaveEveryMs)) return;
+    save_flow_stick(g.stick_yaw, g.stick_pitch, g.model, g.stick_delay_ms);
+    g.saved_stick_yaw = g.stick_yaw;
+    g.saved_stick_pitch = g.stick_pitch;
+    g.saved_model = g.model;
+    g.saved_stick_delay = g.stick_delay_ms;
+    g.stick_saved_at = qpc_now();
+}
+
 void save_if_changed() {
-    if (!g.trusted || g.loaded) return;
+    if (!g.mouse_ok || g.loaded) return;
     const bool changed = std::fabs(g.sens_yaw - g.saved_yaw) > 0.03f * std::fabs(g.sens_yaw) || std::fabs(g.sens_pitch - g.saved_pitch) > 0.03f * std::fabs(g.sens_pitch) ||
                          std::abs(g.delay_ms - g.saved_delay) >= 4;
     if (!changed || (g.saved_at && ms_since(g.saved_at) < kSaveEveryMs)) return;
@@ -219,15 +271,75 @@ void fit() {
     g.sens_yaw = float(side[j].sens);
     if (up[j].clear >= kFitTurnsUp && up[j].error <= kFitGoodPitch)
         g.sens_pitch = float(up[j].sens);
-    else if (!g.trusted || g.loaded)
+    else if (!g.mouse_ok || g.loaded)
         g.sens_pitch = g.loaded && g.sens_pitch != 0.0f ? g.sens_pitch : -std::fabs(g.sens_yaw);
-    if (!g.trusted || g.loaded)
+    if (!g.mouse_ok || g.loaded)
         logf(Log::info, "camera from HSF's flow (the game gives none): %.5f / %.5f degrees per mouse count from %d turns (%.0f%% of the side turns unexplained), assumed vertical field of view %.0f degrees",
              g.sens_yaw, g.sens_pitch, g.pair_count, 100.0f * side[j].error, kAssumedVfov * kDegrees);
-    g.trusted = true;
+    g.mouse_ok = true;
     g.loaded = false;
     g_trusted = true;
     save_if_changed();
+}
+
+// The stick's own turns against its steps at each delay and model, per axis (least squares, one sensitivity each); keeps the delay and model that explain
+// them best. Sets the stick's sensitivity when the side turns are explained well; the up and down one only once measured.
+void fit_stick() {
+    if (g.stick_count < kPairsToFit || g.stick_new < kRefitEvery) return;
+    g.stick_new = 0;
+    struct Axis {
+        double ss = 0, ys = 0, yy = 0, sens = 0, rest = 0;
+        float error = 1.0f;
+        int clear = 0;
+        void solve() {
+            if (ss <= 0 || yy <= 0) return;
+            sens = ys / ss;
+            rest = std::max(0.0, yy - sens * ys);
+            error = float(rest / yy);
+        }
+    };
+    float best = 2.0f;
+    Axis bs, bu;
+    int bm = 0, bj = kDelayNone;
+    for (int m = 0; m < kModels; ++m)
+        for (int j = 0; j < kDelays; ++j) {
+            Axis s, u;
+            for (int i = 0; i < g.stick_count; ++i) {
+                const State::StickPair& p = g.stick_pairs[i];
+                s.ss += double(p.sx[m][j]) * p.sx[m][j];
+                s.ys += double(p.yaw) * p.sx[m][j];
+                s.yy += double(p.yaw) * p.yaw;
+                s.clear += std::abs(p.sx[m][j]) >= kStickClear;
+                u.ss += double(p.sy[m][j]) * p.sy[m][j];
+                u.ys += double(p.pitch) * p.sy[m][j];
+                u.yy += double(p.pitch) * p.pitch;
+                u.clear += std::abs(p.sy[m][j]) >= kStickClear;
+            }
+            s.solve();
+            u.solve();
+            const double all = s.yy + u.yy;
+            const float e = all > 0 ? float((s.ss > 0 ? s.rest : s.yy) / all + (u.ss > 0 ? u.rest : u.yy) / all) : 1.0f;
+            if (e < best) best = e, bs = s, bu = u, bm = m, bj = j;
+        }
+    g.stick_error_side = bs.error;
+    g.stick_error_up = bu.error;
+    g.stick_side = bs.clear;
+    g.stick_up = bu.clear;
+    if (bs.clear < kFitTurnsSide || bs.error > kFitGood || bs.sens == 0.0) return;
+    const bool news = !g.stick_ok || g.stick_loaded || bm != g.model || bj != delay_slot(g.stick_delay_ms);
+    g.stick_yaw = float(bs.sens);
+    if (bu.clear >= kFitTurnsUp && bu.error <= kFitGoodPitch && bu.sens != 0.0) g.stick_pitch = float(bu.sens);
+    g.model = bm;
+    g.stick_delay_ms = kDelayLeastMs + bj * kDelayStepMs;
+    g.stick_delay = int64_t(g.stick_delay_ms) * (qpc_freq() / 1000);
+    if (news)
+        logf(Log::info, "camera from HSF's flow: controller %.6f / %.6f degrees per stick unit, curve %d, ramp %d ms, delay %d ms, from %d turns (%.0f%% / %.0f%% unexplained)",
+             g.stick_yaw, g.stick_pitch, bm / camera::kStickRamps + 1, camera::kStickRampMs[bm % camera::kStickRamps], g.stick_delay_ms, g.stick_count,
+             100.0f * bs.error, 100.0f * bu.error);
+    g.stick_ok = true;
+    g.stick_loaded = false;
+    g_trusted = true;
+    save_stick_if_changed();
 }
 
 void judge_grid(const float* grid, uint32_t width, uint32_t height) {
@@ -257,6 +369,23 @@ void judge_grid(const float* grid, uint32_t width, uint32_t height) {
         p.my[j] = int32_t(by - ay);
         most = std::max({most, std::llabs(bx - ax), std::llabs(by - ay)});
     }
+    // The stick's steps the same way, through each model (0 where no controller was read). Its most through the gentlest model, which gives the biggest numbers.
+    static State::StickPair sp;
+    sp.yaw = yaw;
+    sp.pitch = pitch;
+    int64_t stick_most = 0;
+    for (int m = 0; m < kModels; ++m)
+        for (int j = 0; j < kDelays; ++j) {
+            const int64_t d = int64_t(kDelayLeastMs + j * kDelayStepMs) * ms;
+            int64_t ax = 0, ay = 0, bx = 0, by = 0;
+            const int c = m / camera::kStickRamps, r = m % camera::kStickRamps;
+            const bool ok = camera::stick_at(c, r, q0 - d, ax, ay) && camera::stick_at(c, r, q1 - d, bx, by);
+            sp.sx[m][j] = ok ? int32_t(std::clamp<int64_t>(bx - ax, INT32_MIN, INT32_MAX)) : 0;
+            sp.sy[m][j] = ok ? int32_t(std::clamp<int64_t>(by - ay, INT32_MIN, INT32_MAX)) : 0;
+            if (m == 0) stick_most = std::max({stick_most, std::llabs(int64_t(sp.sx[m][j])), std::llabs(int64_t(sp.sy[m][j]))});
+        }
+    const int js = delay_slot(g.stick_delay_ms);
+    const int64_t sdx = sp.sx[g.model][js], sdy = sp.sy[g.model][js];
     // With the game's delay known, the mouse that made this turn is the mouse that long before each marker.
     const int jd = delay_slot(g.delay_ms);
     const int64_t dx = steps ? p.mx[jd] : x1 - x0, dy = steps ? p.my[jd] : y1 - y0;
@@ -269,16 +398,29 @@ void judge_grid(const float* grid, uint32_t width, uint32_t height) {
     // While a menu holds the camera the picture does not follow, and what it shows says nothing about the sensitivity. A turn with no mouse step at any
     // delay (a cutscene, the game's own camera moving) says nothing either.
     const float moved_px = std::max(std::fabs(yaw), std::fabs(pitch)) * px_per_degree;
-    if (g.following && steps && most >= kMinCounts && moved_px >= kMeasureMinPixels && moved_px <= kMeasureMaxPixels) {
-        g.pairs[g.pair_next] = p;
-        g.pair_next = (g.pair_next + 1) % kPairs;
-        g.pair_count = std::min(g.pair_count + 1, kPairs);
-        ++g.pairs_new;
-        fit();
+    const bool mouse_moved = most >= kMinCounts, stick_moved = stick_most >= kStickClear;
+    if (g.following && steps && (mouse_moved || stick_moved) && moved_px >= kMeasureMinPixels && moved_px <= kMeasureMaxPixels) {
+        if (mouse_moved && stick_moved) {
+            ++g.mixed;
+        } else if (mouse_moved) {
+            g.pairs[g.pair_next] = p;
+            g.pair_next = (g.pair_next + 1) % kPairs;
+            g.pair_count = std::min(g.pair_count + 1, kPairs);
+            ++g.pairs_new;
+            fit();
+        } else {
+            g.stick_pairs[g.stick_next] = sp;
+            g.stick_next = (g.stick_next + 1) % kStickPairs;
+            g.stick_count = std::min(g.stick_count + 1, kStickPairs);
+            ++g.stick_new;
+            fit_stick();
+        }
     }
-    if (!g.trusted) return;
+    if (!g.mouse_ok && !g.stick_ok) return;
     // Following: the turn the mouse should have made against the one the picture shows, along the same direction.
-    const float ex = g.sens_yaw * float(dx), ey = g.sens_pitch * float(dy);
+    float ex = 0.0f, ey = 0.0f;
+    if (g.mouse_ok) ex += g.sens_yaw * float(dx), ey += g.sens_pitch * float(dy);
+    if (g.stick_ok) ex += g.stick_yaw * float(sdx), ey += g.stick_pitch * float(sdy);
     const float expected = std::sqrt(ex * ex + ey * ey);
     if (expected * px_per_degree < kMinFollowPixels) return;
     const float along = (yaw * ex + pitch * ey) / expected;
@@ -314,14 +456,30 @@ void publish(uint32_t index, bool inverted, uint32_t width, uint32_t height) {
         g.last_x = x;
         g.last_y = y;
     }
-    if (g.following && g.trusted) {
-        g.cam_yaw += g.sens_yaw * float(x - g.last_x) / kDegrees;
-        g.cam_pitch = std::clamp(g.cam_pitch + g.sens_pitch * float(y - g.last_y) / kDegrees, -1.45f, 1.45f);
+    // The stick through the game's curve and ramp, its own delay before the marker.
+    int64_t stick_x = 0, stick_y = 0;
+    const bool stick = camera::stick_at(g.model / camera::kStickRamps, g.model % camera::kStickRamps, qpc - g.stick_delay, stick_x, stick_y);
+    if (stick && (!g.have_stick || g.stick_model_used != g.model)) {
+        g.have_stick = true;
+        g.stick_model_used = g.model;
+        g.last_sx = stick_x;
+        g.last_sy = stick_y;
+    }
+    if (g.following && (g.mouse_ok || g.stick_ok)) {
+        float turn_yaw = 0.0f, turn_pitch = 0.0f;
+        if (g.mouse_ok) turn_yaw += g.sens_yaw * float(x - g.last_x), turn_pitch += g.sens_pitch * float(y - g.last_y);
+        if (g.stick_ok && stick) turn_yaw += g.stick_yaw * float(stick_x - g.last_sx), turn_pitch += g.stick_pitch * float(stick_y - g.last_sy);
+        g.cam_yaw += turn_yaw / kDegrees;
+        g.cam_pitch = std::clamp(g.cam_pitch + turn_pitch / kDegrees, -1.45f, 1.45f);
         g.cam_yaw = std::remainder(g.cam_yaw, 6.28318531f);
     }
     g.last_x = x;
     g.last_y = y;
-    if (!g.trusted) return;
+    if (stick) {
+        g.last_sx = stick_x;
+        g.last_sy = stick_y;
+    }
+    if (!g.mouse_ok && !g.stick_ok) return;
     camera::FrameCam c;
     c.has_index = true;
     c.index = index;
@@ -392,8 +550,13 @@ void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* moti
         logf(Log::info, "camera from HSF's flow: %d cameras out, %d of %d grids read, %d turns kept (%d with a clear mouse step to the side, %d up; %.0f%% / %.0f%% unexplained), "
              "%.5f / %.5f degrees per count%s, %s; game's delay %d ms (%.0f%% of the turns unexplained, %.0f%% with none)",
              g.published, g.used, g.grids, g.pair_count, g.fit_side, g.fit_up, 100.0f * g.fit_yaw_error, 100.0f * g.fit_pitch_error, g.sens_yaw, g.sens_pitch,
-             !g.trusted ? " (not measured yet)" : g.loaded ? " (saved)" : "", g.following ? "follows the mouse" : "not following the mouse", g.delay_ms,
+             !g.mouse_ok ? " (not measured yet)" : g.loaded ? " (saved)" : "", g.following ? "follows the mouse" : "not following the mouse", g.delay_ms,
              100.0f * g.delay_error, 100.0f * g.none_error);
+        logf(Log::info, "camera from HSF's flow, controller: %d turns kept (%d with a clear stick step to the side, %d up; %.0f%% / %.0f%% unexplained), %lld with both inputs, "
+             "%.6f / %.6f degrees per stick unit, curve %d, ramp %d ms, delay %d ms%s",
+             g.stick_count, g.stick_side, g.stick_up, 100.0f * g.stick_error_side, 100.0f * g.stick_error_up, (long long)g.mixed, g.stick_yaw, g.stick_pitch,
+             g.model / camera::kStickRamps + 1, camera::kStickRampMs[g.model % camera::kStickRamps], g.stick_delay_ms,
+             !g.stick_ok ? " (not measured yet)" : g.stick_loaded ? " (saved)" : "");
         g.published = g.used = g.grids = 0;
     }
 }
