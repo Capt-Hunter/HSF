@@ -35,6 +35,11 @@ struct NgxApi {
     int (*evaluate_feature)(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params,
                             void* progress_callback) = nullptr;
     int (*release_feature)(NVSDK_NGX_Handle* handle) = nullptr;
+    // create_feature and evaluate_feature are the exports (the front door, past every add-on's hook like the game's calls), not HSF's way past its own hook.
+    bool front = false;
+    // Use these, not the two pointers: they take ngx_mutex the right way for either.
+    int create(ID3D12GraphicsCommandList* list, int feature, NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) const;
+    int evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params) const;
 };
 const NgxApi* ngx();
 // Held around every NGX create / evaluate call, the game's and HSF's, so that the warp's calls on the present thread never run inside NGX at the same time as a

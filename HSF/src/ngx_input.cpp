@@ -222,6 +222,7 @@ std::atomic<const Watch*> g_watch{nullptr};
 std::atomic<CreatedFn> g_created_fn{nullptr};
 std::atomic<SkipCopiesFn> g_skip_copies{nullptr};
 std::recursive_mutex g_call_mutex;
+thread_local int t_own_calls = 0;  // OwnCall depth on this thread
 
 // Which feature handles are the upscaler's. Streamline gives DLSS and frame generation one parameter block, so a frame generation call still holds the MotionVectors and
 // Depth of the last DLSS call. Copying those was reading textures the game may have freed since: AC Shadows frees them when its loading screen turns DLSS off, and the
@@ -261,6 +262,12 @@ bool IsUpscaler(const void* handle, const Parameter* parameters) {
 }
 
 int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Parameter* parameters, void** handle) {
+  if (t_own_calls > 0) {
+    std::lock_guard<std::recursive_mutex> alone(g_call_mutex);
+    const int result = g_real_create(list, feature, parameters, handle);
+    if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, false);
+    return result;
+  }
   const Watch* const watch = g_watch.load(std::memory_order_acquire);
   int result;
   {
@@ -287,6 +294,10 @@ void Publish(const Frame& f);
 // call), and after it the game's vectors and depth are no longer sure to be in NGX's state, or to hold what the game gave. Before the call they
 // are, as NGX's rule says. The copy is handed over only if the call worked.
 int Evaluate(EvaluateFn real, ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
+  if (t_own_calls > 0) {
+    std::lock_guard<std::recursive_mutex> alone(g_call_mutex);
+    return real(list, handle, parameters, callback);
+  }
   Frame f;
   const SkipCopiesFn skip = g_skip_copies.load(std::memory_order_acquire);
   const bool taken = (skip == nullptr || !skip()) && IsUpscaler(handle, parameters) && Record(list, parameters, f);
@@ -426,6 +437,15 @@ bool Core(CoreCalls* out) {
   *out = {g_core, way(reinterpret_cast<void*>(g_real_create), "NVSDK_NGX_D3D12_CreateFeature"), way(reinterpret_cast<void*>(g_real_evaluate), "NVSDK_NGX_D3D12_EvaluateFeature")};
   return true;
 }
+
+bool Front(FrontDoor* out) {
+  if (!g_tried || g_core == nullptr || g_real_create == nullptr || g_real_evaluate == nullptr) return false;
+  *out = {reinterpret_cast<void*>(GetProcAddress(g_core, "NVSDK_NGX_D3D12_CreateFeature")),
+          reinterpret_cast<void*>(GetProcAddress(g_core, "NVSDK_NGX_D3D12_EvaluateFeature"))};
+  return out->create != nullptr && out->evaluate != nullptr;
+}
+OwnCall::OwnCall() { ++t_own_calls; }
+OwnCall::~OwnCall() { --t_own_calls; }
 
 int HookedCalls() { return g_hooked; }
 int FoundCalls() { return g_found; }

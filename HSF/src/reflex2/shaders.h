@@ -74,51 +74,97 @@ void main(uint3 id : SV_DispatchThreadID)
 // HUD coverage: where the finished frame differs from the HUD-less picture (dilated by `radius` pixels),
 // written as a premultiplied UI layer: rgb = frame * a, a = 0 or 1. Counts the covered pixels.
 constexpr const char* kCoverage = R2W_CS_RS R"hlsl(
-// mode 0: regular UI layer, 1: FG difference mask, 2: UI colour/alpha, 3: UI alpha.
-cbuffer Params : register(b0) { uint2 size; float threshold; uint radius; uint mode; uint3 unused; };
+// mode 0: regular UI layer, 1: FG difference mask, 2: UI colour/alpha, 3: UI alpha, 4: FG difference as a see-through layer (SDR only).
+// strict (FG difference modes): only a difference that stands out is HUD (stands_out); 0 when `frame` is the copy right after the HUD draw.
+cbuffer Params : register(b0) { uint2 size; float threshold; uint radius; uint mode; uint strict; uint2 unused; };
 Texture2D<float4> frame : register(t0);
 Texture2D<float4> hudless : register(t1);
 Texture2D<float4> tagged_ui : register(t2);
 RWTexture2D<float4> ui : register(u0);
 RWByteAddressBuffer stats : register(u1);
-RWTexture2D<float> coverage : register(u2);
-groupshared uint g_count;
+RWTexture2D<float4> coverage : register(u2);  // FG: rgb = the HUD's own colour times its opacity (mode 4 only), a = opacity
+groupshared uint g_count, g_wide;
+static const uint kWideOffset = 472;  // byte offset of the "wide" counter, after the depth probes (warp.cpp kWideOffset)
+// See-through HUD (from reflex2warp v0.7.2 by JeanueOW, MIT). The real frame and its HUD-less picture show the same scene, so the HUD's
+// opacity can be measured: the smallest one that keeps its colour inside 0..1. Dark shadows and white letters are fitted with one common
+// opacity, so a nearly black channel is never divided by. Returns the HUD's colour times its opacity, and the opacity.
+float4 paired_ui(float3 c, float3 h)
+{
+    float3 d = c - h;
+    float3 lower = max(-d / max(h, 1e-5), d / max(1 - h, 1e-5));
+    float alpha = saturate(max(lower.x, max(lower.y, lower.z)));
+    float dark = saturate(-dot(d, h) / max(dot(h, h), 1e-6));
+    float light = saturate(dot(d, 1 - h) / max(dot(1 - h, 1 - h), 1e-6));
+    if (dark > 0 && all(abs(d + h * dark) < 0.005)) alpha = dark;
+    else if (light > 0 && all(abs(d - (1 - h) * light) < 0.005)) alpha = light;
+    return float4(clamp(d + h * alpha, 0, alpha), alpha);
+}
+// A real HUD stands out from the scene around it: its difference is much larger than the difference 10 and 40 pixels
+// away. A soft change spread over the picture (a mod that changes the colours after HSF's HUD-less copy, such as DLSS 5
+// in RenoDX) is about as large there, so it is not HUD. Such pixels are counted as "wide" (stats offset 4).
+float diff_at(int2 p)
+{
+    const float3 c = frame.Load(int3(p, 0)).rgb;
+    const float3 h = hudless.Load(int3(p, 0)).rgb;
+    const float3 d = abs(c - h);
+    const float scale = max(1.0, max(h.r, max(h.g, h.b)));  // relative above 1 (scRGB HDR)
+    return max(d.r, max(d.g, d.b)) / scale;
+}
+bool stands_out(int2 p, float d, int2 hi)
+{
+    static const int2 dirs[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1)};
+    float lo0 = 1e9, lo1 = 1e9;  // the two smallest differences around
+    [unroll] for (int k = 0; k < 16; ++k)
+    {
+        const int2 q = clamp(p + dirs[k & 7] * (k < 8 ? 10 : 40), int2(0, 0), hi);
+        const float e = diff_at(q);
+        if (e < lo0) { lo1 = lo0; lo0 = e; }
+        else if (e < lo1) lo1 = e;
+    }
+    return d - lo1 > threshold && lo1 < 0.5 * d;
+}
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
-    if (gi == 0) g_count = 0;
+    if (gi == 0) { g_count = 0; g_wide = 0; }
     GroupMemoryBarrierWithGroupSync();
     if (id.x < size.x && id.y < size.y)
     {
         const int r = (int)radius;
         const int2 hi = int2(size) - 1;
         float a = 0;
-        [loop] for (int y = -r; y <= r; ++y)
+        if (mode == 1 || mode == 4) {
+            const float d = diff_at(int2(id.xy));
+            // Counted even with strict off: the see-through HUD and the safety net read it (warp.cpp kWideShare).
+            if (d > threshold && !stands_out(int2(id.xy), d, hi)) InterlockedAdd(g_wide, 1);
+        }
+        [loop] for (int y = -r; y <= r && a == 0; ++y)
         {
-            [loop] for (int x = -r; x <= r; ++x)
+            [loop] for (int x = -r; x <= r && a == 0; ++x)
             {
                 const int2 p = clamp(int2(id.xy) + int2(x, y), int2(0, 0), hi);
-                [branch] if (mode >= 2) {
+                [branch] if (mode >= 2 && mode != 4) {
                     const float4 sample_ui = tagged_ui.Load(int3(p, 0));
                     if ((mode == 3 ? sample_ui.r : sample_ui.a) > 0.01) a = 1;
                 } else {
-                    const float3 c = frame.Load(int3(p, 0)).rgb;
-                    const float3 h = hudless.Load(int3(p, 0)).rgb;
-                    const float3 d = abs(c - h);
-                    const float scale = max(1.0, max(h.r, max(h.g, h.b)));  // relative above 1 (scRGB HDR)
-                    if (max(d.r, max(d.g, d.b)) > threshold * scale) a = 1;
+                    const float d = diff_at(p);
+                    // With frame generation only a difference that stands out is HUD (see stands_out).
+                    if (d > threshold && (mode == 0 || !strict || stands_out(p, d, hi))) a = 1;
                 }
             }
         }
         if (mode == 0)
             ui[id.xy] = float4(frame.Load(int3(id.xy, 0)).rgb * a, a);
+        else if (mode == 4)
+            coverage[id.xy] = a > 0 ? paired_ui(saturate(frame.Load(int3(id.xy, 0)).rgb), saturate(hudless.Load(int3(id.xy, 0)).rgb)) : 0;
         else
-            coverage[id.xy] = a;
+            coverage[id.xy] = float4(0, 0, 0, a);
         if (a > 0) InterlockedAdd(g_count, 1);
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && g_count) stats.InterlockedAdd(0, g_count);
+    if (gi == 0 && g_wide) stats.InterlockedAdd(kWideOffset, g_wide);
 }
 )hlsl";
 
@@ -247,6 +293,24 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 tid : 
         for (uint x = 2 - radius; x <= 2 + radius; ++x)
             keep |= tile[tid.y + y][tid.x + x];
     mask[id.xy] = keep ? 1.0 : 0.0;
+}
+)hlsl";
+
+// Character memory (after MFGAdaUnlock-RenoDx's Frame Warp, MIT): what the character mask found stays held on screen and fades to half in about
+// 0.15 s, so parts found in one picture and missed in the next add up during a turn. `keep`: how much of the held value is left since the last mask.
+constexpr const char* kCharacterHold = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; float keep; uint unused; };
+RWTexture2D<float> mask : register(u0);
+RWTexture2D<float> hold : register(u1);
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= size)) return;
+    const float now = mask[id.xy];
+    const float held = max(now, hold[id.xy] * keep);
+    hold[id.xy] = held;
+    mask[id.xy] = max(now, held >= 0.5 ? 1.0 : 0.0);
 }
 )hlsl";
 
@@ -380,9 +444,9 @@ cbuffer Params : register(b0) { uint debug_view; uint convert; float2 size; floa
 cbuffer Cameras : register(b1) { row_major float4x4 to_drawn; row_major float4x4 from_drawn; };
 Texture2D<float4> warped : register(t0);
 Texture2D<float4> ui : register(t1);
-Texture2D<float> mask : register(t2);
+Texture2D<float4> mask : register(t2);           // blit: no-warp mask (red); compose: the FG HUD layer (see kCoverage)
 Buffer<uint> mask_count : register(t3);
-Texture2D<float> previous_mask : register(t4);
+Texture2D<float4> previous_mask : register(t4);
 struct V { float4 pos : SV_Position; };
 [RootSignature(RS)]
 V vs_main(uint id : SV_VertexID)
@@ -425,7 +489,7 @@ float3 edge_smear(int2 p, float3 here)
         {
             const float2 q = centre + span * ((i + 0.5) * 0.25 - 1.0);
             const int3 k = int3(clamp(q, 0.0, size - 1.0), 0);
-            const float w = all(q >= 0.0) && all(q < size) && ui.Load(k).a <= 0.001 && mask.Load(k) < 0.5 ? 1.0 : 0.0;
+            const float w = all(q >= 0.0) && all(q < size) && ui.Load(k).a <= 0.001 && mask.Load(k).r < 0.5 ? 1.0 : 0.0;
             sum += warped.Load(k).rgb * w;
             weight += w;
         }
@@ -433,10 +497,10 @@ float3 edge_smear(int2 p, float3 here)
         [branch] if (weight == 0.0)
         {
             const int3 k = int3(clamp(centre + 2.0 * delta / max(length(delta), 1.0), 0.0, size - 1.0), 0);
-            weight = ui.Load(k).a <= 0.001 && mask.Load(k) < 0.5 ? 1.0 : 0.0;
+            weight = ui.Load(k).a <= 0.001 && mask.Load(k).r < 0.5 ? 1.0 : 0.0;
             sum = warped.Load(k).rgb;
         }
-        if (back.w > 1e-6 && weight > 0.0 && ui.Load(int3(p, 0)).a <= 0.001 && mask.Load(int3(p, 0)) < 0.5)
+        if (back.w > 1e-6 && weight > 0.0 && ui.Load(int3(p, 0)).a <= 0.001 && mask.Load(int3(p, 0)).r < 0.5)
             result = sum / weight;
     }
     return result;
@@ -449,12 +513,40 @@ Composed ps_compose(V i)
 {
     const int3 p = int3(i.pos.xy, 0);
     const float4 m = warped.Load(p);
-    float a = 0;
-    [branch] if (mask_count[mask_slot] <= max_hud_pixels)
-        a = mask.Load(p);
-    else if ((mask_flags & 1) && mask_count[mask_slot ^ 1] <= max_hud_pixels)
-        a = previous_mask.Load(p);
-    else if (mask_flags & 2) {
+    float4 layer = 0;
+    bool see_through = false;
+    // The see-through HUD needs the frame and its HUD-less picture to match outside the HUD: not where more than 2% of the
+    // screen differs softly (kCoverage's wide count, warp.cpp kWideShare). Then the HUD is held solid.
+    const uint max_wide = uint(size.x * size.y * 0.02);
+    // HUD safety net (flag 16 from the CPU for the last moments, flag 64: this mask's own count): the picture changed softly after the HUD-less
+    // copy (DLSS 5 in RenoDX's present mode), so the mask is not the HUD. No cut-out: the HUD moves with the warp, but no halos or flashes.
+    const bool soft = (mask_flags & 16) != 0 || ((mask_flags & 64) != 0 && mask_count[2 + mask_slot] > max_wide);
+    [branch] if (soft) {
+        Composed plain;
+        plain.color = float4(m.rgb, 1.0);
+        plain.ui = 0;
+        return plain;
+    }
+    [branch] if (mask_count[mask_slot] <= max_hud_pixels) {
+        layer = mask.Load(p);
+        see_through = (mask_flags & 4) != 0 && mask_count[2 + mask_slot] <= max_wide;
+        // HUD hold (flag 32, after MFGAdaUnlock-RenoDx's Frame Warp, MIT): right beside this mask's HUD, the previous game frame's HUD also stays
+        // still, so a HUD edge that flickers in and out of the difference mask does not wobble.
+        [branch] if ((mask_flags & 32) && layer.a == 0 && mask_count[mask_slot ^ 1] <= max_hud_pixels) {
+            const float4 before = previous_mask.Load(p);
+            [branch] if (before.a > 0) {
+                bool beside = false;
+                [unroll] for (int k = 0; k < 8 && !beside; ++k) {
+                    static const int2 ring[8] = {int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2), int2(2, 2), int2(-2, -2), int2(2, -2), int2(-2, 2)};
+                    beside = mask.Load(int3(clamp(p.xy + ring[k], int2(0, 0), int2(size) - 1), 0)).a > 0;
+                }
+                if (beside) layer = float4(0, 0, 0, 1);
+            }
+        }
+    } else if ((mask_flags & 1) && mask_count[mask_slot ^ 1] <= max_hud_pixels) {
+        layer = previous_mask.Load(p);
+        see_through = (mask_flags & 8) != 0 && mask_count[2 + (mask_slot ^ 1)] <= max_wide;
+    } else if (mask_flags & 2) {
         // Both candidates failed. Keep this picture stationary for every repeat.
         // Neither the mismatched scene nor the previous frame should be visible.
         Composed original;
@@ -463,8 +555,26 @@ Composed ps_compose(V i)
     }
     const float3 under = ui.Load(p).rgb;
     Composed o;
-    o.color = float4(lerp(m.rgb, under, a), 1.0);
-    o.ui = float4(m.rgb * a, a);
+    const float a = layer.a;
+    [branch] if (see_through && a > 0 && a < 0.98) {
+        // See-through HUD (after reflex2warp v0.7.2, MIT): take the HUD's own colour, measured on the real frame, off this picture.
+        // What is left is this picture's own scene behind the HUD, so it moves with the warp. Where that cannot be right (nearly
+        // opaque letters, where 8-bit rounding is divided up; or a HUD that changed since), the real frame's HUD-less scene fills in.
+        float t = 1 - a;
+        const float3 recovered = (m.rgb - layer.rgb) / t;
+        const float3 excess = max(-recovered, recovered - 1);
+        const float miss = max(excess.r, max(excess.g, excess.b));
+        const float fill = max(smoothstep(0.80, 0.98, a), smoothstep(0.01, 0.04, miss));
+        const float3 background = lerp(saturate(recovered), under, fill);
+        t *= 1 - fill;  // a filled share stays with the HUD layer (held still)
+        o.color = float4(background, 1.0);
+        // The UI layer goes to Frame Warp unpremultiplied: over the scene at zero warp it gives this picture back exactly.
+        o.ui = float4((m.rgb - t * background) / max(1 - t, 1e-4), 1 - t);
+        return o;
+    }
+    const float b = see_through ? (a > 0 ? 1.0 : 0.0) : a;
+    o.color = float4(lerp(m.rgb, under, b), 1.0);
+    o.ui = float4(m.rgb * b, b);
     return o;
 }
 [RootSignature(RS)]
@@ -475,7 +585,7 @@ float4 ps_main(V i) : SV_Target
     if (c.a >= 0) c.rgb = edge_smear(p.xy, c.rgb);  // (below 0: kCarry filled it)
     const float peak = max(1.0, max(c.r, max(c.g, c.b)));
     if (debug_view == 1) c.rgb = lerp(c.rgb, float3(1, 0, 1) * peak, 0.6 * ui.Load(p).a);
-    else if (debug_view == 2) c.rgb = lerp(c.rgb, float3(0, 1, 0) * peak, 0.6 * mask.Load(p));
+    else if (debug_view == 2) c.rgb = lerp(c.rgb, float3(0, 1, 0) * peak, 0.6 * mask.Load(p).r);
     if (convert == 1)
     {
         const float3x3 bt2020_to_bt709 = float3x3(1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187);

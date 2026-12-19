@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -102,6 +103,16 @@ void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
     wchar_t turn[16] = L"";
     GetPrivateProfileStringW(L"HSF", L"Reflex2TestTurn", L"0", turn, 16, g_ini);
     g_settings.test_yaw = static_cast<float>(_wtof(turn));  // 0.001: no turn to see, only the pauses go
+    g_settings.ngx_front_door = GetPrivateProfileIntW(L"HSF", L"Reflex2NgxFrontDoor", 1, g_ini) != 0;
+    g_settings.see_through_hud = GetPrivateProfileIntW(L"HSF", L"Reflex2SeeThroughHud", 0, g_ini) != 0;
+    g_settings.stand_out = GetPrivateProfileIntW(L"HSF", L"Reflex2StandOut", 0, g_ini) != 0;
+    g_settings.keep_ngx_loaded = GetPrivateProfileIntW(L"HSF", L"Reflex2KeepNgx", 1, g_ini) != 0;
+    g_settings.hud_pair = GetPrivateProfileIntW(L"HSF", L"Reflex2HudPair", 1, g_ini) != 0;
+    g_settings.hud_safety_net = GetPrivateProfileIntW(L"HSF", L"Reflex2HudSafetyNet", 1, g_ini) != 0;
+    g_settings.warp_brake = GetPrivateProfileIntW(L"HSF", L"Reflex2Brake", 1, g_ini) != 0;
+    g_settings.character_memory = GetPrivateProfileIntW(L"HSF", L"Reflex2CharacterMemory", 1, g_ini) != 0;
+    g_settings.hud_hold = GetPrivateProfileIntW(L"HSF", L"Reflex2HudHold", 1, g_ini) != 0;
+    g_settings.camera_check = std::clamp(int(GetPrivateProfileIntW(L"HSF", L"Reflex2CameraCheck", 1, g_ini)), 0, 2);
     hooks::remember_features();
     g_started = true;
 }
@@ -165,6 +176,11 @@ void OnDestroyDevice(reshade::api::device* dev) {
 }
 void OnInitCommandList(reshade::api::command_list* list) {
     if (g_hooked) g_warp.on_init_command_list(list);
+}
+void CaptureWithHud(void* native_d3d12_list, uint64_t texture, uint32_t d3d12_state, uint32_t width, uint32_t height) {
+    if (!g_hooked || !native_d3d12_list || !texture) return;
+    g_warp.capture_with_hud(static_cast<ID3D12GraphicsCommandList*>(native_d3d12_list), reinterpret_cast<ID3D12Resource*>(texture),
+                            d3d12_state, width, height);
 }
 
 Status Snapshot() {

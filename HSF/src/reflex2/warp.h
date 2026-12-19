@@ -114,6 +114,10 @@ public:
     bool capture_hudless(ID3D12GraphicsCommandList* list, ID3D12Resource* source_texture, uint32_t state, HudSource source,
                          const uint32_t* extent = nullptr);
 
+    // The picture right after the game's HUD draw that HSF's HUD finder tagged as HUD-less (hsf_addon.cpp), before the game's final pass. `state`:
+    // the texture's D3D12_RESOURCE_STATES at this point of the list. Paired with that HUD-less copy for the HUD mask (Settings::hud_pair).
+    bool capture_with_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint32_t width, uint32_t height);
+
     // hud_capture.cpp's copies, made before the HUD of the game's frame `game_frame`. Not wanted while the game hands Streamline its own HUD-less picture.
     bool wants_capture(HudSource source) const;
     bool capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame,

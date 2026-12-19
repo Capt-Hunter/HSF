@@ -63,6 +63,32 @@ struct Settings {
     float edge_blur = 1.0f;      // mirror and soften uncovered screen edges (0 off, up to 2)
     float near_exclude = 0.75f;  // first-person cameras: nearer than this (game units, usually metres) is not warped (0 off)
     int debug_view = 0;          // 0 off, 1 HUD coverage, 2 no-warp mask
+
+    // Newer pieces, each with a hidden HSF.ini switch (1 on, 0 off) so one that breaks a game can be turned off without a new build. Never written.
+    bool ngx_front_door = true;   // Reflex2NgxFrontDoor: Frame Warp calls NGX through the exports like the game (no lock-order stall with other DLSS add-ons)
+    // Reflex2SeeThroughHud: with frame generation, the HUD's opacity per pixel is measured on the real frame, so the scene behind see-through HUD
+    // parts moves with the warp (8-bit SDR only). Off: every HUD pixel is solid, as before.
+    bool see_through_hud = false;  // off by default since 2026-12-19: it broke the HUD in Shadows and Witcher 3
+    // Reflex2StandOut: with frame generation, only a difference that stands out from the picture 10 and 40 pixels around counts as HUD, so a soft
+    // change spread over the picture (DLSS 5 in RenoDX) is not HUD. Off by default since 2026-12-19: it also drops the middle of big HUD pieces
+    // (the minimap in Witcher 3), which then move with the warp.
+    bool stand_out = false;
+    bool keep_ngx_loaded = true;  // Reflex2KeepNgx: DLSS 5 helper, NVIDIA's DLSS feature libraries stay loaded until the game exits
+    // Reflex2HudPair: with frame generation, HSF also copies the picture right after the game's HUD draw (before its final pass). That copy and the
+    // HUD-less one differ only by the HUD, even when a mod changes the colours in the final pass (DLSS 5 in RenoDX), so the HUD mask is exact.
+    bool hud_pair = true;
+    // Reflex2HudSafetyNet: with frame generation, when the frame and its HUD-less picture differ softly over much of the screen (a mod that changes the
+    // picture after the HUD, such as DLSS 5 in RenoDX's "present" mode) and there is no pair, the HUD is not cut out: it moves with the warp, but no halos.
+    bool hud_safety_net = true;
+    // Reflex2Brake: after 6 failed warps in 32 pictures, Frame Warp pauses for 1 second (after MFGAdaUnlock-RenoDx's Frame Warp, MIT).
+    bool warp_brake = true;
+    // Reflex2CharacterMemory: third-person character parts found in one picture stay held for about 0.15 s, so partial finds add up during turns.
+    bool character_memory = true;
+    // Reflex2HudHold: with frame generation, the HUD mask's edge also holds the previous game frame's HUD for one frame (less edge flicker).
+    bool hud_hold = true;
+    // Reflex2CameraCheck: compares the camera HSF builds from the game's constants with the game's own clipToPrevClip. 0 off, 1 only logs it,
+    // 2 also pauses Frame Warp while they disagree.
+    int camera_check = 1;
 };
 
 extern Settings g_settings;

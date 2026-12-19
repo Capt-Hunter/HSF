@@ -180,6 +180,14 @@ void find_ngx() {
     }
     g_api.create_feature = reinterpret_cast<decltype(g_api.create_feature)>(core.create);
     g_api.evaluate_feature = reinterpret_cast<decltype(g_api.evaluate_feature)>(core.evaluate);
+    hsf::ngx::FrontDoor front{};
+    if (g_settings.ngx_front_door && hsf::ngx::Front(&front)) {
+        g_api.create_feature = reinterpret_cast<decltype(g_api.create_feature)>(front.create);
+        g_api.evaluate_feature = reinterpret_cast<decltype(g_api.evaluate_feature)>(front.evaluate);
+        g_api.front = true;
+    }
+    logf(Log::info, "Frame Warp calls NGX %s", g_api.front ? "through the front door, like the game (no lock-order stall with other DLSS add-ons)"
+                                                           : g_settings.ngx_front_door ? "past HSF's hook (HSF's NGX hook is not in)" : "past HSF's hook (Reflex2NgxFrontDoor=0)");
     g_api.allocate_parameters = reinterpret_cast<decltype(g_api.allocate_parameters)>(allocate);
     g_api.destroy_parameters = reinterpret_cast<decltype(g_api.destroy_parameters)>(destroy);
     g_api.release_feature = reinterpret_cast<decltype(g_api.release_feature)>(release);
@@ -764,10 +772,28 @@ void stop() {
     g_marker_hooks.RemoveAll(nullptr);
 }
 
+// DLSS 5 helper (idea from chasmlol's reflex2-framewarp-reshade ngx_compat.cpp, MIT): once NVIDIA's DLSS feature libraries are loaded, they
+// stay loaded until the game exits. Another DLSS add-on (RenoDX's DLSS) can release and make its features again at start-up; NGX then
+// unloads and reloads these libraries, and a hook or a Frame Warp call into the old copy crashes. Pinning costs only their memory.
+void keep_ngx_loaded() {
+    static const wchar_t* const names[] = {L"nvngx_dlss.dll", L"nvngx_dlssd.dll", L"nvngx_dlssg.dll", L"nvngx_latewarp.dll"};
+    static bool kept[std::size(names)] = {};
+    for (size_t i = 0; i < std::size(names); ++i) {
+        if (kept[i]) continue;
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, names[i], &module) || !module) continue;
+        kept[i] = true;
+        wchar_t path[MAX_PATH] = L"";
+        GetModuleFileNameW(module, path, MAX_PATH);
+        logf(Log::info, "DLSS 5 helper: %ls stays loaded until the game exits (%ls)", names[i], path);
+    }
+}
+
 void poll() {
     static int64_t last = 0;
     if (ms_since(last) < 500.0) return;
     last = qpc_now();
+    if (g_settings.keep_ngx_loaded) keep_ngx_loaded();
     if (!g_api_ready) find_ngx();
     if (!g_marker_tried) install_markers();
 }
@@ -775,6 +801,24 @@ void poll() {
 const NgxApi* ngx() { return g_api_ready ? &g_api : nullptr; }
 
 std::recursive_mutex& ngx_mutex() { return hsf::ngx::CallMutex(); }
+
+int NgxApi::create(ID3D12GraphicsCommandList* list, int feature, NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) const {
+    if (front) {
+        hsf::ngx::OwnCall own;  // HSF's hook takes ngx_mutex inside, after every other add-on's lock
+        return create_feature(list, feature, params, out);
+    }
+    std::lock_guard<std::recursive_mutex> lock(ngx_mutex());
+    return create_feature(list, feature, params, out);
+}
+
+int NgxApi::evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params) const {
+    if (front) {
+        hsf::ngx::OwnCall own;
+        return evaluate_feature(list, handle, params, nullptr);
+    }
+    std::lock_guard<std::recursive_mutex> lock(ngx_mutex());
+    return evaluate_feature(list, handle, params, nullptr);
+}
 
 bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc) {
     for (const FrameRef& r : g_refs) {

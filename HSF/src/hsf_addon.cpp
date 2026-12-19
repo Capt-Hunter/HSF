@@ -1971,6 +1971,9 @@ struct SlhThread {
   uint64_t target = 0;
   bool render_pass = false;  // inside a D3D12 render pass, where nothing may be copied
   uint32_t pass = SLH_NO_PASS;
+  // The texture the HUD was just drawn into (tagged HUD-less right before that draw), copied at the list's next step for Reflex 2's HUD pair.
+  command_list* after_list = nullptr;
+  uint64_t after_hud = 0;
 };
 thread_local SlhThread t_slh;
 std::atomic<bool> g_slh_on{false};
@@ -2000,8 +2003,23 @@ int SlhBufferOf(uint64_t handle) {
   return -1;
 }
 
+// Reflex 2's HUD pair: the picture right after the HUD draw, before the game's final pass reads it (hsf::reflex2::CaptureWithHud).
+// `d3d12_state`: the texture's state at this point of the list.
+void SlhAfterHud(command_list* cmd_list, uint32_t d3d12_state) {
+  SlhThread& t = t_slh;
+  if (t.after_hud == 0 || t.after_list != cmd_list) return;
+  const uint64_t texture = t.after_hud;
+  t.after_hud = 0;
+  t.after_list = nullptr;
+  if (cmd_list->get_device()->get_api() != device_api::d3d12) return;
+  hsf::reflex2::CaptureWithHud(reinterpret_cast<void*>(cmd_list->get_native()), texture, d3d12_state, g_slh_width.load(std::memory_order_relaxed), g_slh_height.load(std::memory_order_relaxed));
+}
+
 void SlhTarget(command_list* cmd_list, resource_view rtv, bool depth) {
   SlhThread& t = t_slh;
+  // Still bound as a render target since the HUD draw: nothing has moved it to another state.
+  if (t.after_hud != 0 && t.after_list == cmd_list && !t.render_pass) SlhAfterHud(cmd_list, 0x4 /* D3D12_RESOURCE_STATE_RENDER_TARGET */);
+  if (t.after_list != cmd_list) t.after_hud = 0;
   t.list = cmd_list;
   t.depth = depth;
   t.render_pass = false;
@@ -2073,6 +2091,10 @@ void SlhDraw(command_list* cmd_list, uint32_t vertices) {
     g_slh_tags.fetch_add(1, std::memory_order_relaxed);
     g_slh_tagged_frame.store(true, std::memory_order_relaxed);
     g_slh_had_tag.store(true, std::memory_order_relaxed);
+    if (g_reflex2) {
+      t.after_list = cmd_list;
+      t.after_hud = t.target;
+    }
   }
 }
 
@@ -2122,8 +2144,21 @@ bool OnSlhCopyRegion(command_list*, resource, uint32_t, const subresource_box*, 
   SlhCopy(dest);
   return false;
 }
-void OnSlhBarrier(command_list*, uint32_t count, const resource* resources, const resource_usage*, const resource_usage* new_states) {
+void OnSlhBarrier(command_list* cmd_list, uint32_t count, const resource* resources, const resource_usage*, const resource_usage* new_states) {
   if (!g_slh_on.load(std::memory_order_relaxed)) return;
+  // The HUD's texture leaves the render-target state: copy it now. The event comes after the barrier, so its state is the new one (a D3D12 state, as
+  // ReShade passes it through); a special state (present, ...) is skipped.
+  SlhThread& t = t_slh;
+  if (t.after_hud != 0 && t.after_list == cmd_list)
+    for (uint32_t i = 0; i < count; ++i)
+      if (resources[i].handle == t.after_hud) {
+        const uint32_t state = static_cast<uint32_t>(new_states[i]);
+        const bool plain = state != 0 && (state & ~0xFFFu) == 0;  // shader/copy/render-target states only
+        if (plain) SlhAfterHud(cmd_list, state);
+        t.after_hud = 0;
+        t.after_list = nullptr;
+        break;
+      }
   for (uint32_t i = 0; i < count; ++i)
     if (new_states[i] == resource_usage::unordered_access && SlhBufferOf(resources[i].handle) >= 0) g_slh_uav_back.fetch_add(1, std::memory_order_relaxed);
 }

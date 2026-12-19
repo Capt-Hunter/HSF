@@ -95,6 +95,22 @@ struct CoreCalls {
   void* evaluate;  // NVSDK_NGX_D3D12_EvaluateFeature
 };
 bool Core(CoreCalls* out);
+// HSF's own calls through the front door: the exports themselves, so they pass every other add-on's hook in the same order as the game's calls (another DLSS
+// add-on can hold its own lock at the export; taking CallMutex first and then calling past it would wait on that lock while a game thread inside it waits on
+// CallMutex). From reflex2warp v0.7.2 by JeanueOW (MIT). False where HSF's hook did not go in: then the caller holds CallMutex itself, as before.
+struct FrontDoor {
+  void* create;    // the export; HSF's hook is in it
+  void* evaluate;
+};
+bool Front(FrontDoor* out);
+// While one is alive on a thread, HSF's hooks treat that thread's calls as HSF's own: CallMutex is held, nothing is copied or counted.
+class OwnCall {
+ public:
+  OwnCall();
+  ~OwnCall();
+  OwnCall(const OwnCall&) = delete;
+  OwnCall& operator=(const OwnCall&) = delete;
+};
 
 // Each DLSS feature made through HSF's hooks this run (NGX feature number: 1 DLSS super resolution, 11 frame generation, 13 ray
 // reconstruction), with the file name of the module that called, and how often. For the menu's MOD STACK.

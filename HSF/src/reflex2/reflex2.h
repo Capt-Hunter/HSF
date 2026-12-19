@@ -31,6 +31,9 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
 void OnDestroySwapchain(reshade::api::swapchain* swap);
 void OnDestroyDevice(reshade::api::device* dev);
 void OnInitCommandList(reshade::api::command_list* list);
+// HSF's HUD finder (hsf_addon.cpp): the picture right after the game's HUD draw, which it tagged as HUD-less just before. `d3d12_state`: the
+// texture's D3D12_RESOURCE_STATES at this point of the list. For the HUD mask with frame generation (Warp::capture_with_hud).
+void CaptureWithHud(void* native_d3d12_list, uint64_t texture, uint32_t d3d12_state, uint32_t width, uint32_t height);
 
 struct Status {
   enum State {
