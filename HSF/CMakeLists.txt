@@ -45,7 +45,7 @@ else()
   # NVIDIA Optical Flow SDK 5.0 interface headers (NVIDIA's permissive licence, in each file). The engine itself is the driver's nvofapi64.dll.
   set(HSF_NVOF "${CMAKE_SOURCE_DIR}/third_party/nvof")
   target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
-                 src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp)
+                 src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp src/reflex2/flow_camera.cpp)
   target_compile_definitions(hsf_addon PRIVATE HSF_SL_GAME)
   # Reflex 2's warp (src/reflex2) uses NVIDIA's NGX headers, which come with the Streamline SDK.
   target_include_directories(hsf_addon SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_STREAMLINE}/external/ngx-sdk/include" "${HSF_NVOF}")

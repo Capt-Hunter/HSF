@@ -9,6 +9,7 @@
 //  * whether the camera turns with the mouse at all (it does not in menus that draw their own cursor);
 //  * how far in front of the camera it turns around (a third-person camera orbits the character).
 #include "common.h"
+#include <atomic>
 #include <cstdint>
 
 namespace hsf::reflex2::camera {
@@ -28,6 +29,7 @@ struct FrameCam {
     float pitch = 0.0f;                // radians above the world's horizontal plane
     int up_axis = 1;                   // the world's up axis (1: y, 2: z)
     int64_t input_qpc = 0;             // when the frame read its input (its Reflex marker), else when its constants arrived
+    int64_t input_delay = 0;           // the picture shows the mouse this long before input_qpc (HSF's flow camera measures the game's delay), else 0
     // View distance of a depth buffer value d: w = |lin_b / (d - lin_a)|.
     bool depth_ok = false;
     float lin_a = 0.0f, lin_b = 0.0f;
@@ -153,5 +155,16 @@ void record_stick(int64_t qpc);
 void add_stick(int64_t qpc, int x, int y);  // one reading (-32768 to 32767)
 // A time past the newest sample still returns its counts, with *sampled false.
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled = nullptr);
+
+// How far the mouse travelled since a picture, both legs of a reversal included (Reflex2Warp v0.7.4, MIT). With `live` the counts passed in are the end;
+// else they are replaced with the history's at `end`. has_start false: the history does not reach back to `start`, only the net turn is known.
+struct MouseTravel {
+    double x = 0.0, y = 0.0;
+    bool has_start = false;
+};
+bool mouse_window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel);
+
+// Until this time (qpc) the slow-move trace runs (warp.cpp trace_picture): HSF's flow camera then logs each frame's measured turn too.
+extern std::atomic<int64_t> g_trace_until;
 
 }  // namespace hsf::reflex2::camera

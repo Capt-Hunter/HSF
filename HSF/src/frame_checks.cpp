@@ -441,16 +441,22 @@ bool Mask::TakeAverageMs(UINT every, double& ms) {
 }
 
 // ---- Samples ----
-bool Samples::Init(ID3D12Device* device, DXGI_FORMAT motion_format, const char*& what, HRESULT& hr) {
+bool Samples::Init(ID3D12Device* device, DXGI_FORMAT motion_format, const char*& what, HRESULT& hr, ID3D12CommandQueue* queue) {
   device_ = device;
   format_ = motion_format;
   what = "the camera grid's queue";
-  D3D12_COMMAND_QUEUE_DESC queue{};
-  queue.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-  queue.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
-  if (FAILED(hr = device->CreateCommandQueue(&queue, IID_PPV_ARGS(&queue_)))) return false;
-  if (FAILED(hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&alloc_)))) return false;
-  if (FAILED(hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc_.Get(), nullptr, IID_PPV_ARGS(&list_)))) return false;
+  D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+  if (queue != nullptr) {
+    queue_ = queue;
+    type = queue->GetDesc().Type;
+  } else {
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type = type;
+    desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+    if (FAILED(hr = device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue_)))) return false;
+  }
+  if (FAILED(hr = device->CreateCommandAllocator(type, IID_PPV_ARGS(&alloc_)))) return false;
+  if (FAILED(hr = device->CreateCommandList(0, type, alloc_.Get(), nullptr, IID_PPV_ARGS(&list_)))) return false;
   list_->Close();
   if (FAILED(hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return false;
   event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -481,6 +487,31 @@ bool Samples::Run(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UIN
     fence_->SetEventOnCompletion(value_, event_);
     if (WaitForSingleObject(event_, 100) != WAIT_OBJECT_0) return false;
   }
+  pending_ = false;
+  Record(motion, depth, width, height);
+  if (fence_->GetCompletedValue() < value_) {
+    fence_->SetEventOnCompletion(value_, event_);
+    if (WaitForSingleObject(event_, 3) != WAIT_OBJECT_0) return false;
+  }
+  grid = mapped_;
+  return true;
+}
+
+bool Samples::Submit(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height) {
+  if (pending_ || fence_->GetCompletedValue() < value_) return false;
+  Record(motion, depth, width, height);
+  pending_ = true;
+  return true;
+}
+
+bool Samples::Take(const float*& grid) {
+  if (!pending_ || fence_->GetCompletedValue() < value_) return false;
+  pending_ = false;
+  grid = mapped_;
+  return true;
+}
+
+void Samples::Record(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height) {
   alloc_->Reset();
   list_->Reset(alloc_.Get(), pso_.Get());
   D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap_->GetCPUDescriptorHandleForHeapStart();
@@ -519,12 +550,6 @@ bool Samples::Run(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UIN
   ID3D12CommandList* const lists[] = {list_.Get()};
   queue_->ExecuteCommandLists(1, lists);
   queue_->Signal(fence_.Get(), ++value_);
-  if (fence_->GetCompletedValue() < value_) {
-    fence_->SetEventOnCompletion(value_, event_);
-    if (WaitForSingleObject(event_, 3) != WAIT_OBJECT_0) return false;
-  }
-  grid = mapped_;
-  return true;
 }
 
 // ---- UiAlpha ----

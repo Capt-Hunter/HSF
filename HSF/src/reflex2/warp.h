@@ -18,6 +18,8 @@
 #include <cstdint>
 
 struct ID3D12GraphicsCommandList;
+struct ID3D12CommandQueue;
+struct ID3D12Device;
 struct ID3D12Resource;
 namespace reshade::api {
 struct command_queue;
@@ -101,7 +103,15 @@ public:
     void on_destroy_swapchain(reshade::api::swapchain* swapchain);
     void on_destroy_device(reshade::api::device* device);
     void on_init_command_list(reshade::api::command_list* cmd_list);
-    void on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain);
+    // `back_buffer_state`: its D3D12_RESOURCE_STATES now, and after the warp (0, PRESENT, at the present event).
+    void on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, uint32_t back_buffer_state = 0);
+    // The same with the device and the back buffer (an ID3D12Resource*) given: at ReShade's finish_effects, which has no swap chain object.
+    void on_frame(reshade::api::command_queue* queue, reshade::api::device* device, uint64_t back_buffer, uint32_t back_buffer_state);
+    // The same with DXGI's objects, on the swap chain under Streamline that DLSS-G presents on (HSF's own Streamline route with frame generation): `queue`
+    // is the one that presents, and ReShade has no queue there whose commands must go first.
+    void on_native_frame(ID3D12CommandQueue* queue, ID3D12Device* device, ID3D12Resource* back_buffer, uint32_t back_buffer_state);
+    // HSF's own Streamline route: the device that Streamline started NGX on, as no DLSS evaluation of the game's may ever show it.
+    void note_ngx_device(ID3D12Device* device);
     void stop();  // the add-on is unloaded while the game goes on
 
     // From the NGX hook, right after a successful DLSS evaluation on a game render thread.
@@ -127,6 +137,10 @@ public:
 
     uint64_t present_count() const;
     WarpStatus status() const;
+
+private:
+    void frame_at(reshade::api::command_queue* rqueue, ID3D12CommandQueue* native_queue, ID3D12Device* native_device, ID3D12Resource* back_buffer,
+                  uint32_t back_buffer_state);
 };
 
 extern Warp g_warp;

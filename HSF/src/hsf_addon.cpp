@@ -200,7 +200,7 @@ bool g_vk_dlss_depth_empty = false;
 bool g_vk_dlss_depth_good = false;      // a read-back of the DLSS depth was not flat: it is kept
 uint32_t g_vk_dlss_depth_since = 0;     // the read-back count from which Current() is of the DLSS depth, 0 before the first set with it
 uint32_t g_mfg_key = VK_F7;   // HSF.ini MfgKey: virtual-key code that cycles DlssgFrames in game (0 = none)
-bool g_reflex2 = false;        // HSF.ini Reflex2: NVIDIA's Frame Warp on every picture shown (reflex2/reflex2.h). In-game route only
+bool g_reflex2 = false;        // HSF.ini Reflex2: NVIDIA's Frame Warp on every picture shown (reflex2/reflex2.h). In-game route and HSF's own Streamline route
 uint32_t g_reflex2_key = 0;    // HSF.ini Reflex2Key: turns it on and off in game (0 = none)
 uint32_t g_fg_key = 0;        // HSF.ini FrameGenKey: turns frame generation (Extra) on and off in game (0 = none)
 uint32_t g_osd_key = 0;       // HSF.ini OsdKey: turns the on-screen overlay off, and back to the look it had (0 = none)
@@ -3441,7 +3441,14 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
   return true;
 }
 
+// This frame's flow and depth as BringFrame gave them to DLSS-G, for Reflex 2's camera (nullptr: none, such as with the game's DLSS data).
+ID3D12Resource* g_bring_motion = nullptr;
+ID3D12Resource* g_bring_depth = nullptr;
+float g_bring_scale[2] = {};
+bool g_bring_inverted = false;
+
 void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
+  g_bring_motion = g_bring_depth = nullptr;
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
     g_dlssg_frames = NextFrames(hsf::slbring::GetStats().max_frames);
     SaveIni();
@@ -3516,6 +3523,36 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
   feed.nvof = NvofOn();
   feed.nvof_size = static_cast<uint32_t>(g_nvof_size);
   send_common(feed);
+  if (!feed.nvof) {
+    g_bring_motion = motion;
+    g_bring_depth = depth;
+    g_bring_scale[0] = feed.scale[0];
+    g_bring_scale[1] = feed.scale[1];
+    g_bring_inverted = feed.depth_inverted;
+  }
+}
+
+// Reflex 2 on HSF's own Streamline route, right after the frame's feed: HSF's camera from the mouse and the flow, then the warp (reflex2.h BringFrame).
+// With frame generation on it waits: these frames are DLSS-G's real ones, before it makes the others from them, and warping them first would break that.
+void Reflex2BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
+  static bool marked = false;
+  if (g_reflex2 && !marked && (GetModuleHandleW(L"_nvngx.dll") != nullptr || GetModuleHandleW(L"nvngx.dll") != nullptr)) {
+    marked = true;
+    hsf::safetry::Begin("R1_reflex2");
+  }
+  const bool fg = FgNow();
+  hsf::reflex2::SetEnabled(g_reflex2);
+  hsf::reflex2::SetFrameGeneration(fg);
+  // With frame generation the warp runs on every picture DLSS-G sends out, under Streamline (reflex2::BringPresent). Followed from the first time both are on.
+  static bool following = false;
+  if (g_reflex2 && fg && !following) {
+    following = true;
+    hsf::slbring::FollowShownPictures([](void* swap_chain, void* queue, bool generating) { hsf::reflex2::BringPresent(swap_chain, queue, generating); });
+  }
+  command_queue* const queue = runtime->get_command_queue();
+  queue->flush_immediate_command_list();
+  hsf::reflex2::BringFrame(queue, dev, target.handle, state, reinterpret_cast<void*>(queue->get_native()), g_bring_motion,
+                           g_bring_depth, g_bring_scale, g_bring_inverted, hsf::slbring::FrameIndex(), hsf::slbring::NgxDevice(), fg && following);
 }
 
 // In-game route, every frame at present (effect events can be missing, as in Shadows with no effects loaded). The best motion the game gives, in this order:
@@ -5447,6 +5484,7 @@ void ProcessMotionFrame(effect_runtime* runtime, resource target, bool at_presen
   const auto state = at_present ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_RENDER_TARGET;
   if (g_sl_bring && dev->get_api() == device_api::d3d12) {
     BringFrame(runtime, dev, target, state);
+    if (g_sl_warp) Reflex2BringFrame(runtime, dev, target, state);
     return;
   }
   if (g_sl_drive && dev->get_api() == device_api::d3d12) {
@@ -8301,7 +8339,7 @@ bool DrawReflex2() {
     return changed;
   }
   if (warp.state == State::NOT_HERE) {
-    if (hovered) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a Direct3D 12 game with its own Streamline (DLSS).", WHAT);
+    if (hovered) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a Direct3D 12 game.", WHAT);
     return changed;
   }
   if (warp.state == State::NO_DLL) {
@@ -10063,6 +10101,11 @@ void RegisterEvents() {
     reshade::register_event<reshade::addon_event::init_effect_runtime>(OnBringRuntimeInit);
     reshade::register_event<reshade::addon_event::present>(SyncOutputRuntime);
     reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
+    if (g_sl_warp) {  // the warp itself runs with the frame's feed (Reflex2BringFrame)
+      hsf::reflex2::RegisterEvents();
+      reshade::register_event<reshade::addon_event::init_command_list>(hsf::reflex2::OnInitCommandList);
+      reshade::register_event<reshade::addon_event::destroy_device>(hsf::reflex2::OnDestroyDevice);
+    }
   }
   reshade::register_event<reshade::addon_event::execute_command_list>(OnVkSubmit);
   if (g_sl_game) {
@@ -10239,6 +10282,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
                   : "exit hook not in: the game may crash at quit (DLSS-G's fail fast)");
         g_ngx_input = GetPrivateProfileIntW(L"HSF", L"NgxInput", 1, g_ini_path) != 0;
         if (g_ngx_input) hsf::ngx::Start(&hsf::slbring::LogLine);
+        // Reflex 2 with HSF's own Streamline: the game gives no camera, so HSF makes one from the mouse and its flow (reflex2/flow_camera.h).
+        g_sl_warp = g_ngx_input && hsf::safetry::Allowed("R1_reflex2");
+        if (g_sl_warp) hsf::reflex2::Start(g_ini_path, g_sl_folder);
+        else if (g_ngx_input) g_sl_warp_off = hsf::safetry::State("R1_reflex2");
       }
       if (g_sl_game) {
         wchar_t log_path[MAX_PATH];

@@ -2,6 +2,11 @@
 #include "reflex2.h"
 
 #include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <reshade.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +20,7 @@
 #include "../hsf_log.h"
 #include "common.h"
 #include "feed.h"
+#include "flow_camera.h"
 #include "hud_capture.h"
 #include "mouse.h"
 #include "settings.h"
@@ -105,6 +111,7 @@ void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
     g_settings.test_yaw = static_cast<float>(_wtof(turn));  // 0.001: no turn to see, only the pauses go
     g_settings.ngx_front_door = GetPrivateProfileIntW(L"HSF", L"Reflex2NgxFrontDoor", 1, g_ini) != 0;
     g_settings.see_through_hud = GetPrivateProfileIntW(L"HSF", L"Reflex2SeeThroughHud", 0, g_ini) != 0;
+    g_settings.fg_newest_mouse = GetPrivateProfileIntW(L"HSF", L"Reflex2FgNewestMouse", 0, g_ini) != 0;
     g_settings.stand_out = GetPrivateProfileIntW(L"HSF", L"Reflex2StandOut", 0, g_ini) != 0;
     g_settings.keep_ngx_loaded = GetPrivateProfileIntW(L"HSF", L"Reflex2KeepNgx", 1, g_ini) != 0;
     g_settings.hud_pair = GetPrivateProfileIntW(L"HSF", L"Reflex2HudPair", 1, g_ini) != 0;
@@ -138,9 +145,23 @@ void Stop() {
     g_warp.stop();
 }
 
-void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap) {
+namespace {
+// HSF's own Streamline route: frame generation is on, so the warp runs on every picture DLSS-G sends out (BringPresent) and not at finish_effects.
+std::atomic<bool> g_bring_shown{false};
+
+// `warp`: runs the warp on this picture.
+template <typename Fn>
+void present_at(Fn&& warp, const char* hold) {
     if (!g_hooked) return;
-    g_warp.on_present(queue, swap);
+    if (hold) {
+        if (!g_settings.enabled) return;
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_paused = false;
+        g_playing = Status::WAITING;
+        std::snprintf(g_why, sizeof(g_why), "%s", hold);
+        return;
+    }
+    warp();
     if (!g_settings.enabled) return;
     const WarpStatus w = g_warp.status();
     // With frame generation some pictures go out as they are (a cut, a hitch), so running holds for a second.
@@ -166,6 +187,75 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
     g_playing = ms_since(warped_at) < 1000.0 ? Status::RUNNING : w.latewarp_error != 0 ? Status::FAILED : Status::WAITING;
     std::snprintf(g_why, sizeof(g_why), "%s", w.state);
     if (w.warping) g_hud_moves = ms_since(hud_still_at) > 3000.0;
+}
+}  // namespace
+
+void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap) {
+    present_at([&] { g_warp.on_present(queue, swap); }, nullptr);
+}
+
+void BringFrame(reshade::api::command_queue* queue, reshade::api::device* dev, uint64_t back_buffer, uint32_t back_buffer_state, void* native_queue,
+                void* motion, void* depth, const float scale[2], bool depth_inverted, uint32_t index, void* ngx_device, bool frame_generation) {
+    if (!g_hooked || !dev || !back_buffer) return;
+    if (g_settings.enabled) {
+        g_warp.note_ngx_device(static_cast<ID3D12Device*>(ngx_device));
+        const D3D12_RESOURCE_DESC desc = reinterpret_cast<ID3D12Resource*>(back_buffer)->GetDesc();
+        flowcam::Frame(reinterpret_cast<ID3D12Device*>(dev->get_native()), static_cast<ID3D12CommandQueue*>(native_queue), static_cast<ID3D12Resource*>(motion),
+                       static_cast<ID3D12Resource*>(depth), scale, depth_inverted, index, uint32_t(desc.Width), desc.Height);
+    }
+    g_bring_shown = frame_generation;
+    if (!frame_generation) present_at([&] { g_warp.on_frame(queue, dev, back_buffer, back_buffer_state); }, nullptr);
+}
+
+void BringPresent(void* native_swap_chain, void* present_queue, bool generating) {
+    if (!g_hooked || !native_swap_chain || !g_bring_shown.load()) return;
+    using Microsoft::WRL::ComPtr;
+    // DLSS-G switched on: what the warp counts as frame generation running. The NGX hook may see DLSS-G's evaluations too; this does not depend on it.
+    if (generating) hooks::g_info.fg_qpc = qpc_now();
+    {
+        // Every 5 s: how many pictures come through here, and whether DLSS-G's picture markers come on the same thread (the warp groups pictures by them).
+        static int64_t since = 0;
+        static uint64_t pictures = 0, while_on = 0, named = 0, markers_before = 0;
+        ++pictures;
+        if (generating) ++while_on;
+        if (hooks::picture_named()) ++named;
+        if (!since) since = qpc_now();
+        if (ms_since(since) >= 5000.0) {
+            const uint64_t markers = hooks::g_info.shown_markers.load();
+            logf(Log::info, "last 5 s on DXGI's swap chain under Streamline: %llu pictures (%llu while DLSS-G is on), %llu with DLSS-G's picture marker on their own thread; "
+                 "%llu such markers in all, the last on thread %u; this present on thread %lu", (unsigned long long)pictures, (unsigned long long)while_on,
+                 (unsigned long long)named, (unsigned long long)(markers - markers_before), hooks::g_info.shown_thread.load(), GetCurrentThreadId());
+            markers_before = markers;
+            pictures = while_on = named = 0;
+            since = qpc_now();
+        }
+    }
+    present_at(
+        [&] {
+            ComPtr<IDXGISwapChain3> swap;
+            ComPtr<ID3D12CommandQueue> queue;
+            ComPtr<ID3D12Device> device;
+            ComPtr<ID3D12Resource> back_buffer;
+            HRESULT hr[4] = {E_FAIL, E_FAIL, E_FAIL, E_FAIL};
+            IUnknown* const unknown = static_cast<IUnknown*>(native_swap_chain);
+            hr[0] = unknown->QueryInterface(IID_PPV_ARGS(&swap));
+            // The queue DXGI made the swap chain with; asked of the swap chain where HSF did not see it made.
+            if (present_queue) hr[1] = static_cast<IUnknown*>(present_queue)->QueryInterface(IID_PPV_ARGS(&queue));
+            else if (swap) hr[1] = swap->GetDevice(IID_PPV_ARGS(&queue));
+            if (queue) hr[2] = queue->GetDevice(IID_PPV_ARGS(&device));
+            if (swap) hr[3] = swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back_buffer));
+            if (!swap || !queue || !device || !back_buffer) {
+                // Said once per kind of failure; the warp's state says it too, so the menu does not keep an older one.
+                static HRESULT said[4] = {S_OK, S_OK, S_OK, S_OK};
+                if (std::memcmp(said, hr, sizeof(hr)) != 0) {
+                    std::memcpy(said, hr, sizeof(hr));
+                    logf(Log::error, "DXGI's swap chain under Streamline: swap chain 0x%08lX, queue 0x%08lX (%s), device 0x%08lX, back buffer 0x%08lX: not warped",
+                         hr[0], hr[1], present_queue ? "the one it was made with" : "asked of the swap chain", hr[2], hr[3]);
+                }
+            }
+            g_warp.on_native_frame(queue.Get(), device.Get(), back_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT);
+        },
+        nullptr);
 }
 void RegisterEvents() { hud::RegisterEvents(); }
 void OnDestroySwapchain(reshade::api::swapchain* swap) {

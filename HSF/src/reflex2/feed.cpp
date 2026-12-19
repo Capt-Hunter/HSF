@@ -729,8 +729,13 @@ int hk_set_async_marker(IUnknown* queue, NvAsyncMarkerParams* params) {
     uint32_t version = 0, type = 0;
     uint64_t frame = 0;
     if (params && read_marker(params, version, type, frame) && (version >> 16) == 1 && !(frame >> 32)) {
-        if (type == kShownStart) t_shown_frame = frame;
-        else if (type == kShownEnd) t_shown_frame = 0;
+        if (type == kShownStart) {
+            t_shown_frame = frame;
+            g_info.shown_markers.fetch_add(1, std::memory_order_relaxed);
+            g_info.shown_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        } else if (type == kShownEnd) {
+            t_shown_frame = 0;
+        }
     }
     return g_async_orig(queue, params);
 }

@@ -478,11 +478,16 @@ float3 edge_smear(int2 p, float3 here)
     {
         // A one-pixel inset keeps rounded taps on the valid side of both edges at a corner.
         const float2 limit = (1.0 - 2.0 / size) * from.w;
-        const float2 reflected = 2.0 * clamp(from.xy, -limit, limit) - from.xy;
+        // Only reuse a thin strip of scenery: a wide reflection can copy the player into the exposed edge. Keep the blur inside
+        // that strip too. (Reflex2Warp v0.7.4, MIT.)
+        const float2 border = clamp(from.xy, -limit, limit);
+        const float2 reach = max(8.0 / size, 0.035) * from.w;
+        const float2 reflected = border + clamp(border - from.xy, -reach, reach);
         const float4 back = mul(float4(reflected, from.zw), from_drawn);
         const float2 centre = clamp((back.xy / max(back.w, 1e-6) * float2(0.5, -0.5) + 0.5) * size, 0.5, size - 0.5);
         const float2 delta = centre - at;
-        const float2 span = delta * min(0.2 * strength, 32.0 / max(length(delta), 1.0));
+        const float spanLimit = clamp(min(size.x, size.y) * 0.008, 1.0, 32.0);
+        const float2 span = delta * min(0.2 * strength, spanLimit / max(length(delta), 1.0));
         float3 sum = 0.0;
         float weight = 0.0;
         [unroll] for (int i = 0; i < 8; ++i)

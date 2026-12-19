@@ -1241,24 +1241,78 @@ HRESULT NativeCreate(IDXGIFactory* factory, IUnknown* queue, DXGI_SWAP_CHAIN_DES
                            [&] { return real(factory, queue, desc, swap_chain); });
 }
 
+// Present on DXGI's own swap chain under Streamline: every picture DLSS-G sends out, real and generated, comes through here on the thread that presents it
+// (Reflex 2 warps them there, see FollowShownPictures). DXGI's method table is shared by every swap chain DXGI makes, so only g_native_swap_chain is handed on.
+std::atomic<ShownPictureFn> g_shown_picture{nullptr};
+// The queue DXGI made that swap chain with (DLSS-G's own, the real one under ReShade's): the one its pictures are presented from. Not held, as above.
+std::atomic<IUnknown*> g_shown_queue{nullptr};
+void** g_shown_table = nullptr;
+PresentFn g_shown_real_present = nullptr;
+Present1Fn g_shown_real_present1 = nullptr;
+std::atomic<uint64_t> g_shown_count{0};
+
+void ShownPicture(IDXGISwapChain* swap_chain, UINT flags) {
+  if ((flags & DXGI_PRESENT_TEST) != 0 || static_cast<IUnknown*>(swap_chain) != g_native_swap_chain.load()) return;
+  const ShownPictureFn call = g_shown_picture.load();
+  if (call == nullptr) return;
+  if (g_shown_count.fetch_add(1) == 0) Line("Reflex 2: the first picture DLSS-G sends out on DXGI's swap chain under Streamline was caught");
+  call(swap_chain, g_shown_queue.load(), g_generating.load());
+}
+
+HRESULT STDMETHODCALLTYPE HookShownPresent(IDXGISwapChain* swap_chain, UINT sync, UINT flags) {
+  ShownPicture(swap_chain, flags);
+  return g_shown_real_present(swap_chain, sync, flags);
+}
+
+HRESULT STDMETHODCALLTYPE HookShownPresent1(IDXGISwapChain1* swap_chain, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
+  ShownPicture(swap_chain, flags);
+  return g_shown_real_present1(swap_chain, sync, flags, parameters);
+}
+
+// Under g_create_lock.
+void CatchShownPresent() {
+  IUnknown* const native = g_native_swap_chain.load();
+  if (native == nullptr || g_shown_picture.load() == nullptr) return;
+  void** const table = *reinterpret_cast<void***>(native);
+  if (table == g_shown_table) return;
+  if (g_shown_table != nullptr) {
+    Line("Reflex 2: DXGI's swap chain under Streamline has another method table now: its pictures are not followed");
+    return;
+  }
+  g_shown_real_present = reinterpret_cast<PresentFn>(table[SLOT_PRESENT]);
+  g_shown_real_present1 = reinterpret_cast<Present1Fn>(table[SLOT_PRESENT1]);
+  const bool written = WriteSlot(table, SLOT_PRESENT, reinterpret_cast<void*>(&HookShownPresent)) &&
+                       WriteSlot(table, SLOT_PRESENT1, reinterpret_cast<void*>(&HookShownPresent1));
+  Line("Reflex 2: following Present on DXGI's swap chain under Streamline, table %p (Present %s): %d", static_cast<void*>(table),
+       Owner(reinterpret_cast<void*>(g_shown_real_present)).c_str(), written ? 1 : 0);
+  if (written) g_shown_table = table;
+}
+
 // Streamline's call down to DXGI: the swap chain it makes is the one DLSS-G presents on.
 template <typename T>
 HRESULT KeepNative(HRESULT hr, T** swap_chain) {
   if (SUCCEEDED(hr) && swap_chain != nullptr && *swap_chain != nullptr) {
     g_native_swap_chain = *swap_chain;
     hsf::fp16swap::SetNative(*swap_chain);
+    CatchShownPresent();
   }
   return hr;
 }
 
 // Under the wrapper, on DXGI's own table.
 HRESULT STDMETHODCALLTYPE HookNativeForHwnd(IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** swap_chain) {
-  if (t_inside) return KeepNative(g_native_for_hwnd(factory, RealQueue(queue), hwnd, desc, fullscreen, output, swap_chain), swap_chain);
+  if (t_inside) {
+    g_shown_queue = RealQueue(queue);
+    return KeepNative(g_native_for_hwnd(factory, g_shown_queue.load(), hwnd, desc, fullscreen, output, swap_chain), swap_chain);
+  }
   return NativeForHwnd(factory, queue, hwnd, desc, fullscreen, output, swap_chain, g_native_for_hwnd);
 }
 
 HRESULT STDMETHODCALLTYPE HookNativeCreate(IDXGIFactory* factory, IUnknown* queue, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap_chain) {
-  if (t_inside) return KeepNative(g_native_create(factory, RealQueue(queue), desc, swap_chain), swap_chain);
+  if (t_inside) {
+    g_shown_queue = RealQueue(queue);
+    return KeepNative(g_native_create(factory, g_shown_queue.load(), desc, swap_chain), swap_chain);
+  }
   return NativeCreate(factory, queue, desc, swap_chain, g_native_create);
 }
 
@@ -1641,6 +1695,16 @@ void Poll() {
 
 void LogLine(const char* text) { Line("%s", text); }
 
+uint32_t FrameIndex() { return g_frame_index; }
+
+void FollowShownPictures(ShownPictureFn call) {
+  AcquireSRWLockExclusive(&g_create_lock);
+  g_shown_picture = call;
+  CatchShownPresent();
+  ReleaseSRWLockExclusive(&g_create_lock);
+}
+ID3D12Device* NgxDevice() { return g_device_set; }
+
 void SetReflex(uint32_t fps_cap, bool boost, bool sleep) {
   g_cap_fps = fps_cap;
   g_boost = boost;
@@ -1902,6 +1966,12 @@ void Stop(bool process_exiting) {
       WriteSlot(g_present_table, SLOT_PRESENT, reinterpret_cast<void*>(g_real_present));
       WriteSlot(g_present_table, SLOT_PRESENT1, reinterpret_cast<void*>(g_real_present1));
       g_present_table = nullptr;
+    }
+    g_shown_picture = nullptr;
+    if (g_shown_table != nullptr) {
+      WriteSlot(g_shown_table, SLOT_PRESENT, reinterpret_cast<void*>(g_shown_real_present));
+      WriteSlot(g_shown_table, SLOT_PRESENT1, reinterpret_cast<void*>(g_shown_real_present1));
+      g_shown_table = nullptr;
     }
     g_feeder.reset();
     g_old_feeders.clear();

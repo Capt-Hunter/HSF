@@ -119,9 +119,14 @@ class Samples {
   Samples(const Samples&) = delete;
   Samples& operator=(const Samples&) = delete;
   ~Samples() { if (event_ != nullptr) CloseHandle(event_); }  // the event is the only thing ComPtr does not free
-  bool Init(ID3D12Device* device, DXGI_FORMAT motion_format, const char*& what, HRESULT& hr);
+  // `queue`: a direct queue to run on (the game's, so its textures need no move between queues), else a compute queue of its own.
+  bool Init(ID3D12Device* device, DXGI_FORMAT motion_format, const char*& what, HRESULT& hr, ID3D12CommandQueue* queue = nullptr);
   // `motion` and `depth` (R32_FLOAT) in COMMON, the same size. False if the GPU did not answer in time. `grid` stays valid until the next Run.
   bool Run(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height, const float*& grid);
+  // The same without waiting: Submit records and runs it (false while the last one is still on the GPU or untaken), Take hands over the grid once the GPU
+  // has finished it (false before that), valid until the next Submit. `motion` and `depth` readable as shader resources on the queue's list type.
+  bool Submit(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height);
+  bool Take(const float*& grid);
 
  private:
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
@@ -138,6 +143,8 @@ class Samples {
   const float* mapped_ = nullptr;
   UINT descriptor_size_ = 0;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
+  bool pending_ = false;  // Submit's grid is not taken yet
+  void Record(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height);
 };
 
 // Follows each pixel over time. A pixel with detail, whose colour is the same as last frame's in place but not at the place its motion points to, is

@@ -276,11 +276,19 @@ int compile_shaders() {
 struct GameTarget {
     int64_t lead = 0;  // positive: advance from this picture by one FG interval at most. Zero: aim at now.
     bool follow = false, move = false;
+    // With FG, the real frame at the end of this picture's group (Reflex2Warp v0.7.4, MIT): its mouse reference, and the turn from this picture's camera
+    // to that frame's. The picture then turns to the newest mouse (fg_mouse_view). qpc 0: no reference paired with the frame's camera.
+    struct {
+        int64_t x = 0, y = 0, qpc = 0;
+        int64_t start = 0;         // when the picture's mouse was read: qpc, or earlier by the game's delay (camera::FrameCam::input_delay)
+        float yaw = 0, pitch = 0;  // radians, from this picture's camera to the real one
+    } real;
 };
 
 struct CamParams {
     int64_t ref_x = 0, ref_y = 0;   // mouse counts the frame was rendered with
     int64_t ref_qpc = 0;            // when they were read (0: unknown)
+    int64_t ref_start = 0;          // when the counts the picture shows were read: ref_qpc, or earlier by the game's delay
     float yaw_per_count = 0.0f;     // radians per count (mouse right = turn right)
     float pitch_per_count = 0.0f;   // radians per count, sign included (mouse down = look down)
     float max_angle = 0.35f;        // radians
@@ -524,6 +532,12 @@ struct Slot {
     bool turned = false;                      // a picture of frame generation that got a turn
     int64_t latched_qpc = 0;                  // when the mouse/stick was last read for this picture's turn (the latch thread or the submit)
     int64_t input_qpc = 0;                    // when the game read the input this picture was drawn with (0: unknown)
+    // Slow-move trace (trace_picture): the last turn written for this picture (the one the GPU used) and what it was made from.
+    View last_view;
+    uint64_t trace_frame = 0;
+    bool trace_generated = false, trace_live = false;
+    float trace_fg_t = 1.0f;
+    int64_t trace_submit = 0;
 };
 
 // Turn latency counter (idea from chasmlol's reflex2-framewarp-reshade pc_latency.h, MIT; HSF's own way of measuring): for each warped
@@ -583,7 +597,10 @@ struct Dev {
     std::atomic<bool> ready{false};
 };
 Dev g_dev;
-std::shared_mutex g_dev_lock;  // exclusive while the device objects are created or destroyed
+std::shared_mutex g_dev_lock;
+// The back buffer's state when on_present is called and after the warp: PRESENT at ReShade's present event, RENDER_TARGET at its finish_effects (HSF's own
+// Streamline route, which warps after the effects that make the flow its camera comes from). On the present thread.
+thread_local D3D12_RESOURCE_STATES t_bb_state = D3D12_RESOURCE_STATE_PRESENT;  // exclusive while the device objects are created or destroyed
 
 // The view matrix can carry reliable angles but no usable orbital translation.
 // At the same screen height a raised subject should be closer than both sides.
@@ -920,6 +937,8 @@ thread_local ID3D12GraphicsCommandList* t_native_list = nullptr;
 
 std::atomic<int64_t> g_mouse_moved{0};  // when the mouse last moved (QPC, latch thread)
 std::atomic<int> g_turn_source{0};      // 1 mouse, 2 game camera, 3 both
+std::atomic<uint64_t> g_fg_braked{0};       // FG turns held back by the reversal brake (brake_reversal), since the last log
+std::atomic<uint64_t> g_fg_mouse_views{0};  // FG pictures turned to the newest mouse (fg_mouse_view), since the last log
 
 // Why a picture was shown without a turn while frame generation runs (game_target). HSF.log counts them, and tells each stretch of them on its own line.
 enum class Miss : uint8_t { none, no_marker, group_size, extra_picture, no_previous, no_current, character_depth, camera_previous, camera_current, camera_picture, cut, time_zero, time_long, count };
@@ -1048,6 +1067,9 @@ void track_fg() {
     static int64_t last_log = 0;
     if (ms_since(last_log) > 10000.0) {
         last_log = qpc_now();
+        logf(Log::info, "frame generation: %llu warps held back by the reversal brake; %llu turned to the newest mouse from the group's real frame%s; the mouse %s the camera",
+             (unsigned long long)g_fg_braked.exchange(0), (unsigned long long)g_fg_mouse_views.exchange(0),
+             g_settings.fg_newest_mouse ? "" : " (Reflex2FgNewestMouse=0)", camera::follows_mouse() == 1 ? "turns" : camera::follows_mouse() == 0 ? "does not turn" : "not judged yet for");
         logf(Log::info,
              "frame generation: groups 1/2/3/4/5/6/7+ = %llu/%llu/%llu/%llu/%llu/%llu/%llu, estimate %ux; "
              "generated %llu, original %llu, unknown %llu, no marker %llu, missing previous camera %llu; "
@@ -1370,9 +1392,85 @@ View limit_game_view(const CamParams& c, View v, bool fg, float phase, bool smoo
     return v;
 }
 
+// With FG every picture turns to the newest mouse (Reflex2Warp v0.7.4, MIT, after chasmlol's reflex2-framewarp-reshade): the turn from the camera drawn on
+// this picture to its group's real frame, plus the mouse since that frame read its input. Only while the mouse turns the camera and the real frame's
+// mouse reference is known; else the picture advances along the game's camera by one FG interval (game_view).
+bool fg_uses_mouse(int64_t now, const GameTarget& target, int64_t x, int64_t y) {
+    const auto& r = target.real;
+    return r.qpc && camera::follows_mouse() == 1 &&
+           (mouse_in_use(now) || std::abs(double(x) - double(r.x)) + std::abs(double(y) - double(r.y)) >= 3);
+}
+
+// How much of the screen's width a turn may expose at an edge.
+float edge_angle(float tangent, float fraction) { return fraction * 2.0f * tangent / (1.0f + tangent * tangent); }
+
+float edge_budget(const CamParams& c) {
+    if (c.direct) return c.depth ? 0.018f : 0.0025f;
+    return c.depth && c.base.ok ? 0.04f : 0.025f;
+}
+
+// No camera history or game calls: this runs again just before the GPU runs the warp (latch_slot), with the counts read then.
+View fg_mouse_view(int64_t now, const CamParams& c, const GameTarget& target, int64_t x, int64_t y) {
+    const auto& r = target.real;
+    if (!c.base.ok || !r.qpc || c.missing_subject_depth || !(c.max_angle > 0)) return {};
+    const int64_t floor = c.base.t;
+    camera::MouseTravel travel;
+    if (now <= floor || !camera::mouse_window(std::min(floor, r.start), now, true, x, y, travel)) return View{0, 0, {}, true, false};
+    const float ty = std::tan(c.vfov * 0.5f);
+    const float budget = edge_budget(c);
+    const float yaw_cap = std::min(c.max_angle, edge_angle(ty * c.aspect, budget));
+    const float pitch_cap = std::min(c.max_angle, edge_angle(ty, budget));
+    if (!(yaw_cap > 0 && pitch_cap > 0)) return {};
+    // The net turn picks the direction. Scale it by the distance the mouse travelled since this picture, both legs of a reversal included: clipping each
+    // report on its own makes the output swing back and forth as the picture's camera moves on. Without history back to the picture's input only the
+    // net angle is known.
+    const bool split = travel.has_start && now > r.qpc;
+    const auto turn = [split](float to_real, int64_t value, int64_t reference, float per_count, double distance, float cap) {
+        const float tail = float(double(value) - double(reference)) * per_count;
+        const float angle = to_real + tail;
+        const float extent = split ? std::fabs(to_real) + std::fabs(tail) : std::fabs(angle);
+        const float path = std::max(extent, float(distance) * std::fabs(per_count));
+        return path > cap ? angle * (cap / path) : angle;
+    };
+    View v{turn(r.yaw, x, r.x, c.yaw_per_count, travel.x, yaw_cap), turn(r.pitch, y, r.y, c.pitch_per_count, travel.y, pitch_cap), {}, true, false};
+    if (!std::isfinite(v.yaw) || !std::isfinite(v.pitch)) return {};
+    add_orbit(c, 0, 0, v.yaw, v.pitch, v.eye);
+    g_turn_source.store(1, std::memory_order_relaxed);
+    ++g_fg_mouse_views;
+    return v;
+}
+
+// The reversal brake (Reflex2Warp v0.7.4, MIT), on the turn one FG interval ahead: a turn that would expose more than the edge allows is scaled by the
+// distance the mouse travelled since the picture's input, both legs of a reversal included, not by its net turn alone. Scaling each picture by its own
+// net turn makes the output swing back and forth when the mouse changes direction.
+View brake_reversal(const CamParams& c, View v, int64_t aim) {
+    if (!v.valid || !c.base.ok || aim <= c.base.t || !std::isfinite(v.yaw) || !std::isfinite(v.pitch)) return v;
+    int64_t x = 0, y = 0;
+    camera::MouseTravel travel;
+    if (!camera::mouse_window(c.base.t, aim, false, x, y, travel) || !travel.has_start) return v;
+    const float ty = std::tan(c.vfov * 0.5f);
+    const float budget = !c.direct ? 0.025f : c.depth ? 0.018f : 0.0025f;  // as limit_game_view
+    const float yaw_cap = std::min(c.max_angle, edge_angle(ty * c.aspect, budget));
+    const float pitch_cap = std::min(c.max_angle, edge_angle(ty, budget));
+    if (!(yaw_cap > 0 && pitch_cap > 0)) return v;
+    const auto scale = [](float angle, double distance, float per_count, float cap) {
+        const float path = std::max(std::fabs(angle), float(distance) * std::fabs(per_count));
+        return path > cap ? cap / path : 1.0f;
+    };
+    const float ky = scale(v.yaw, travel.x, c.yaw_per_count, yaw_cap), kp = scale(v.pitch, travel.y, c.pitch_per_count, pitch_cap);
+    if (ky == 1.0f && kp == 1.0f) return v;
+    add_orbit(c, v.yaw, v.pitch, 0, 0, v.eye);
+    v.yaw *= ky;
+    v.pitch *= kp;
+    add_orbit(c, 0, 0, v.yaw, v.pitch, v.eye);
+    ++g_fg_braked;
+    return v;
+}
+
 View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int64_t y, float phase) {
     if (c.direct && g_settings.follow_game_camera && !c.base.ok) return {};
     const bool fg = target.lead > 0;
+    if (fg && g_settings.fg_newest_mouse && fg_uses_mouse(now, target, x, y)) return fg_mouse_view(now, c, target, x, y);
     // FG already contains a fraction of the camera turn. Appending the live
     // mouse tail to a delayed group can apply a different turn to its last picture.
     const bool mouse = !fg && (x != c.ref_x || y != c.ref_y) &&
@@ -1383,10 +1481,15 @@ View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, in
     if (target.follow && c.base.ok && (c.direct || fg || !mouse)) {
         if (c.direct && now - c.base.t > qpc_freq() / 10) return {};
         const int64_t lead = fg ? target.lead : c.direct ? qpc_freq() * 16 / 1000 : 0;
-        const int64_t aim = lead ? std::min(now, c.base.t + lead) : now;
+        // With FG every picture aims one FG interval past its own camera, also when that is still ahead of now (2026-12-20, slow-move trace in
+        // RE Village: a real picture is warped about 9 ms after its camera, so stopping at now turned it 9 ms ahead while its generated neighbour
+        // turned 12.5 ms; the pictures on screen then stepped 9 and 16 ms of the turn in turn, a skip on slow, smooth pans). Past the newest camera
+        // the turn is guessed from the mouse, which the game answers about 20 ms late, so the few ms ahead are already known.
+        const int64_t aim = fg ? c.base.t + lead : lead ? std::min(now, c.base.t + lead) : now;
         View v;
         if (!camera_view_at(c, aim, now, mouse, target.move, v, true, nullptr, x, y)) return {};
         v.sampled = v.sampled && fg && aim == c.base.t + target.lead;
+        if (fg) v = brake_reversal(c, v, aim);
         return limit_game_view(c, v, fg, phase);
     }
     g_turn_source.store(1, std::memory_order_relaxed);
@@ -1400,6 +1503,7 @@ View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, in
 // Cheap rejection before sampling. The camera or mouse history must also cover the requested time.
 bool game_aim_elapsed(const CamParams& c, const GameTarget& target, int64_t now) {
     if (target.lead <= 0) return false;
+    if (g_settings.fg_newest_mouse && target.real.qpc) return false;  // it may turn to the newest mouse (fg_mouse_view): read again just before the GPU runs it
     const int64_t ref = target.follow && c.base.ok ? c.base.t : c.ref_qpc;
     return ref > 0 && now - ref >= target.lead;
 }
@@ -1417,7 +1521,67 @@ bool latch_slot(Slot& s, uint64_t done, int64_t now, int64_t x, int64_t y) {
     write_matrix_view(s.matrix_ptr, s.cam, v);
     s.latched_qpc = now;
     s.guess = v.guess;
+    s.last_view = v;
     return true;
+}
+
+// Slow-move trace (2026-12-20, Hunter feels a skip on small, smooth mouse moves in RE Village): once the mouse has moved slowly and evenly for a while,
+// one line per warped picture for the next kTracePictures, at most kTraceBursts a run. Each line: the picture, real or generated, the turn the GPU used
+// (pixels), whether it was past the game's newest camera, and the mouse. Uneven steps between neighbouring lines show where the skip comes from.
+constexpr int kTracePictures = 240;
+constexpr int kTraceBursts = 4;
+struct SlowTrace {
+    int left = 0, bursts = 0;
+    int64_t slow_since = 0, last_burst = 0, prev_t = 0;
+    double prev_px = 0.0;
+    int64_t prev_x = 0;
+} g_trace;
+
+void trace_picture(const Slot& s, uint32_t w) {
+    const int64_t now = qpc_now(), f = qpc_freq();
+    if (g_trace.left <= 0) {
+        if (g_trace.bursts >= kTraceBursts || (g_trace.last_burst && now - g_trace.last_burst < 20 * f)) return;
+        // Slow and even: 2 to 80 counts in each of the last two 100 ms, the same way, not more than 2.5 times apart.
+        int64_t x0, y0, x1, y1, x2, y2;
+        if (!camera::mouse_at(now - f / 5, x0, y0) || !camera::mouse_at(now - f / 10, x1, y1) || !camera::mouse_at(now, x2, y2)) return;
+        const int64_t a = std::llabs(x1 - x0) + std::llabs(y1 - y0), b = std::llabs(x2 - x1) + std::llabs(y2 - y1);
+        const bool slow = a >= 2 && b >= 2 && a <= 80 && b <= 80 && (x1 - x0) * (x2 - x1) + (y1 - y0) * (y2 - y1) > 0 &&
+                          std::max(a, b) <= 5 * std::min(a, b) / 2;
+        if (!slow) {
+            g_trace.slow_since = 0;
+            return;
+        }
+        if (!g_trace.slow_since) g_trace.slow_since = now;
+        if (now - g_trace.slow_since < f * 3 / 10) return;
+        g_trace.left = kTracePictures;
+        g_trace.last_burst = now;
+        g_trace.prev_t = 0;
+        camera::g_trace_until = now + 4 * f;
+        logf(Log::info, "slow-move trace %d of %d: the mouse moves slowly and evenly; one line per warped picture (%d). Columns: present, R real / G generated "
+             "(where between the cameras), ms since the last line, route (L late-updated, F fixed), turn used in pixels right/up, step from the line before, "
+             "aim past the picture's camera (ms), G guess past the newest camera (ms) or K known, mouse counts at the last update and moved since the line before",
+             g_trace.bursts + 1, kTraceBursts, kTracePictures);
+        ++g_trace.bursts;
+    }
+    const CamParams& c = s.cam;
+    const View& v = s.last_view;
+    const float tan_y = std::tan(c.vfov * 0.5f), tan_x = tan_y * c.aspect;
+    const double px = v.valid ? std::tan(double(v.yaw)) / (2.0 * tan_x) * w : 0.0;
+    const double py = v.valid ? std::tan(double(v.pitch)) / (2.0 * tan_y) * w / c.aspect : 0.0;
+    int64_t mx = 0, my = 0;
+    camera::mouse_at(s.latched_qpc, mx, my);
+    const auto& g = v.guess;
+    char guess[32];
+    if (g.on) std::snprintf(guess, sizeof(guess), "G%.1f", g.aim > g.known ? qpc_ms(g.aim - g.known) : 0.0);
+    else std::snprintf(guess, sizeof(guess), "K");
+    logf(Log::info, "trace %llu %c%.2f +%.1f %c turn %+.2f %+.2f step %+.2f aim %.1f %s mouse %lld %+lld",
+         (unsigned long long)s.trace_frame, s.trace_generated ? 'G' : 'R', s.trace_fg_t, g_trace.prev_t ? qpc_ms(s.trace_submit - g_trace.prev_t) : 0.0,
+         s.trace_live ? 'L' : 'F', px, py, g_trace.prev_t ? px - g_trace.prev_px : 0.0,
+         c.base.ok && g.aim ? qpc_ms(g.aim - c.base.t) : -1.0, guess, (long long)mx, (long long)(g_trace.prev_t ? mx - g_trace.prev_x : 0));
+    g_trace.prev_t = s.trace_submit;
+    g_trace.prev_px = px;
+    g_trace.prev_x = mx;
+    if (--g_trace.left == 0) logf(Log::info, "slow-move trace: end");
 }
 
 bool latch_once() {
@@ -2047,6 +2211,14 @@ HudCopy hud_copy(ID3D12Resource* src, const uint32_t* extent) {
     return c;
 }
 
+void note_device_for_ngx(ID3D12Device* device) {
+    if (!device) return;
+    std::lock_guard<std::mutex> lock(g_ngx_dev_mutex);
+    if (g_ngx_device.Get() == device) return;
+    if (g_ngx_device) g_reset_requested = true;
+    g_ngx_device = device;
+}
+
 void note_ngx_list(ID3D12GraphicsCommandList* list) {
     if (!list) return;
     ComPtr<ID3D12Device> d;
@@ -2668,6 +2840,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     {
         std::lock_guard<std::mutex> lock(s.cam_mutex);
         s.active = false;
+        if (s.turned) trace_picture(s, p.w);
         if (s.turned) keep_guess(s.cam, s.target, s.guess, p.w, p.h);
         s.turned = false;
     }
@@ -3032,7 +3205,7 @@ void prepare_fg_mask(Frame& f, uint32_t index, bool native) {
 }
 
 // Frame copy, HUD-less copy, the warp's depth (into `depth_target`), HUD layer (into `ui_target`) and no-warp
-// mask (into `mask_target`). The back buffer goes from PRESENT to `bb_after`.
+// mask (into `mask_target`). The back buffer goes from t_bb_state (PRESENT at the present event) to `bb_after`.
 void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_target, ID3D12Resource* depth_target,
                    D3D12_RESOURCE_STATES bb_after) {
     Frame& f = g_frame;
@@ -3055,7 +3228,7 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
 
     // 1. Copy of the finished frame.
     {
-        D3D12_RESOURCE_BARRIER b[2] = {transition(p.bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        D3D12_RESOURCE_BARRIER b[2] = {transition(p.bb, t_bb_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                        transition(f.bb_copy.Get(), kNpsr, D3D12_RESOURCE_STATE_COPY_DEST)};
         L->ResourceBarrier(2, b);
         L->CopyResource(f.bb_copy.Get(), p.bb);
@@ -3332,6 +3505,16 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
         ry = g_hist_y[i % 32];
         rq = g_hist_qpc[i % 32];
     }
+    c.ref_start = rq;
+    // HSF's flow camera: the picture shows the mouse the game's delay before the marker. Measure the newer mouse from there.
+    if (g_settings.fg_newest_mouse && st.reference_from_markers && p.cam_match == 2 && p.cam.input_delay > 0 && rq > p.cam.input_delay) {
+        int64_t dx, dy;
+        if (camera::mouse_at(rq - p.cam.input_delay, dx, dy)) {
+            rx = dx;
+            ry = dy;
+            c.ref_start = rq - p.cam.input_delay;
+        }
+    }
     c.ref_x = rx;
     c.ref_y = ry;
     c.ref_qpc = rq;
@@ -3416,6 +3599,7 @@ CamParams lerp_cam(const CamParams& a, const CamParams& b, float t) {
     c.ref_x = mix(a.ref_x, b.ref_x);
     c.ref_y = mix(a.ref_y, b.ref_y);
     if (a.ref_qpc && b.ref_qpc) c.ref_qpc = mix(a.ref_qpc, b.ref_qpc);
+    if (a.ref_start && b.ref_start) c.ref_start = mix(a.ref_start, b.ref_start);
     c.pitch0 = a.pitch0 + (b.pitch0 - a.pitch0) * t;
     if (a.base.ok && b.base.ok)
         c.base = camera::lerp_pose(a.base, b.base, t, c.orbit);
@@ -3497,7 +3681,22 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target, Miss& wh
     if (before <= 0 || span <= 0) return miss(Miss::time_zero);
     if (span > qpc_freq() / 10) return miss(Miss::time_long);
     target.lead = std::min(span / cadence.size, qpc_freq() / 60);
-    return target.lead > 0 ? true : miss(Miss::time_zero);
+    if (target.lead <= 0) return miss(Miss::time_zero);
+    // The real frame of this group, when its mouse reference was read at its own camera's input time (Reflex2Warp v0.7.4, MIT).
+    const auto& real = p.generated ? b : c;
+    if (target.follow && !c.direct && real.base.ok && real.ref_qpc && real.ref_qpc == real.base.t) {
+        target.real.x = real.ref_x;
+        target.real.y = real.ref_y;
+        target.real.qpc = real.ref_qpc;
+        target.real.start = real.ref_start ? real.ref_start : real.ref_qpc;
+        if (p.generated) {
+            const camera::Shift d = camera::step_between(c.base, b.base);
+            if (!d.ok) target.real.qpc = 0;
+            target.real.yaw = d.yaw;
+            target.real.pitch = d.pitch;
+        }
+    }
+    return true;
 }
 
 // A stretch of pictures without a turn is a jump back and a jump forward of the camera. Told when it ends, with what its first picture looked like.
@@ -3707,7 +3906,8 @@ bool record_carry(Prep& p, const float* m) {
 }
 
 // Warp in the game's frames: the frame is warped once and written back into the game's back buffer.
-void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
+// `queue`: ReShade's queue, whose own commands go first; nullptr on DXGI's swap chain under Streamline, where ReShade has none. `native_queue`: the queue that presents.
+void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native_queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
     struct Own {
         Own() { t_own_commands = true; }
         ~Own() { t_own_commands = false; }
@@ -3824,7 +4024,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         L->DrawInstanced(3, 1, 0, 0);
         barrier(L, f.out.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    barrier(L, bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    if (t_bb_state != D3D12_RESOURCE_STATE_RENDER_TARGET) barrier(L, bb, D3D12_RESOURCE_STATE_RENDER_TARGET, t_bb_state);
     if (FAILED(L->Close())) {
         s.stats_pending = false;
         s.probe_qpc = 0;
@@ -3842,8 +4042,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         submitted = game_view(qpc_now(), cam, target, x, y);
         write_matrix_view(s.matrix_ptr, cam, submitted);
     }
-    queue->flush_immediate_command_list();
-    ID3D12CommandQueue* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    if (queue) queue->flush_immediate_command_list();
     ID3D12CommandList* lists[] = {s.exec};
     native_queue->ExecuteCommandLists(1, lists);
     if (warped) g_lw.routes.submitted(in.route, frame, qpc_now());
@@ -3859,6 +4058,12 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         s.turned = warped && target.lead > 0;
         if (s.turned && s.guess.on) ++g_guess.sent;
         s.latched_qpc = qpc_now();
+        s.last_view = submitted;
+        s.trace_frame = frame;
+        s.trace_generated = p.generated;
+        s.trace_fg_t = p.fg_t;
+        s.trace_live = s.active;
+        s.trace_submit = s.latched_qpc;
         s.input_qpc = cam.ref_qpc;
     }
     g_input_age.roll();
@@ -4067,6 +4272,8 @@ void Warp::on_sl_tag(const SlTag& t) {
     }
 }
 
+void Warp::note_ngx_device(ID3D12Device* device) { note_device_for_ngx(device); }
+
 void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,
                          bool inverted, int64_t camera_qpc) {
     note_ngx_list(list);
@@ -4130,13 +4337,34 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     g_depth_latest = k;
 }
 
-void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, uint32_t back_buffer_state) {
+    on_frame(queue, swapchain ? swapchain->get_device() : nullptr, swapchain ? swapchain->get_current_back_buffer().handle : 0, back_buffer_state);
+}
+
+void Warp::on_frame(reshade::api::command_queue* queue, reshade::api::device* rdev, uint64_t back_buffer, uint32_t back_buffer_state) {
+    const bool ok = rdev && queue && back_buffer && rdev->get_api() == reshade::api::device_api::d3d12;
+    frame_at(ok ? queue : nullptr, ok ? reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()) : nullptr,
+             ok ? reinterpret_cast<ID3D12Device*>(rdev->get_native()) : nullptr, ok ? reinterpret_cast<ID3D12Resource*>(back_buffer) : nullptr,
+             back_buffer_state);
+}
+
+void Warp::on_native_frame(ID3D12CommandQueue* queue, ID3D12Device* device, ID3D12Resource* back_buffer, uint32_t back_buffer_state) {
+    frame_at(nullptr, queue, device, back_buffer, back_buffer_state);
+}
+
+void Warp::frame_at(reshade::api::command_queue* rqueue, ID3D12CommandQueue* native_queue, ID3D12Device* native_device, ID3D12Resource* bb,
+                    uint32_t back_buffer_state) {
+    t_bb_state = D3D12_RESOURCE_STATES(back_buffer_state);
     const uint64_t frame = g_presents.load();
     struct Advance {
         ~Advance() { g_presents.fetch_add(1); }
     } advance;
-    reshade::api::device* rdev = swapchain ? swapchain->get_device() : nullptr;
-    if (!rdev || !queue || rdev->get_api() != reshade::api::device_api::d3d12) return;
+    if (!native_queue || !native_device || !bb) {
+        WarpStatus st;
+        std::snprintf(st.state, sizeof(st.state), "could not read the swap chain's queue, device or picture (see HSF.log)");
+        publish(st, frame);
+        return;
+    }
 
     // Switched off: the textures (a few hundred MB at 4K) stay for a while, so that switching back and forth to compare is instant. By the time they go, no command
     // list of the game's that copied into them is still waiting for the GPU.
@@ -4204,8 +4432,6 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
         teardown();
     }
 
-    ID3D12Resource* bb = reinterpret_cast<ID3D12Resource*>(swapchain->get_current_back_buffer().handle);
-    if (!bb) return;
     const D3D12_RESOURCE_DESC bbd = bb->GetDesc();
     st.width = uint32_t(bbd.Width);
     st.height = bbd.Height;
@@ -4230,11 +4456,11 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
         publish(st, frame);
         return;
     }
-    if (!init_device(reinterpret_cast<ID3D12Device*>(rdev->get_native()), st.state, sizeof(st.state))) {
+    if (!init_device(native_device, st.state, sizeof(st.state))) {
         publish(st, frame);
         return;
     }
-    warp_in_band(queue, bb, frame, st);
+    warp_in_band(rqueue, native_queue, bb, frame, st);
     publish(st, frame);
 }
 
