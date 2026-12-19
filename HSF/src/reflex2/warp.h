@@ -128,6 +128,17 @@ public:
     // the texture's D3D12_RESOURCE_STATES at this point of the list. Paired with that HUD-less copy for the HUD mask (Settings::hud_pair).
     bool capture_with_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint32_t width, uint32_t height);
 
+    // The picture the game's last pass to the screen reads when its colours are not the frame's (an HDR picture, say): right before the HUD draws onto
+    // it (with_hud false) and right before that pass (true), both for the game's frame `game_frame`. The two differ only by the HUD (kForeign).
+    bool capture_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint64_t game_frame, bool with_hud);
+
+    // The overlays drawn after ReShade's effects (HSF's menu and overlay, ReShade's menu): the back buffer of a real frame at ReShade's finish_effects
+    // (overlay_before) and once ReShade drew its overlay, at reshade_present (overlay_after), on HSF's own command lists run on the game's `queue` (native) after ReShade's queued work. Where the two
+    // differ is laid back over every warped picture, so these stay where they were drawn. Needed where pictures are warped after the overlays are drawn:
+    // HSF's own Streamline route with frame generation, where DLSS-G sends the frame on with them (2026-12-20, RE Village: HSF's menu turned with the mouse).
+    void overlay_before(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer, uint32_t state);
+    void overlay_after(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer, uint32_t state);
+
     // hud_capture.cpp's copies, made before the HUD of the game's frame `game_frame`. Not wanted while the game hands Streamline its own HUD-less picture.
     bool wants_capture(HudSource source) const;
     bool capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame,

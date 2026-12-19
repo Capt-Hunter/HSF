@@ -19,4 +19,9 @@ namespace hsf::reflex2::flowcam {
 void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* motion, ID3D12Resource* depth, const float scale[2], bool depth_inverted,
            uint32_t index, uint32_t width, uint32_t height);
 
+// True while HSF's flow camera runs (a frame in the last half second) and has no sensitivity yet: neither measured nor saved from an earlier session of this
+// game. The warp then pauses: until then it would turn the picture with a guessed sensitivity even in a menu with the game's own cursor (2026-12-20, RE
+// Village title screen, cutscenes and pause menu). Measuring takes a second or two of turning the camera, once per game.
+bool Learning();
+
 }  // namespace hsf::reflex2::flowcam

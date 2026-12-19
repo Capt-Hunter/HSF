@@ -5660,7 +5660,10 @@ void OnReshadePresent(effect_runtime* runtime) {
 
 // HSF's presenters take the native device under ReShade's proxy of their own new device from here (they ignore every other device).
 #ifdef HSF_SL_GAME
-void OnSlBringPresent(effect_runtime*) { hsf::slbring::Poll(); }
+void OnSlBringPresent(effect_runtime* runtime) {
+  hsf::slbring::Poll();
+  if (g_reflex2 && runtime->get_device()->get_api() == device_api::d3d12) hsf::reflex2::BringOverlaysDrawn(runtime);
+}
 #endif
 
 bool g_in_helper = false;  // True inside HSF's own DLSS-G helper process.

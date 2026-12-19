@@ -10,6 +10,7 @@ namespace reshade::api {
 struct command_list;
 struct command_queue;
 struct device;
+struct effect_runtime;
 struct swapchain;
 }  // namespace reshade::api
 
@@ -38,6 +39,9 @@ void BringFrame(reshade::api::command_queue* queue, reshade::api::device* dev, u
 // right before it goes to the screen, on the thread that presents it (slbring::FollowShownPictures). `queue`: the ID3D12CommandQueue it presents from
 // (nullptr: not known, asked of the swap chain). `generating`: DLSS-G is switched on.
 void BringPresent(void* native_swap_chain, void* queue, bool generating);
+// The same route, at ReShade's reshade_present: the back buffer now has ReShade's overlay (HSF's menu and overlay, ReShade's menu). Against its copy from
+// BringFrame, right after the effects, that gives the overlays, which are laid back over every warped picture so they do not turn with it (Warp::overlay_after).
+void BringOverlaysDrawn(reshade::api::effect_runtime* runtime);
 void OnDestroySwapchain(reshade::api::swapchain* swap);
 void OnDestroyDevice(reshade::api::device* dev);
 void OnInitCommandList(reshade::api::command_list* list);

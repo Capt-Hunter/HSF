@@ -9,6 +9,7 @@
 #include <reshade.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -97,6 +98,41 @@ void save_sensitivity() {
     swprintf_s(text, L"%.6g", double(g_settings.sens_pitch));
     WritePrivateProfileStringW(L"HSF", L"Reflex2MousePitch", text, g_ini);
     WritePrivateProfileStringW(L"HSF", L"Reflex2MouseInvert", g_settings.invert_y ? L"1" : L"0", g_ini);
+}
+
+namespace {
+std::wstring ExeName() {
+    wchar_t path[MAX_PATH] = L"";
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    return slash ? slash + 1 : path;
+}
+}  // namespace
+
+bool load_flow_camera(float& yaw, float& pitch, int& delay_ms) {
+    wchar_t exe[MAX_PATH] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", exe, MAX_PATH, g_ini);
+    if (exe[0] == L'\0' || _wcsicmp(exe, ExeName().c_str()) != 0) return false;
+    wchar_t text[32] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowYaw", L"", text, 32, g_ini);
+    yaw = static_cast<float>(_wtof(text));
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowPitch", L"", text, 32, g_ini);
+    pitch = static_cast<float>(_wtof(text));
+    delay_ms = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2FlowDelay", 0, g_ini));
+    // Signed degrees per count; a sensible mouse turns well under 3 degrees and over 0.0005 per count.
+    const auto fine = [](float v) { return std::fabs(v) > 0.0005f && std::fabs(v) < 3.f; };
+    return fine(yaw) && fine(pitch);
+}
+
+void save_flow_camera(float yaw, float pitch, int delay_ms) {
+    wchar_t text[32];
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowExe", ExeName().c_str(), g_ini);
+    swprintf_s(text, L"%.6g", double(yaw));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowYaw", text, g_ini);
+    swprintf_s(text, L"%.6g", double(pitch));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowPitch", text, g_ini);
+    swprintf_s(text, L"%d", delay_ms);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowDelay", text, g_ini);
 }
 
 void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
@@ -204,6 +240,10 @@ void BringFrame(reshade::api::command_queue* queue, reshade::api::device* dev, u
                        static_cast<ID3D12Resource*>(depth), scale, depth_inverted, index, uint32_t(desc.Width), desc.Height);
     }
     g_bring_shown = frame_generation;
+    // With frame generation the pictures are warped after ReShade drew its overlay onto the frame: the frame as it is now, for the overlay layer.
+    // ReShade's queued work (the effects) was flushed just before this call (hsf_addon.cpp Reflex2BringFrame).
+    if (frame_generation && g_settings.enabled)
+        g_warp.overlay_before(static_cast<ID3D12CommandQueue*>(native_queue), reinterpret_cast<ID3D12Resource*>(back_buffer), back_buffer_state);
     if (!frame_generation) present_at([&] { g_warp.on_frame(queue, dev, back_buffer, back_buffer_state); }, nullptr);
 }
 
@@ -257,6 +297,16 @@ void BringPresent(void* native_swap_chain, void* present_queue, bool generating)
         },
         nullptr);
 }
+void BringOverlaysDrawn(reshade::api::effect_runtime* runtime) {
+    if (!g_hooked || !runtime || !g_bring_shown.load() || !g_settings.enabled) return;
+    reshade::api::command_queue* const queue = runtime->get_command_queue();
+    if (!queue) return;
+    // ReShade's overlay drawing first, then HSF's copy of the result on its own list. ReShade puts the back buffer back to PRESENT once it has drawn it.
+    queue->flush_immediate_command_list();
+    g_warp.overlay_after(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()), reinterpret_cast<ID3D12Resource*>(runtime->get_current_back_buffer().handle),
+                         D3D12_RESOURCE_STATE_PRESENT);
+}
+
 void RegisterEvents() { hud::RegisterEvents(); }
 void OnDestroySwapchain(reshade::api::swapchain* swap) {
     if (g_hooked) g_warp.on_destroy_swapchain(swap);

@@ -99,6 +99,10 @@ struct Settings {
 
 extern Settings g_settings;
 void save_sensitivity();
+// HSF's flow camera (flow_camera.h): how the mouse turns the camera in this game, measured in an earlier session, in HSF.ini with the name of the exe it was
+// measured in. False when there is none or it is for another exe.
+bool load_flow_camera(float& yaw, float& pitch, int& delay_ms);
+void save_flow_camera(float yaw, float pitch, int delay_ms);
 
 // Third-person character protection is on (it needs the game's depth; the first-person weapon mask replaces it).
 inline bool character_protection(const Settings& s) { return s.protect_character && s.use_depth && !s.weapon_mask; }

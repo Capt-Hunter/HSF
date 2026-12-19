@@ -73,6 +73,96 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // HUD coverage: where the finished frame differs from the HUD-less picture (dilated by `radius` pixels),
 // written as a premultiplied UI layer: rgb = frame * a, a = 0 or 1. Counts the covered pixels.
+// The HUD drawn onto a picture in the game's own colours, before its last pass to the screen changes them (2026-12-20, RE Village: an
+// R11G11B10 picture, the HUD blended onto it, then one full-screen pass to the back buffer). HSF copies that picture right before the HUD
+// draws (t0) and right before the last pass (t1): where the two are equal there is no HUD. The finished frame (t2) gives the scene's shown
+// colour there; behind the HUD, the shown colour of the scene is looked up from what the last pass made of the same colour elsewhere
+// (one table per channel, 256 steps of x / (1 + x)). u0 the HUD-less picture in the frame's colours, u1 the tables (sum, count).
+constexpr const char* kForeign = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; };
+Texture2D<float4> before : register(t0);
+Texture2D<float4> after : register(t1);
+Texture2D<float4> shown : register(t2);
+RWTexture2D<float4> dst : register(u0);
+RWByteAddressBuffer bins : register(u1);
+static const uint kBins = 256;
+static const float kScale = 1024.0;
+uint bin_of(float x) { x = max(x, 0.0); return min(kBins - 1, uint(x / (1.0 + x) * kBins)); }
+bool hud_at(int3 p) { const float3 d = abs(before.Load(p).rgb - after.Load(p).rgb); return max(d.r, max(d.g, d.b)) > 0.0; }
+
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void clear_main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < 3 * kBins * 2) bins.Store(id.x * 4, 0);
+}
+
+groupshared uint g_sum[3 * kBins];
+groupshared uint g_count[3 * kBins];
+// Every second pixel each way is enough for the tables.
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void gather_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    for (uint k = gi; k < 3 * kBins; k += 256) { g_sum[k] = 0; g_count[k] = 0; }
+    GroupMemoryBarrierWithGroupSync();
+    const uint2 xy = id.xy * 2;
+    if (xy.x < size.x && xy.y < size.y) {
+        const int3 p = int3(xy, 0);
+        if (!hud_at(p)) {
+            const float3 c = before.Load(p).rgb;
+            const float3 o = saturate(shown.Load(p).rgb);
+            [unroll] for (uint ch = 0; ch < 3; ++ch) {
+                const uint b = ch * kBins + bin_of(c[ch]);
+                InterlockedAdd(g_sum[b], uint(o[ch] * kScale + 0.5));
+                InterlockedAdd(g_count[b], 1);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint j = gi; j < 3 * kBins; j += 256)
+        if (g_count[j]) {
+            uint unused;
+            bins.InterlockedAdd(j * 8, g_sum[j], unused);
+            bins.InterlockedAdd(j * 8 + 4, g_count[j], unused);
+        }
+}
+
+// The shown colour for step b of a channel, from the nearest filled step (-1: none within 32).
+float lookup(uint ch, int b)
+{
+    [loop] for (int r = 0; r <= 32; ++r) {
+        [unroll] for (int s = -1; s <= 1; s += 2) {
+            const int at = b + r * s;
+            if (at < 0 || at >= int(kBins)) continue;
+            const uint2 v = bins.Load2((ch * kBins + uint(at)) * 8);
+            if (v.y) return float(v.x) / (float(v.y) * kScale);
+        }
+    }
+    return -1.0;
+}
+
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void build_main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= size.x || id.y >= size.y) return;
+    const int3 p = int3(id.xy, 0);
+    const float4 o = shown.Load(p);
+    if (!hud_at(p)) { dst[id.xy] = o; return; }
+    const float3 c = before.Load(p).rgb;
+    float3 r = o.rgb;
+    [unroll] for (uint ch = 0; ch < 3; ++ch) {
+        const float x = max(c[ch], 0.0), f = x / (1.0 + x) * kBins - 0.5;
+        const int b0 = clamp(int(floor(f)), 0, int(kBins) - 1), b1 = min(b0 + 1, int(kBins) - 1);
+        const float v0 = lookup(ch, b0), v1 = lookup(ch, b1);
+        if (v0 >= 0 && v1 >= 0) r[ch] = lerp(v0, v1, saturate(f - b0));
+        else if (v0 >= 0) r[ch] = v0;
+    }
+    dst[id.xy] = float4(r, o.a);
+}
+)hlsl";
+
 constexpr const char* kCoverage = R2W_CS_RS R"hlsl(
 // mode 0: regular UI layer, 1: FG difference mask, 2: UI colour/alpha, 3: UI alpha, 4: FG difference as a see-through layer (SDR only).
 // strict (FG difference modes): only a difference that stands out is HUD (stands_out); 0 when `frame` is the copy right after the HUD draw.
@@ -601,6 +691,72 @@ float4 ps_main(V i) : SV_Target
         c.rgb = srgb_to_linear(c.rgb);
     }
     return float4(c.rgb, 1.0);
+}
+// The overlay layer (kOverlay) over the warped picture: HSF's menu and overlay and ReShade's menu, drawn after ReShade's effects, stay where they were drawn.
+// `warped` (t0) is the layer, `mask_count` (t3) its pixel count, `max_hud_pixels` the most it may cover (more: something else changed the picture, paste none).
+float4 ps_paste(V i) : SV_Target
+{
+    const float4 o = warped.Load(int3(i.pos.xy, 0));
+    if (o.a < 0.5 || mask_count[0] > max_hud_pixels) discard;
+    return float4(o.rgb, 1.0);
+}
+)hlsl";
+
+// The overlays of a real frame: its back buffer right after ReShade's effects (t0) against the same back buffer once ReShade drew its overlay (t1), HSF's menu and
+// overlay included. u0: the pixels that differ, in the back buffer's own values, with alpha 1 (0 elsewhere). u1: how many there are (cleared before).
+constexpr const char* kOverlay = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; };
+Texture2D<float4> clean : register(t0);
+Texture2D<float4> shown : register(t1);
+RWTexture2D<float4> layer : register(u0);
+RWByteAddressBuffer count : register(u1);
+groupshared uint g_n;
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) g_n = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < size.x && id.y < size.y) {
+        const int3 p = int3(id.xy, 0);
+        const float4 s = shown.Load(p);
+        const float3 d = abs(s.rgb - clean.Load(p).rgb);
+        const bool on = max(d.r, max(d.g, d.b)) > 0.0;
+        layer[id.xy] = float4(s.rgb, on ? 1.0 : 0.0);
+        if (on) {
+            uint unused;
+            InterlockedAdd(g_n, 1, unused);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0 && g_n) {
+        uint unused;
+        count.InterlockedAdd(0, g_n, unused);
+    }
+}
+)hlsl";
+
+// Before the warp, on each picture it moves: the overlays ReShade drew into the real frame (HSF's menu and overlay with them) are also in the pictures frame
+// generation made from it, so the warp would turn a copy of them while the layer stays still on top. Where the newest layer has overlay pixels, or within
+// `reach` pixels of one, the picture after the effects (t0) replaces the picture being warped (t2). t1: the layer. u0: the result.
+constexpr const char* kScrub = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; int reach; uint unused; };
+Texture2D<float4> clean : register(t0);
+Texture2D<float4> layer : register(t1);
+Texture2D<float4> picture : register(t2);
+RWTexture2D<float4> dst : register(u0);
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= size.x || id.y >= size.y) return;
+    const int2 last = int2(size) - 1;
+    bool menu = false;
+    for (int y = -reach; y <= reach; ++y)
+        for (int x = -reach; x <= reach; ++x)
+            menu = menu || layer.Load(int3(clamp(int2(id.xy) + int2(x, y), 0, last), 0)).a > 0.5;
+    const int3 p = int3(id.xy, 0);
+    dst[id.xy] = menu ? clean.Load(p) : picture.Load(p);
 }
 )hlsl";
 
