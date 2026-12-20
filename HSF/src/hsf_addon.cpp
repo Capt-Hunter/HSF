@@ -200,6 +200,9 @@ bool g_vk_dlss_depth_empty = false;
 bool g_vk_dlss_depth_good = false;      // a read-back of the DLSS depth was not flat: it is kept
 uint32_t g_vk_dlss_depth_since = 0;     // the read-back count from which Current() is of the DLSS depth, 0 before the first set with it
 uint32_t g_mfg_key = VK_F7;   // HSF.ini MfgKey: virtual-key code that cycles DlssgFrames in game (0 = none)
+bool g_reflex2_beta_seen = false;  // HSF.ini Reflex2BetaSeen: the player has had the one-time note that REFLEX 2 is a work-in-progress beta
+bool g_reflex2_beta_note = false;  // that note shows in the menu until OK
+void Reflex2TurnedOn();
 bool g_reflex2 = false;        // HSF.ini Reflex2: NVIDIA's Frame Warp on every picture shown (reflex2/reflex2.h). In-game route and HSF's own Streamline route
 uint32_t g_reflex2_key = 0;    // HSF.ini Reflex2Key: turns it on and off in game (0 = none)
 uint32_t g_fg_key = 0;        // HSF.ini FrameGenKey: turns frame generation (Extra) on and off in game (0 = none)
@@ -765,6 +768,7 @@ void PollIni() {
   g_gpu_reserve = GetPrivateProfileIntW(L"HSF", L"GpuReserve", 1, g_ini_path) != 0;
   g_reflex_boost = GetPrivateProfileIntW(L"HSF", L"ReflexBoost", 0, g_ini_path) != 0;
   g_reflex2 = GetPrivateProfileIntW(L"HSF", L"Reflex2", 0, g_ini_path) != 0;
+  g_reflex2_beta_seen = GetPrivateProfileIntW(L"HSF", L"Reflex2BetaSeen", 0, g_ini_path) != 0;
   g_reflex2_key = std::min<UINT>(GetPrivateProfileIntW(L"HSF", L"Reflex2Key", 0, g_ini_path), 255);
   g_vk_overlay_window = GetPrivateProfileIntW(L"HSF", L"VkOverlayWindow", 1, g_ini_path) != 0;
   g_overlay_window = GetPrivateProfileIntW(L"HSF", L"OverlayWindow", 1, g_ini_path) != 0;
@@ -850,6 +854,7 @@ void HandleToggleKeys(effect_runtime* runtime) {
   if (g_reflex2_key != 0 && runtime->is_key_pressed(g_reflex2_key)) {
     last = now;
     g_reflex2 = !g_reflex2;
+    if (g_reflex2) Reflex2TurnedOn();
     SaveIni();
   }
   if (g_osd_key != 0 && runtime->is_key_pressed(g_osd_key)) {
@@ -8317,6 +8322,15 @@ void PickXemfgRunsOn(int runs_on) {
 
 // REFLEX 2 at the end of the REFLEX row: NVIDIA's Frame Warp (reflex2/reflex2.h). Green while it runs, amber with the reason under the row while it cannot. True when
 // it was switched. ReShade's menu pauses the warp, so the colour says how it did just before the menu opened.
+// The first time the player turns REFLEX 2 on in a game (that game's HSF.ini keeps it), the menu says it is a work-in-progress beta.
+void Reflex2TurnedOn() {
+  if (g_reflex2_beta_seen) return;
+  g_reflex2_beta_seen = true;
+  g_reflex2_beta_note = true;
+  WritePrivateProfileStringW(L"HSF", L"Reflex2BetaSeen", L"1", g_ini_path);
+  Log("menu: REFLEX 2 turned on for the first time, the beta note shows (Reflex2BetaSeen=1)");
+}
+
 bool DrawReflex2() {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
@@ -8329,11 +8343,17 @@ bool DrawReflex2() {
   const hsf::reflex2::Status warp = hsf::reflex2::Snapshot();
   const bool there = warp.state != State::NOT_HERE && warp.state != State::NO_DLL;
   const State now = warp.state == State::PAUSED ? warp.playing : warp.state;
-  if (ui::FeatureButton("##reflex2", "REFLEX 2", g_reflex2, now == State::RUNNING ? c::GREEN : c::AMBER, !there)) {
+  if (ui::FeatureButton("##reflex2", "REFLEX 2 BETA", g_reflex2, now == State::RUNNING ? c::GREEN : c::AMBER, !there)) {
     g_reflex2 = !g_reflex2;
+    if (g_reflex2) Reflex2TurnedOn();
     changed = true;
   }
   const bool hovered = ImGui::IsItemHovered();
+  if (g_reflex2_beta_note && ui::AlertBox("##reflex2beta", "REFLEX 2 IS A WORK-IN-PROGRESS BETA FEATURE",
+                                          "EXPECT ROUGH EDGES: IN SOME GAMES THE HUD MOVES WITH THE PICTURE", "OK", c::AMBER)) {
+    g_reflex2_beta_note = false;
+    Log("menu: the player pressed OK on the Reflex 2 beta note");
+  }
   if (warp.state == State::NOT_HERE && g_sl_warp_off != hsf::safetry::ON) {
     const bool crash = g_sl_warp_off == hsf::safetry::OFF_AFTER_CRASH;
     if (hovered) ImGui::SetTooltip("%s\n\nOff in this game: %s.\nTo try it again: ADVANCED, CRASH PROTECTION, REFLEX 2 on, then restart the game.", WHAT,
@@ -8358,7 +8378,7 @@ bool DrawReflex2() {
   if (g_reflex2 && now == State::RUNNING && warp.hud_moves) ui::SmallWrapped("IF THE HUD MOVES: TURN ON THE GAME'S OWN FRAME GENERATION TOO, WHERE IT HAS ONE", c::AMBER);
   if (g_reflex2 && now == State::FAILED) ui::SmallWrapped("REFLEX 2 DID NOT START: RESTART THE GAME IF YOU ONLY JUST ADDED THE DLL, ELSE SEE HSF.LOG", c::AMBER);
 #else
-  ui::FeatureButton("##reflex2", "REFLEX 2", false, c::GREEN, true);
+  ui::FeatureButton("##reflex2", "REFLEX 2 BETA", false, c::GREEN, true);
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a 64-bit Direct3D 12 game with its own Streamline (DLSS).", WHAT);
 #endif
   return changed;
