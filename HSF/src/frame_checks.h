@@ -126,6 +126,8 @@ class Samples {
   // The same without waiting: Submit records and runs it (false while the last one is still on the GPU or untaken), Take hands over the grid once the GPU
   // has finished it (false before that), valid until the next Submit. `motion` and `depth` readable as shader resources on the queue's list type.
   bool Submit(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height);
+  // The same with each texture's part in use (x, y, width, height), which need not be the same size: the grid's points are the same spots of the picture in both.
+  bool Submit(ID3D12Resource* motion, ID3D12Resource* depth, const UINT motion_area[4], const UINT depth_area[4]);
   bool Take(const float*& grid);
 
  private:
@@ -144,7 +146,7 @@ class Samples {
   UINT descriptor_size_ = 0;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
   bool pending_ = false;  // Submit's grid is not taken yet
-  void Record(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height);
+  void Record(ID3D12Resource* motion, ID3D12Resource* depth, const UINT motion_area[4], const UINT depth_area[4]);
 };
 
 // Follows each pixel over time. A pixel with detail, whose colour is the same as last frame's in place but not at the place its motion points to, is

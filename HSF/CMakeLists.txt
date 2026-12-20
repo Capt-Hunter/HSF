@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
 project(hsf VERSION 0.13.0 LANGUAGES C CXX RC)
 # Shown after the number in the menu and the logs. Empty for a release.
-set(HSF_VERSION_LABEL "-beta1")
+set(HSF_VERSION_LABEL "-beta2")
 
 # HSF (Hunter's Sloppy Frames) by Capt-Hunter. DLSS Frame Generation for ReShade.
 # One ReShade add-on, built twice: a 32-bit configure makes hsf.addon32, a 64-bit one makes hsf.addon64. See ../docs/.
@@ -179,6 +179,8 @@ add_executable(camera_test tests/camera_test.cpp)
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
   # Offline test of how Reflex 2 turns a picture, no game or GPU needed (build\x64\reflex2_turn_test.exe).
   add_executable(reflex2_turn_test tests/reflex2_turn_test.cpp src/reflex2/camera.cpp)
+  # Offline test of the flow camera's mouse fit, no game or GPU needed (build\x64\flow_fit_test.exe).
+  add_executable(flow_fit_test tests/flow_fit_test.cpp)
 endif()
 # Offline test of what the add-on tells HSF Monitor, no game or GPU needed (build\<arch>\monitor_link_test.exe). With "feed" it plays a made-up game.
 add_executable(monitor_link_test tests/monitor_link_test.cpp)

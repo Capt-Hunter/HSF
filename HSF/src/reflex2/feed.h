@@ -59,6 +59,7 @@ struct Info {
     std::atomic<int64_t> tagged_qpc{0};        // last Streamline depth tag with a frame token
     std::atomic<uint32_t> tagged_index{0};     // ... and that frame's index
     std::atomic<uint64_t> foreign_present_markers{0};  // PRESENT_START of no frame the game started (another swap chain's presents): ignored
+    std::atomic<uint64_t> foreign_input_markers{0};    // markers from outside Streamline (the game's own Reflex, another add-on) once Streamline sends its own: left out
     std::atomic<uint64_t> shown_markers{0};    // OUT_OF_BAND_PRESENT_START markers of the game's frames (one per picture frame generation sends out)
     std::atomic<uint32_t> shown_thread{0};     // ... and the thread the last one came on
 };

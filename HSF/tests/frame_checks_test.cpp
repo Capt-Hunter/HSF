@@ -3,6 +3,7 @@
 // frame_checks_test.exe; exit code 0 = passed.
 
 #include "../src/frame_checks.h"
+#include "../src/camera.h"
 #include "../src/reflex2/camera_input.h"
 #include "../src/reflex2/frame_generation.h"
 #include "../src/reflex2/pad_sticks.h"
@@ -333,6 +334,47 @@ void TestGrid() {
   Check(ms < 2.0, "the wait is small", ms);
 }
 
+// The camera grid reads each texture at its own part, the same spot of the picture in both: motion at the output's size with only a part in use, depth at
+// the render size. Each motion pixel holds its own place and each depth pixel its own number, so a wrong part or a wrong constant layout shows.
+void TestSamples() {
+  constexpr UINT MW = 128, MH = 64, DW = 64, DH = 32;
+  std::vector<float> motion(MW * MH * 2), depth(DW * DH);
+  for (UINT y = 0; y < MH; ++y)
+    for (UINT x = 0; x < MW; ++x) motion[(y * MW + x) * 2] = static_cast<float>(x), motion[(y * MW + x) * 2 + 1] = static_cast<float>(y);
+  for (UINT i = 0; i < DW * DH; ++i) depth[i] = 0.001f + static_cast<float>(i) / 10000.f;
+  const D3D12_RESOURCE_STATES readable = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  ComPtr<ID3D12Resource> m = Texture(MW, MH, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+  ComPtr<ID3D12Resource> d = Texture(DW, DH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+  Upload(m.Get(), motion.data(), MW * 8, MH, readable);
+  Upload(d.Get(), depth.data(), DW * 4, DH, readable);
+  Samples samples;
+  const char* what = nullptr;
+  HRESULT hr = S_OK;
+  if (!samples.Init(g_device.Get(), DXGI_FORMAT_R32G32_FLOAT, what, hr, g_queue.Get())) {
+    Check(false, "camera grid made", hr);
+    return;
+  }
+  const UINT motion_area[4] = {16, 8, 96, 48}, depth_area[4] = {0, 0, DW, DH};
+  Check(samples.Submit(m.Get(), d.Get(), motion_area, depth_area), "camera grid sent", 0);
+  const float* grid = nullptr;
+  for (int i = 0; i < 200 && !samples.Take(grid); ++i) Sleep(5);
+  if (grid == nullptr) {
+    Check(false, "camera grid back from the GPU", 0);
+    return;
+  }
+  int wrong = 0;
+  constexpr UINT GW = hsf::camera::SAMPLE_WIDTH, GH = hsf::camera::SAMPLE_HEIGHT;
+  for (UINT cy = 0; cy < GH; ++cy)
+    for (UINT cx = 0; cx < GW; ++cx) {
+      const float u = (cx + 0.5f) / GW, v = (cy + 0.5f) / GH;
+      const UINT mx = 16 + static_cast<UINT>(u * 96), my = 8 + static_cast<UINT>(v * 48);
+      const UINT dx = static_cast<UINT>(u * DW), dy = static_cast<UINT>(v * DH);
+      const float* const g = grid + 4 * (cy * GW + cx);
+      if (g[0] != static_cast<float>(mx) || g[1] != static_cast<float>(my) || g[2] != depth[dy * DW + dx]) ++wrong;
+    }
+  Check(wrong == 0, "camera grid points read at the right spot of motion and depth (wrong points)", wrong);
+}
+
 void TestUiAlpha() {
   UiAlpha ui;
   const char* what = nullptr;
@@ -620,6 +662,7 @@ int wmain() {
   TestClassifier();
   TestMask();
   TestGrid();
+  TestSamples();
   TestUiAlpha();
   TestGameChecks();
   TestCost();

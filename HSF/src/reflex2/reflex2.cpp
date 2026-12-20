@@ -265,13 +265,14 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
 }
 
 void BringFrame(reshade::api::command_queue* queue, reshade::api::device* dev, uint64_t back_buffer, uint32_t back_buffer_state, void* native_queue,
-                void* motion, void* depth, const float scale[2], bool depth_inverted, uint32_t index, void* ngx_device, bool frame_generation) {
+                void* motion, void* depth, const float scale[2], bool depth_inverted, uint32_t index, void* ngx_device, bool frame_generation,
+                const uint32_t area[4]) {
     if (!g_hooked || !dev || !back_buffer) return;
     if (g_settings.enabled) {
         g_warp.note_ngx_device(static_cast<ID3D12Device*>(ngx_device));
         const D3D12_RESOURCE_DESC desc = reinterpret_cast<ID3D12Resource*>(back_buffer)->GetDesc();
         flowcam::Frame(reinterpret_cast<ID3D12Device*>(dev->get_native()), static_cast<ID3D12CommandQueue*>(native_queue), static_cast<ID3D12Resource*>(motion),
-                       static_cast<ID3D12Resource*>(depth), scale, depth_inverted, index, uint32_t(desc.Width), desc.Height);
+                       static_cast<ID3D12Resource*>(depth), scale, depth_inverted, index, uint32_t(desc.Width), desc.Height, area);
     }
     g_bring_shown = frame_generation;
     // With frame generation the pictures are warped after ReShade drew its overlay onto the frame: the frame as it is now, for the overlay layer.

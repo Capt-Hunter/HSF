@@ -13,11 +13,12 @@ struct ID3D12Resource;
 
 namespace hsf::reflex2::flowcam {
 
-// Once a real frame, on the present thread, after the effects that made the flow and before the warp. Native objects; `motion` and `depth` (R32_FLOAT) are the
-// same size and readable as shader resources on `queue`, a direct queue. `scale`: DLSS-G's mvecScale for `motion`. `index`: the frame's token index.
+// Once a real frame, on the present thread, after the effects that made the flow and before the warp. Native objects; `motion` and `depth` (R32_FLOAT) are
+// readable as shader resources on `queue`, a direct queue, and may differ in size. `scale`: DLSS-G's mvecScale for `motion`. `index`: the frame's token index.
+// `area`: the part of both in use (x, y, width, height; the game's upscaler), nullptr or zero size for the whole of each.
 // `motion` or `depth` nullptr: no flow this frame; the camera still follows the mouse with the sensitivity measured so far.
 void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* motion, ID3D12Resource* depth, const float scale[2], bool depth_inverted,
-           uint32_t index, uint32_t width, uint32_t height);
+           uint32_t index, uint32_t width, uint32_t height, const uint32_t area[4] = nullptr);
 
 // True while HSF's flow camera runs (a frame in the last half second) and has no sensitivity yet: neither measured nor saved from an earlier session of this
 // game. The warp then pauses: until then it would turn the picture with a guessed sensitivity even in a menu with the game's own cursor (2026-12-20, RE

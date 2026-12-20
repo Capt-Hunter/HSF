@@ -34,7 +34,8 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
 // nullptr: no flow this frame. `ngx_device`: the one Streamline started NGX on. `back_buffer_state`: the back buffer's D3D12_RESOURCE_STATES now and after.
 // `frame_generation`: it is on, so the picture is not warped here but every picture DLSS-G sends out is, in BringPresent.
 void BringFrame(reshade::api::command_queue* queue, reshade::api::device* dev, uint64_t back_buffer, uint32_t back_buffer_state, void* native_queue,
-                void* motion, void* depth, const float scale[2], bool depth_inverted, uint32_t index, void* ngx_device, bool frame_generation);
+                void* motion, void* depth, const float scale[2], bool depth_inverted, uint32_t index, void* ngx_device, bool frame_generation,
+                const uint32_t area[4] = nullptr);  // `area`: the part of motion and depth in use (the game's DLSS), nullptr for the whole of each
 // The same route with frame generation on: each picture DLSS-G sends out, real and generated, on DXGI's swap chain under Streamline (an IDXGISwapChain),
 // right before it goes to the screen, on the thread that presents it (slbring::FollowShownPictures). `queue`: the ID3D12CommandQueue it presents from
 // (nullptr: not known, asked of the swap chain). `generating`: DLSS-G is switched on.

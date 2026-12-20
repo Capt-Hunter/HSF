@@ -3446,14 +3446,16 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
   return true;
 }
 
-// This frame's flow and depth as BringFrame gave them to DLSS-G, for Reflex 2's camera (nullptr: none, such as with the game's DLSS data).
+// This frame's motion and depth as BringFrame gave them to DLSS-G, for Reflex 2's camera: flow, or the game's DLSS data with the part of it in use (nullptr: none).
 ID3D12Resource* g_bring_motion = nullptr;
 ID3D12Resource* g_bring_depth = nullptr;
 float g_bring_scale[2] = {};
 bool g_bring_inverted = false;
+uint32_t g_bring_area[4] = {};  // x, y, width, height; all 0 for flow, whose textures are used whole
 
 void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
   g_bring_motion = g_bring_depth = nullptr;
+  g_bring_area[0] = g_bring_area[1] = g_bring_area[2] = g_bring_area[3] = 0;
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
     g_dlssg_frames = NextFrames(hsf::slbring::GetStats().max_frames);
     SaveIni();
@@ -3508,6 +3510,21 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
   if (use_ngx) {
     ngx_feed.reset = ngx_frame.reset || source_changed;
     send_common(ngx_feed);
+    // Reflex 2's camera measures the mouse from these too: without them it would wait on flow that is not made while the game's DLSS data comes.
+    // Always the game's own depth, at its own size: HSF.fx's copy (which DLSS-G may get instead) is ReShade's depth, often empty when the game renders
+    // below the screen's size. The camera reads the two at the same spot of the picture.
+    g_bring_motion = ngx_feed.motion;
+    g_bring_depth = ngx_frame.depth != nullptr ? ngx_frame.depth : ngx_feed.depth;
+    g_bring_scale[0] = ngx_feed.scale[0];
+    g_bring_scale[1] = ngx_feed.scale[1];
+    g_bring_inverted = ngx_frame.depth != nullptr ? ngx_frame.depth_inverted : ngx_feed.depth_inverted;
+    // The part in use is in render pixels; vectors at the output's size (already dilated) are read whole, the depth by the same share of the picture.
+    if (!ngx_feed.dilated) {
+      g_bring_area[0] = ngx_feed.x;
+      g_bring_area[1] = ngx_feed.y;
+      g_bring_area[2] = ngx_feed.width;
+      g_bring_area[3] = ngx_feed.height;
+    }
     return;
   }
 
@@ -3557,7 +3574,8 @@ void Reflex2BringFrame(effect_runtime* runtime, device* dev, resource target, D3
   command_queue* const queue = runtime->get_command_queue();
   queue->flush_immediate_command_list();
   hsf::reflex2::BringFrame(queue, dev, target.handle, state, reinterpret_cast<void*>(queue->get_native()), g_bring_motion,
-                           g_bring_depth, g_bring_scale, g_bring_inverted, hsf::slbring::FrameIndex(), hsf::slbring::NgxDevice(), fg && following);
+                           g_bring_depth, g_bring_scale, g_bring_inverted, hsf::slbring::FrameIndex(), hsf::slbring::NgxDevice(), fg && following,
+                           g_bring_area);
 }
 
 // In-game route, every frame at present (effect events can be missing, as in Shadows with no effects loaded). The best motion the game gives, in this order:

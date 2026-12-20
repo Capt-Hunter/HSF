@@ -110,7 +110,11 @@ struct ListState {
     uint32_t fread_state = 0;
     // Trace: draws into one screen-sized render target, written as one line.
     uint64_t run_res = 0, run_frame = 0, run_pipeline = 0;
-    uint32_t run_draws = 0, run_full = 0, run_alpha = 0, run_depth = 0, run_unknown = 0;
+    uint32_t run_draws = 0, run_full = 0, run_alpha = 0, run_depth = 0, run_unknown = 0, run_full_alpha = 0;
+    // Alpha-blended draws into render target `alpha_target` in game frame `alpha_frame` since the picture was last drawn (Warp::copy_skip).
+    int alpha_target = -1;
+    uint64_t alpha_frame = 0;
+    uint32_t alpha_count = 0;
     char run_name[96] = "";
     bool trace_dispatches = false;  // this list changed a screen-sized texture: its dispatches are traced
 };
@@ -135,10 +139,10 @@ void trace_line(uint64_t frame, const char* fmt, ...) {
 void flush_run(ListState& s) {
     if (!s.run_res) return;
     if (s.run_draws)
-        trace_line(s.run_frame, "%u draw(s) into %s: %u full-screen opaque, %u alpha-blended, %u depth-tested, %u unknown pipeline (first pipeline %llx)",
-                   s.run_draws, s.run_name, s.run_full, s.run_alpha, s.run_depth, s.run_unknown,
+        trace_line(s.run_frame, "%u draw(s) into %s: %u full-screen opaque, %u alpha-blended (%u of them full-screen), %u depth-tested, %u unknown pipeline (first pipeline %llx)",
+                   s.run_draws, s.run_name, s.run_full, s.run_alpha, s.run_full_alpha, s.run_depth, s.run_unknown,
                    static_cast<unsigned long long>(s.run_pipeline));
-    s.run_draws = s.run_full = s.run_alpha = s.run_depth = s.run_unknown = 0;
+    s.run_draws = s.run_full = s.run_alpha = s.run_depth = s.run_unknown = s.run_full_alpha = 0;
 }
 
 ListState& list_state(command_list* cmd) {
@@ -580,8 +584,10 @@ void on_draw_any(command_list* cmd, bool full_screen) {
             ++s.run_unknown;
         else if (depth_tested)
             ++s.run_depth;
-        else if (blend == kBlendAlpha)
+        else if (blend == kBlendAlpha) {
             ++s.run_alpha;
+            if (full_screen) ++s.run_full_alpha;
+        }
         else if (blend == kBlendOff && full_screen)
             ++s.run_full;
     }
@@ -633,7 +639,16 @@ void on_draw_any(command_list* cmd, bool full_screen) {
         t.scene_frame = frame;
         t.scene_pipeline = s.pipeline;
         t.drawn_full_screen = true;
+        s.alpha_count = 0;
         return;
+    }
+    if (!composite && blend == kBlendAlpha) {
+        if (s.alpha_target != s.target || s.alpha_frame != frame) {
+            s.alpha_target = s.target;
+            s.alpha_frame = frame;
+            s.alpha_count = 0;
+        }
+        ++s.alpha_count;
     }
     // Composites are only copied before compute shaders change them (they may never reach the screen).
     if (composite || s.in_pass || blend != kBlendAlpha || t.captured_frame.load() == frame) return;
@@ -642,6 +657,8 @@ void on_draw_any(command_list* cmd, bool full_screen) {
     const bool picture_ready = t.scene_frame.load() == frame || (!back_buffer && !t.drawn_full_screen.load());
     if (!picture_ready) return;
     if (!back_buffer && t.seen_frame.load() + 240 < frame) return;  // no longer copied to the screen
+    // Let the first alpha-blended draws through when the copy before them never matched (a screen effect over the whole picture).
+    if (int(s.alpha_count) - 1 < g_warp.copy_skip(back_buffer ? HudSource::pattern_backbuffer : HudSource::pattern_final)) return;
     capture(cmd, s.target, D3D12_RESOURCE_STATE_RENDER_TARGET, frame, false);
 }
 

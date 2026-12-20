@@ -44,18 +44,23 @@ const char SAMPLES_SHADER[] = R"(
 Texture2D<float4> Motion : register(t0);
 Texture2D<float> Depth : register(t1);
 RWByteAddressBuffer Grid : register(u0);
-cbuffer Constants : register(b0) { int2 Size; int2 Cells; };
+// The motion and the depth each from their own part (x, y, width, height): the same spot of the picture when their sizes differ (vectors at the output's size
+// and depth at the render size, or a padded texture with only part of it in use).
+// Cells takes a whole 16-byte row: HLSL starts each int4 on a new row, so the root constants carry two unused values after Cells.
+cbuffer Constants : register(b0) { int2 Cells; int2 Unused; int4 MotionArea; int4 DepthArea; };
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
   const int2 cell = int2(id.xy);
   if (any(cell >= Cells)) return;
-  const int2 place = int2((float2(cell) + 0.5) * float2(Size) / float2(Cells));
+  const float2 share = (float2(cell) + 0.5) / float2(Cells);
+  const int2 place = min(MotionArea.xy + int2(share * float2(MotionArea.zw)), MotionArea.xy + MotionArea.zw - 1);
+  const int2 depth_place = min(DepthArea.xy + int2(share * float2(DepthArea.zw)), DepthArea.xy + DepthArea.zw - 1);
   const uint at = (cell.y * Cells.x + cell.x) * 16;
   const float2 motion = Motion.Load(int3(place, 0)).xy;
   Grid.Store(at, asuint(motion.x));
   Grid.Store(at + 4, asuint(motion.y));
-  Grid.Store(at + 8, asuint(Depth.Load(int3(place, 0))));
+  Grid.Store(at + 8, asuint(Depth.Load(int3(depth_place, 0))));
   Grid.Store(at + 12, 0u);
 }
 )";
@@ -462,7 +467,7 @@ bool Samples::Init(ID3D12Device* device, DXGI_FORMAT motion_format, const char*&
   event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
   what = "the camera grid's shader";
-  if (FAILED(hr = MakeRoot(device, 2, 1, 4, root_))) return false;
+  if (FAILED(hr = MakeRoot(device, 2, 1, 12, root_))) return false;
   if (FAILED(hr = MakePipeline(device, SAMPLES_SHADER, sizeof(SAMPLES_SHADER) - 1, "hsf_samples", root_.Get(), pso_))) return false;
 
   what = "the camera grid's buffers";
@@ -488,7 +493,8 @@ bool Samples::Run(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UIN
     if (WaitForSingleObject(event_, 100) != WAIT_OBJECT_0) return false;
   }
   pending_ = false;
-  Record(motion, depth, width, height);
+  const UINT whole[4] = {0, 0, width, height};
+  Record(motion, depth, whole, whole);
   if (fence_->GetCompletedValue() < value_) {
     fence_->SetEventOnCompletion(value_, event_);
     if (WaitForSingleObject(event_, 3) != WAIT_OBJECT_0) return false;
@@ -498,8 +504,13 @@ bool Samples::Run(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UIN
 }
 
 bool Samples::Submit(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height) {
+  const UINT whole[4] = {0, 0, width, height};
+  return Submit(motion, depth, whole, whole);
+}
+
+bool Samples::Submit(ID3D12Resource* motion, ID3D12Resource* depth, const UINT motion_area[4], const UINT depth_area[4]) {
   if (pending_ || fence_->GetCompletedValue() < value_) return false;
-  Record(motion, depth, width, height);
+  Record(motion, depth, motion_area, depth_area);
   pending_ = true;
   return true;
 }
@@ -511,7 +522,7 @@ bool Samples::Take(const float*& grid) {
   return true;
 }
 
-void Samples::Record(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height) {
+void Samples::Record(ID3D12Resource* motion, ID3D12Resource* depth, const UINT motion_area[4], const UINT depth_area[4]) {
   alloc_->Reset();
   list_->Reset(alloc_.Get(), pso_.Get());
   D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap_->GetCPUDescriptorHandleForHeapStart();
@@ -536,8 +547,9 @@ void Samples::Record(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, 
   list_->SetDescriptorHeaps(1, heaps);
   list_->SetComputeRootSignature(root_.Get());
   list_->SetComputeRootDescriptorTable(0, heap_->GetGPUDescriptorHandleForHeapStart());
-  const UINT constants[4] = {width, height, camera::SAMPLE_WIDTH, camera::SAMPLE_HEIGHT};
-  list_->SetComputeRoot32BitConstants(1, 4, constants, 0);
+  const UINT constants[12] = {camera::SAMPLE_WIDTH, camera::SAMPLE_HEIGHT, 0, 0, motion_area[0], motion_area[1], motion_area[2], motion_area[3],
+                              depth_area[0], depth_area[1], depth_area[2], depth_area[3]};
+  list_->SetComputeRoot32BitConstants(1, 12, constants, 0);
   const D3D12_RESOURCE_BARRIER write = Transition(buffer_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   list_->ResourceBarrier(1, &write);
   list_->Dispatch((camera::SAMPLE_WIDTH + 7) / 8, (camera::SAMPLE_HEIGHT + 7) / 8, 1);

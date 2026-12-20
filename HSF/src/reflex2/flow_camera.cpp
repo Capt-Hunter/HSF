@@ -12,6 +12,7 @@
 #include "camera.h"
 #include "common.h"
 #include "feed.h"
+#include "flow_fit.h"
 #include "settings.h"
 #include "warp.h"
 
@@ -46,8 +47,14 @@ constexpr int kDelayNone = -kDelayLeastMs / kDelayStepMs;  // the candidate with
 constexpr float kDelayBetter = 0.9f;           // a delay is used when it explains the turns this much better than none (the rest of the error, squared)
 constexpr float kFitGood = 0.3f;               // at most this share of the side turns unexplained for the fit to set the sensitivity
 constexpr float kFitGoodPitch = 0.35f;
+constexpr float kFitTrim = 0.2f;                // the share of the clear turns the fit explains worst left out (flow_fit.h)
 constexpr int kFitTurnsSide = 8, kFitTurnsUp = 6;  // turns with a clear mouse step that way, for a fit to say anything about it
 constexpr double kSaveEveryMs = 10000.0;
+// A measurement is saved for the next session only once a later good fit, with at least this many newer turns, agrees with it this closely. BLACKTAIL
+// (2026-12-20): the first fit, from 32 turns, said 0.004 degrees per count with 27% unexplained, every later fit explained the turns far worse, and the next
+// session measured 0.17. Saved at once, the wrong value came back at every start until measured again.
+constexpr int kConfirmNewTurns = 48;
+constexpr float kConfirmShare = 0.15f;
 // The right stick (2026-12-20): a turn follows how long and how far it was held (camera::stick_at, 1000 units for a full push held a millisecond), through the
 // game's response curve and the ramp with which it speeds the turn up after a push. Village ramps up: fitted with no ramp and sharing the mouse's delay, the
 // fit took the longest delay, which spoiled the mouse, and the warp jumped ahead at the start of each push. So the stick has a fit of its own: its own turns
@@ -105,11 +112,22 @@ struct State {
     struct Pair { float yaw, pitch; int32_t mx[kDelays], my[kDelays]; };
     Pair pairs[kPairs] = {};
     int pair_count = 0, pair_next = 0, pairs_new = 0;
+    int64_t turns_seen = 0;           // mouse turns kept this session, all told
+    float candidate_yaw = 0.0f;       // the good fit waiting for a later one to agree before it is saved
+    int64_t candidate_turns = 0;      // turns_seen when it was made
+    bool confirmed = false;           // a later good fit agreed: this session's fits are saved
     int64_t delay = 0;        // qpc ticks: the camera of a frame is the mouse this long before its input marker
     int delay_ms = 0;
     float delay_error = 0.0f, none_error = 0.0f;  // the rest of the error with that delay and with none, as a share of the turns (squared)
     int64_t mixed = 0;  // turns with both inputs moving: neither fit takes them
     int published = 0, no_marker = 0, grids = 0, used = 0;
+    // Why grids were not read, since the last log line: no motion or depth this frame, the last grid still on the GPU, no Reflex input marker for its frame
+    // or the one before, too few points with depth in the middle of the picture.
+    int no_input = 0, busy = 0, no_ref = 0, flat = 0;
+    uint32_t last_depth = 0, last_middle = 0, last_far = 0;  // the last grid with too few points: points with depth, in the middle, far ones there
+    float depth_low = 0.0f, depth_high = 0.0f;               // ... and the depth values its points had
+    float motion_most[2] = {};                               // ... and its biggest motion, across and up, as read (before any scale)
+    bool logged_areas = false;
 };
 State g;
 
@@ -118,6 +136,9 @@ float fy_of() { return 1.0f / std::tan(0.5f * kAssumedVfov); }
 
 // How far the middle of the picture moved between the grid's frame and the one before it, as a turn: degrees to the right and up. The far half of the middle
 // only, where the camera's own movement shows least. False when the middle has too few points with depth.
+// What the last middle_turn found, for the log when it found too little.
+struct Why { uint32_t points = 0, middle = 0, far_points = 0; } g_why;
+
 bool middle_turn(const float* grid, const float scale[2], bool inverted, float aspect, float& yaw, float& pitch) {
     static ::hsf::camera::Sample all[::hsf::camera::SAMPLES];
     const uint32_t n = ::hsf::camera::MakeSamples(grid, scale, all);
@@ -125,6 +146,9 @@ bool middle_turn(const float* grid, const float scale[2], bool inverted, float a
     uint32_t m = 0;
     for (uint32_t i = 0; i < n; ++i)
         if (std::fabs(all[i].x) < 0.4f && std::fabs(all[i].y) < 0.4f) mid[m++] = all[i];
+    g_why.points = n;
+    g_why.middle = m;
+    g_why.far_points = 0;
     if (m < 40) return false;
     static float depths[::hsf::camera::SAMPLES];
     for (uint32_t i = 0; i < m; ++i) depths[i] = mid[i].depth;
@@ -139,6 +163,7 @@ bool middle_turn(const float* grid, const float scale[2], bool inverted, float a
         dy[k] = mid[i].to_y - mid[i].y;
         ++k;
     }
+    g_why.far_points = k;
     if (k < 20) return false;
     std::nth_element(dx, dx + k / 2, dx + k);
     std::nth_element(dy, dy + k / 2, dy + k);
@@ -219,38 +244,19 @@ void save_if_changed() {
 void fit() {
     if (g.pair_count < kPairsToFit || g.pairs_new < kRefitEvery) return;
     g.pairs_new = 0;
-    struct Axis {
-        double ym = 0, mm = 0, yy = 0, sens = 0, rest = 0;
-        float error = 1.0f;
-        int clear = 0;
-        void solve() {
-            if (mm <= 0 || yy <= 0) return;
-            sens = ym / mm;
-            rest = std::max(0.0, yy - sens * ym);  // the sum of (turn - sens * step)^2 at the best sens
-            error = float(rest / yy);
-        }
-    };
-    Axis side[kDelays], up[kDelays];
+    using flowfit::AxisFit;
+    AxisFit side[kDelays], up[kDelays];
     float combined[kDelays];
     int best = kDelayNone;
+    float yaws[kPairs], pitches[kPairs];
+    int32_t mx[kPairs], my[kPairs];
+    for (int i = 0; i < g.pair_count; ++i) yaws[i] = g.pairs[i].yaw, pitches[i] = g.pairs[i].pitch;
     for (int j = 0; j < kDelays; ++j) {
-        Axis& s = side[j];
-        Axis& u = up[j];
-        for (int i = 0; i < g.pair_count; ++i) {
-            const State::Pair& p = g.pairs[i];
-            s.ym += double(p.yaw) * p.mx[j];
-            s.mm += double(p.mx[j]) * p.mx[j];
-            s.yy += double(p.yaw) * p.yaw;
-            s.clear += std::abs(p.mx[j]) >= kMinCounts;
-            u.ym += double(p.pitch) * p.my[j];
-            u.mm += double(p.my[j]) * p.my[j];
-            u.yy += double(p.pitch) * p.pitch;
-            u.clear += std::abs(p.my[j]) >= kMinCounts;
-        }
-        s.solve();
-        u.solve();
+        for (int i = 0; i < g.pair_count; ++i) mx[i] = g.pairs[i].mx[j], my[i] = g.pairs[i].my[j];
+        const AxisFit& s = side[j] = flowfit::Fit(yaws, mx, g.pair_count, kMinCounts, kFitTrim);
+        const AxisFit& u = up[j] = flowfit::Fit(pitches, my, g.pair_count, kMinCounts, kFitTrim);
         const double all = s.yy + u.yy;
-        combined[j] = all > 0 ? float((s.mm > 0 ? s.rest : s.yy) / all + (u.mm > 0 ? u.rest : u.yy) / all) : 1.0f;
+        combined[j] = all > 0 ? float((s.rest + u.rest) / all) : 1.0f;
         if (combined[j] < combined[best]) best = j;
     }
     const float none = combined[kDelayNone];
@@ -279,6 +285,25 @@ void fit() {
     g.mouse_ok = true;
     g.loaded = false;
     g_trusted = true;
+    if (!g.confirmed) {
+        // Used at once, saved only once a later good fit on newer turns agrees.
+        if (g.candidate_yaw == 0.0f) {
+            g.candidate_yaw = g.sens_yaw;
+            g.candidate_turns = g.turns_seen;
+            logf(Log::info, "camera from HSF's flow: %.5f degrees per mouse count is used now, and saved for the next time once a later measurement agrees", g.sens_yaw);
+            return;
+        }
+        if (g.turns_seen - g.candidate_turns < kConfirmNewTurns) return;
+        if (std::fabs(g.sens_yaw - g.candidate_yaw) > kConfirmShare * std::fabs(g.candidate_yaw)) {
+            logf(Log::info, "camera from HSF's flow: a later measurement, %.5f degrees per mouse count, does not agree with %.5f, so neither is saved yet", g.sens_yaw,
+                 g.candidate_yaw);
+            g.candidate_yaw = g.sens_yaw;
+            g.candidate_turns = g.turns_seen;
+            return;
+        }
+        g.confirmed = true;
+        logf(Log::info, "camera from HSF's flow: %.5f degrees per mouse count agrees with the earlier %.5f, saved for the next time", g.sens_yaw, g.candidate_yaw);
+    }
     save_if_changed();
 }
 
@@ -346,10 +371,27 @@ void judge_grid(const float* grid, uint32_t width, uint32_t height) {
     ++g.grids;
     const uint32_t k = g.submitted_index;
     int64_t x1, y1, q1, x0, y0, q0;
-    if (!k || !hooks::frame_ref(k, x1, y1, q1) || !hooks::frame_ref(k - 1, x0, y0, q0)) return;
+    if (!k || !hooks::frame_ref(k, x1, y1, q1) || !hooks::frame_ref(k - 1, x0, y0, q0)) {
+        ++g.no_ref;
+        return;
+    }
     const float aspect = height ? float(width) / float(height) : 16.0f / 9.0f;
     float yaw, pitch;
-    if (!middle_turn(grid, g.submitted_scale, g.submitted_inverted, aspect, yaw, pitch)) return;
+    if (!middle_turn(grid, g.submitted_scale, g.submitted_inverted, aspect, yaw, pitch)) {
+        ++g.flat;
+        g.last_depth = g_why.points;
+        g.last_middle = g_why.middle;
+        g.last_far = g_why.far_points;
+        // The raw depth of the grid's points, sky and all: all 0 or all 1 means an empty depth texture.
+        float lo = 1e30f, hi = -1e30f;
+        for (uint32_t i = 0; i < ::hsf::camera::SAMPLES; ++i) lo = std::min(lo, grid[4 * i + 2]), hi = std::max(hi, grid[4 * i + 2]);
+        g.depth_low = lo;
+        g.depth_high = hi;
+        g.motion_most[0] = g.motion_most[1] = 0.0f;
+        for (uint32_t i = 0; i < ::hsf::camera::SAMPLES; ++i)
+            g.motion_most[0] = std::max(g.motion_most[0], std::fabs(grid[4 * i])), g.motion_most[1] = std::max(g.motion_most[1], std::fabs(grid[4 * i + 1]));
+        return;
+    }
     ++g.used;
     // The mouse step between the two markers at each candidate delay.
     static State::Pair p;
@@ -407,6 +449,7 @@ void judge_grid(const float* grid, uint32_t width, uint32_t height) {
             g.pair_next = (g.pair_next + 1) % kPairs;
             g.pair_count = std::min(g.pair_count + 1, kPairs);
             ++g.pairs_new;
+            ++g.turns_seen;
             fit();
         } else {
             g.stick_pairs[g.stick_next] = sp;
@@ -511,7 +554,7 @@ void publish(uint32_t index, bool inverted, uint32_t width, uint32_t height) {
 bool Learning() { return !g_trusted.load() && g_frame_qpc.load() && ms_since(g_frame_qpc.load()) < 500.0; }
 
 void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* motion, ID3D12Resource* depth, const float scale[2], bool depth_inverted,
-           uint32_t index, uint32_t width, uint32_t height) {
+           uint32_t index, uint32_t width, uint32_t height, const uint32_t area[4]) {
     g_frame_qpc = qpc_now();
     load_saved();
     // Last frame's grid first: it is for an earlier frame and only teaches the sensitivity and whether the picture follows the mouse.
@@ -520,9 +563,32 @@ void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* moti
 
     publish(index, depth_inverted, width, height);
 
+    if (!motion || !depth) ++g.no_input;
     if (motion && depth && device && queue && !g.samples_failed) {
         const D3D12_RESOURCE_DESC md = motion->GetDesc(), dd = depth->GetDesc();
-        if (md.Width == dd.Width && md.Height == dd.Height) {
+        // Each texture read over its own part: the part in use where it fits inside the texture (padded textures, dynamic resolution), else the whole of it.
+        // Motion and depth of different sizes (the game's DLSS vectors at the output's size and its depth at the render size, LaunchPad's flow with the
+        // game's smaller depth) are then read at the same spot of the picture.
+        const bool has_area = area && area[2] && area[3];
+        const auto pick = [&](const D3D12_RESOURCE_DESC& d, UINT out[4]) {
+            if (has_area && area[0] + area[2] <= d.Width && area[1] + area[3] <= d.Height) {
+                for (int i = 0; i < 4; ++i) out[i] = area[i];
+            } else {
+                out[0] = out[1] = 0;
+                out[2] = UINT(d.Width);
+                out[3] = d.Height;
+            }
+        };
+        UINT motion_area[4], depth_area[4];
+        pick(md, motion_area);
+        pick(dd, depth_area);
+        if (!g.logged_areas) {
+            g.logged_areas = true;
+            logf(Log::info, "camera from HSF's flow: motion %llux%u (read at %u,%u %ux%u), depth %llux%u (read at %u,%u %ux%u)%s", (unsigned long long)md.Width, md.Height,
+                 motion_area[0], motion_area[1], motion_area[2], motion_area[3], (unsigned long long)dd.Width, dd.Height, depth_area[0], depth_area[1], depth_area[2],
+                 depth_area[3], md.Width == dd.Width && md.Height == dd.Height ? "" : ": sizes differ, the depth is read at the same spot of the picture");
+        }
+        {
             if (!g.samples_ok || device != g.device || queue != g.queue || md.Format != g.motion_format) {
                 g.samples = std::make_unique<frame_checks::Samples>();
                 g.device = device;
@@ -536,11 +602,13 @@ void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* moti
                     logf(Log::error, "camera from HSF's flow: %s failed (0x%08X)", what ? what : "the grid", unsigned(hr));
                 }
             }
-            if (g.samples_ok && g.samples->Submit(motion, depth, UINT(md.Width), md.Height)) {
+            if (g.samples_ok && g.samples->Submit(motion, depth, motion_area, depth_area)) {
                 g.submitted_index = index;
                 g.submitted_scale[0] = scale[0];
                 g.submitted_scale[1] = scale[1];
                 g.submitted_inverted = depth_inverted;
+            } else if (g.samples_ok) {
+                ++g.busy;
             }
         }
     }
@@ -557,7 +625,15 @@ void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* moti
              g.stick_count, g.stick_side, g.stick_up, 100.0f * g.stick_error_side, 100.0f * g.stick_error_up, (long long)g.mixed, g.stick_yaw, g.stick_pitch,
              g.model / camera::kStickRamps + 1, camera::kStickRampMs[g.model % camera::kStickRamps], g.stick_delay_ms,
              !g.stick_ok ? " (not measured yet)" : g.stick_loaded ? " (saved)" : "");
+        logf(Log::info, "camera from HSF's flow, grids: %d frames without motion or depth, %d with the last grid still on the GPU, %d without a Reflex input marker "
+             "for the frame or the one before (%llu markers from outside Streamline left out), %d with too few points in the middle",
+             g.no_input, g.busy, g.no_ref, (unsigned long long)hooks::g_info.foreign_input_markers.load(), g.flat);
+        if (g.flat)
+            logf(Log::info, "camera from HSF's flow, the last grid with too few points: %u of %u points with depth between its ends, %u in the middle (40 needed), %u far ones "
+                 "there (20 needed); depth %.6f to %.6f; biggest motion %.6f across, %.6f up", g.last_depth, ::hsf::camera::SAMPLES, g.last_middle, g.last_far, g.depth_low, g.depth_high,
+                 g.motion_most[0], g.motion_most[1]);
         g.published = g.used = g.grids = 0;
+        g.no_input = g.busy = g.no_ref = g.flat = 0;
     }
 }
 

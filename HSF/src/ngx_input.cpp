@@ -124,15 +124,13 @@ DXGI_FORMAT TypedMotion(DXGI_FORMAT format) {
   }
 }
 
-// Depth whose first plane can be copied straight to R32_FLOAT.
+// Depth that can be copied straight to R32_FLOAT. Depth with stencil (D32_FLOAT_S8X24 and its family) is not here: a copy of its first plane into
+// R32_FLOAT came out all 0 in BLACKTAIL, so it goes through the conversion shader, which reads its depth plane as R32_FLOAT_X8X24.
 bool DepthCopies(DXGI_FORMAT format) {
   switch (format) {
     case DXGI_FORMAT_D32_FLOAT:
     case DXGI_FORMAT_R32_FLOAT:
     case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
       return true;
     default:
       return false;
@@ -147,6 +145,9 @@ bool DepthConverts(DXGI_FORMAT format) {
     case DXGI_FORMAT_R24G8_TYPELESS:
     case DXGI_FORMAT_D16_UNORM:
     case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
       return true;
     default:
       return false;

@@ -144,6 +144,7 @@ public:
     bool capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame,
                           uint64_t layer = 0);
     bool given_up(HudSource source) const;  // its copies did not match what the game shows
+    int copy_skip(HudSource source) const;  // alpha-blended draws of the frame to let through before the copy (warp.cpp, g_copy_skip)
     void invalidate_capture(HudSource source, uint64_t game_frame);  // what looked like the HUD was part of the picture
 
     uint64_t present_count() const;

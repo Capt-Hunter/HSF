@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <intrin.h>
 #include <mutex>
 #include <new>
 
@@ -662,8 +663,35 @@ thread_local uint64_t t_shown_frame = 0;
 
 bool frame_started(uint64_t frame) { return g_refs[frame % 64].frame.load(std::memory_order_acquire) == frame; }
 
-void on_marker(uint32_t type, uint64_t frame) {
+// Streamline's markers carry its frame tokens, the numbers every camera and picture here is looked up by. A game that has NVIDIA Reflex of its own while HSF
+// brings Streamline in sends a second set, numbered its own way, into the same NvAPI calls; their entries in g_refs push out Streamline's (both rings of 64
+// share the slots). Once Streamline's own markers come, the rest are left out.
+std::atomic<bool> g_sl_markers{false};
+
+bool from_streamline(void* return_address) {
+    static thread_local HMODULE last = nullptr;
+    static thread_local bool last_sl = false;
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(return_address), &module) || !module)
+        return false;
+    if (module == last) return last_sl;
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(module, path, MAX_PATH);
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    last = module;
+    last_sl = _wcsnicmp(name, L"sl.", 3) == 0;
+    return last_sl;
+}
+
+void on_marker(uint32_t type, uint64_t frame, bool streamline) {
     if (!g_settings.enabled) return;
+    if (streamline) {
+        if (!g_sl_markers.exchange(true)) logf(Log::info, "the Reflex markers come from Streamline: markers from anywhere else (the game's own Reflex, another add-on) are left out from now on");
+    } else if (g_sl_markers.load(std::memory_order_relaxed)) {
+        g_info.foreign_input_markers.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     // RTSS sends markers of its own for every picture shown, generated ones too, numbered from "RTSS" in the upper half. Streamline's frame tokens have 32 bits.
     if (frame >> 32) {
         if (type == kPresentStart) ++g_info.foreign_present_markers;
@@ -721,7 +749,7 @@ bool read_marker(const Params* p, uint32_t& version, uint32_t& type, uint64_t& f
 int hk_set_marker(IUnknown* device, NvMarkerParams* params) {
     uint32_t version = 0, type = 0;
     uint64_t frame = 0;
-    if (params && read_marker(params, version, type, frame) && (version >> 16) == 1 && (version & 0xFFFF) >= 24) on_marker(type, frame);
+    if (params && read_marker(params, version, type, frame) && (version >> 16) == 1 && (version & 0xFFFF) >= 24) on_marker(type, frame, from_streamline(_ReturnAddress()));
     return g_marker_orig(device, params);
 }
 

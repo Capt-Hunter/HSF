@@ -615,7 +615,10 @@ Composed ps_compose(V i)
     const uint max_wide = uint(size.x * size.y * 0.02);
     // HUD safety net (flag 16 from the CPU for the last moments, flag 64: this mask's own count): the picture changed softly after the HUD-less
     // copy (DLSS 5 in RenoDX's present mode), so the mask is not the HUD. No cut-out: the HUD moves with the warp, but no halos or flashes.
-    const bool soft = (mask_flags & 16) != 0 || ((mask_flags & 64) != 0 && mask_count[2 + mask_slot] > max_wide);
+    // The net needs a soft change over more than 25% of the screen (warp.cpp kNetShare): a HUD's own see-through panels and glows reach
+    // 3 to 19% (2026-12-20, BLACKTAIL), DLSS 5 in RenoDX about 48% (AC Shadows).
+    const uint max_net = uint(size.x * size.y * 0.25);
+    const bool soft = (mask_flags & 16) != 0 || ((mask_flags & 64) != 0 && mask_count[2 + mask_slot] > max_net);
     [branch] if (soft) {
         Composed plain;
         plain.color = float4(m.rgb, 1.0);

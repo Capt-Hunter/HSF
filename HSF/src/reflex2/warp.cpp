@@ -868,6 +868,11 @@ uint32_t g_copy_rests[kHudSources] = {}, g_copy_mixed[kHudSources] = {};
 // Set once a copy other than the merge one has matched kDropAfter times. While the merge copy has never matched, such a proven copy is used instead
 // (Witcher 3: the merge copy, found later in a run, differed in 96% of the screen and pushed aside the HUD-layer copy that matched).
 std::atomic<bool> g_other_proven{false};
+// The copy before the HUD comes before this many alpha-blended draws of the frame (hud_capture.cpp). A copy that never matches steps one
+// draw later before it rests: the game's first alpha-blended draw can be a screen effect over the whole picture, not the HUD (2026-12-20,
+// BLACKTAIL: the copy before the first one differed in 98% of the screen, steadily and softly, while the frame numbers matched).
+std::atomic<int> g_copy_skip[kHudSources];
+constexpr int kMaxCopySkip = 4;
 constexpr uint32_t kMixedDrop = 3;      // rests in a row, each after a stretch with right and wrong pictures mixed
 constexpr uint32_t kGoodStretch = 300;  // this many right ones since the last rest: the copy is fine, the counts start over
 constexpr uint32_t kDropAfter = 40;
@@ -916,11 +921,27 @@ void judge_copy(HudSource source, bool within, float coverage) {
         g_copy_bad[i] = 0;
     }
     if (source != HudSource::pattern_merge && g_copy_good[i] >= kGoodStretch && g_copy_bad[i] * 4 < g_copy_good[i]) {
+        static int proven_logs = 0;
+        if (g_copy_skip[i].load() > 0 && proven_logs++ < 6)
+            logf(Log::info, "HUD: %s matches when copied after %d alpha-blended draw(s)", hud_source_name(source), g_copy_skip[i].load());
         g_copy_rests[i] = g_copy_mixed[i] = 0;
         g_copy_good[i] = g_copy_bad[i] = 0;
         return;
     }
     if (g_copy_bad[i] < kDropAfter || (source != HudSource::pattern_merge && g_copy_bad[i] <= g_copy_good[i])) return;
+    if ((source == HudSource::pattern_backbuffer || source == HudSource::pattern_final) && g_copy_good[i] == 0) {
+        const int skip = g_copy_skip[i].load();
+        if (skip < kMaxCopySkip) {
+            g_copy_skip[i] = skip + 1;
+            g_copy_bad[i] = 0;
+            static int logs = 0;
+            if (logs++ < 12)
+                logf(Log::info, "HUD: %s differs in %.0f%% of the screen for %u frames: the next copy comes after %d alpha-blended draw(s) instead of %d "
+                     "(the first ones may be a screen effect, not the HUD)", hud_source_name(source), coverage * 100.0f, kDropAfter, skip + 1, skip);
+            return;
+        }
+        g_copy_skip[i] = 0;  // none matched: back to the first draw, and rest
+    }
     if (source != HudSource::pattern_merge) {
         g_copy_mixed[i] = g_copy_good[i] > 0 ? g_copy_mixed[i] + 1 : 0;
         if (g_copy_mixed[i] < kMixedDrop && ++g_copy_rests[i] < kMergeRests) {
@@ -953,7 +974,7 @@ uint64_t g_big_ui_until = 0;        // (frame) Frame Warp pauses: a menu or anot
 uint32_t g_fail_bits = 0;
 int64_t g_brake_until = 0;
 uint64_t g_brakes = 0;
-// HUD safety net: the last 32 FG HUD masks, a bit set for each one with a soft change over more than kWideShare of the screen. 3 or more hold the
+// HUD safety net: the last 32 FG HUD masks, a bit set for each one with a soft change over more than kNetShare of the screen. 3 or more hold the
 // net (no HUD cut-out) for 3 seconds, so the HUD does not switch between held and warped from picture to picture.
 uint32_t g_soft_bits = 0;
 int64_t g_soft_until = 0;
@@ -1024,6 +1045,10 @@ constexpr uint32_t kFgReuse = 2;
 // A HUD-less picture that differs from its frame this softly over more of the screen than this was taken before something
 // changed the colours (DLSS 5 in RenoDX): the see-through HUD is off for that mask (ps_compose, same share).
 constexpr float kWideShare = 0.02f;
+// The HUD safety net needs a soft change over more of the screen than this (ps_compose, same share). A HUD's own see-through panels and glows
+// reach 3 to 19% (2026-12-20, BLACKTAIL: at 2% the net held off the HUD cut-out in nearly every picture, so the HUD moved), DLSS 5 in RenoDX
+// about 48% (AC Shadows).
+constexpr float kNetShare = 0.25f;
 constexpr double kDifferenceLifetimeMs = 250.0;  // never carry a difference mask through a long pause
 // The game may tag a frame a little after its Reflex present marker: the first pictures of a group may still take it.
 constexpr uint32_t kFgLatePlaces = 2;
@@ -3136,7 +3161,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
                     g_fg.wide_max = std::max(g_fg.wide_max, share);
                     ++g_fg.wide_n;
                     if (share > kWideShare) ++g_fg.wide_frames;
-                    g_soft_bits = (g_soft_bits << 1) | (share > kWideShare ? 1u : 0u);
+                    g_soft_bits = (g_soft_bits << 1) | (share > kNetShare ? 1u : 0u);
                     if (std::popcount(g_soft_bits) >= 3) g_soft_until = qpc_now() + qpc_freq() * 3;
                 }
                 if (!s.stats_native && s.stats_source != HudSource::streamline) count_origin(s.stats_source, s.stats_origin, within, g_last_coverage);
@@ -4510,6 +4535,8 @@ bool Warp::given_up(HudSource source) const {
     if (source == HudSource::pattern_merge && !g_merge_was_good.load(std::memory_order_relaxed) && g_other_proven.load(std::memory_order_relaxed)) return true;
     return g_copy_dropped[int(source)].load(std::memory_order_relaxed);
 }
+
+int Warp::copy_skip(HudSource source) const { return g_copy_skip[int(source)].load(std::memory_order_relaxed); }
 
 bool Warp::wants_capture(HudSource source) const {
     if (!g_settings.enabled || !g_settings.hud_enable || !g_dev.ready.load(std::memory_order_relaxed)) return false;
