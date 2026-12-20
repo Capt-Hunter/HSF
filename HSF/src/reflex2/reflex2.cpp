@@ -82,6 +82,8 @@ float ReadFloat(const wchar_t* key, float otherwise) {
 
 }  // namespace
 
+std::wstring dll_folder() { return DllFolder(); }
+
 void logf(Log level, const char* fmt, ...) {
     char text[1024];
     const int prefix = std::snprintf(text, sizeof(text), "Reflex 2: %s", level == Log::error ? "ERROR: " : "");

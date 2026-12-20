@@ -37,6 +37,8 @@ using Microsoft::WRL::ComPtr;
 
 namespace hsf::reflex2 {
 
+std::wstring dll_folder();  // reflex2.cpp: the folder NGX looks in for nvngx_latewarp.dll
+
 Warp g_warp;
 
 const char* hud_source_name(HudSource s) {
@@ -203,7 +205,7 @@ const char* ngx_result_hint(unsigned r) {
         case 0xBAD00005u: return "invalid parameter";
         case 0xBAD00007u: return "NGX not initialised for this device";
         case 0xBAD00008u: return "unsupported input format";
-        case 0xBAD0000Bu: return "unable to initialise the feature";
+        case 0xBAD0000Bu: return "unable to initialise the feature (most often nvngx_latewarp.dll is not next to the game's nvngx_dlss.dll)";
         case 0xBAD0000Cu: return "driver or feature out of date";
         case 0xBAD0000Du: return "out of GPU memory";
         case 0xBAD00011u: return "denied by NGX";
@@ -1740,7 +1742,12 @@ bool ensure_latewarp(ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h, vo
     r = api->create(list, kLatewarpFeature, g_lw.params, &handle);
     if (!NVSDK_NGX_SUCCEED(r) || !handle) {
         std::snprintf(g_lw.status, sizeof(g_lw.status), "creating Frame Warp failed: 0x%08X %s", unsigned(r), ngx_result_hint(unsigned(r)));
-        if (unsigned(r) != g_lw.last_error) logf(Log::error, "%s", g_lw.status);
+        if (unsigned(r) != g_lw.last_error) {
+            logf(Log::error, "%s", g_lw.status);
+            if (unsigned(r) == 0xBAD00004u || unsigned(r) == 0xBAD0000Bu)
+                logf(Log::info, "Frame Warp: NGX looks for nvngx_latewarp.dll in the game's DLSS folder: %ls (a copy anywhere else, HSF_streamline included, is not used); "
+                                "put it there and restart the game", dll_folder().c_str());
+        }
         g_lw.last_error = unsigned(r);
         return false;
     }
