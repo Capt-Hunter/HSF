@@ -84,6 +84,31 @@ float ReadFloat(const wchar_t* key, float otherwise) {
 
 std::wstring dll_folder() { return DllFolder(); }
 
+// nvngx_latewarp.dll from HSF_streamline, copied to where NGX looks (DllFolder), so the player can keep it with HSF's other files. NGX takes the DLL only
+// from the folders the game named when it started NGX (tried in the stand-in game: in HSF_streamline itself NGX answers 0xBAD0000B). A copy already
+// there, the game's own included, is never replaced. Each folder is tried once a run. True when the DLL is there now.
+bool bring_dll() {
+    static std::mutex lock;
+    static std::wstring tried;
+    std::lock_guard<std::mutex> guard(lock);
+    const std::wstring folder = DllFolder();
+    if (Holds(folder, DLL)) return true;
+    if (folder.empty() || _wcsicmp(folder.c_str(), tried.c_str()) == 0) return false;
+    tried = folder;
+    std::wstring home = g_ini;
+    const size_t slash = home.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return false;
+    home = home.substr(0, slash) + L"\\HSF_streamline";
+    if (!Holds(home, DLL)) return false;
+    const std::wstring from = home + L"\\" + DLL, to = folder + L"\\" + DLL;
+    if (CopyFileW(from.c_str(), to.c_str(), TRUE)) {
+        logf(Log::info, "nvngx_latewarp.dll copied from HSF_streamline to where NGX looks for it: %ls", folder.c_str());
+        return true;
+    }
+    logf(Log::error, "nvngx_latewarp.dll could not be copied from HSF_streamline to %ls (error %lu); put it there by hand", folder.c_str(), GetLastError());
+    return false;
+}
+
 void logf(Log level, const char* fmt, ...) {
     char text[1024];
     const int prefix = std::snprintf(text, sizeof(text), "Reflex 2: %s", level == Log::error ? "ERROR: " : "");
@@ -368,7 +393,7 @@ Status Snapshot() {
     if (ms_since(looked) > 2000.0) {
         looked = qpc_now();
         folder = DllFolder();
-        found = GetModuleHandleW(DLL) != nullptr || Holds(folder, DLL);
+        found = GetModuleHandleW(DLL) != nullptr || Holds(folder, DLL) || bring_dll();
     }
     wcsncpy_s(s.folder, folder.c_str(), _TRUNCATE);
     if (!found) {

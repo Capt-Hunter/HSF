@@ -78,6 +78,8 @@ void FollowShownPictures(ShownPictureFn call);
 ID3D12Device* NgxDevice();
 // A line in this file's log, for ngx_input.cpp.
 void LogLine(const char* text);
+// What slInit answered when HSF's own Streamline failed to start in this process (an sl::Result above 0), 0 while it has not.
+int InitFailed();
 // Stops catching swap chains. Streamline itself stays, as a swap chain made through it may be in use. A process that is exiting has nothing to put back.
 void Stop(bool process_exiting);
 // The process is exiting and its threads still run: called from the add-on's exit hook, before Windows unloads any DLL. If HSF started Streamline in this

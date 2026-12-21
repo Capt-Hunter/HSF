@@ -2,3 +2,7 @@
 #pragma once
 
 #define HSF_VERSION "@PROJECT_VERSION@@HSF_VERSION_LABEL@"
+// The same version as numbers, for the file details (file_info.rci).
+#define HSF_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define HSF_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define HSF_VERSION_PATCH @PROJECT_VERSION_PATCH@

@@ -38,6 +38,7 @@ using Microsoft::WRL::ComPtr;
 namespace hsf::reflex2 {
 
 std::wstring dll_folder();  // reflex2.cpp: the folder NGX looks in for nvngx_latewarp.dll
+bool bring_dll();           // reflex2.cpp: copies it there from HSF_streamline when it is missing
 
 Warp g_warp;
 
@@ -1769,9 +1770,12 @@ bool ensure_latewarp(ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h, vo
         std::snprintf(g_lw.status, sizeof(g_lw.status), "creating Frame Warp failed: 0x%08X %s", unsigned(r), ngx_result_hint(unsigned(r)));
         if (unsigned(r) != g_lw.last_error) {
             logf(Log::error, "%s", g_lw.status);
-            if (unsigned(r) == 0xBAD00004u || unsigned(r) == 0xBAD0000Bu)
-                logf(Log::info, "Frame Warp: NGX looks for nvngx_latewarp.dll in the game's DLSS folder: %ls (a copy anywhere else, HSF_streamline included, is not used); "
-                                "put it there and restart the game", dll_folder().c_str());
+            if (unsigned(r) == 0xBAD00004u || unsigned(r) == 0xBAD0000Bu) {
+                const bool copied = bring_dll();
+                logf(Log::info, "Frame Warp: NGX looks for nvngx_latewarp.dll in the game's DLSS folder: %ls (%s)", dll_folder().c_str(),
+                     copied ? "it is there now; HSF tries again, and if NGX still says no, restart the game"
+                            : "HSF copies it there from HSF_streamline when it is in HSF_streamline; otherwise put it there and restart the game");
+            }
         }
         g_lw.last_error = unsigned(r);
         return false;

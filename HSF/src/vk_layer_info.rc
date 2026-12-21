@@ -1,0 +1,5 @@
+// hsf_vk_layer64.dll: file details (file_info.rci).
+#define HSF_FILE_NAME "hsf_vk_layer64.dll"
+#define HSF_FILE_DESCRIPTION "HSF Vulkan layer"
+#define HSF_FILE_TYPE VFT_DLL
+#include "file_info.rci"

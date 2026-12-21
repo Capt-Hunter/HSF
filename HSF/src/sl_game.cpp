@@ -2152,6 +2152,11 @@ bool AnyCopyStarted() {
   return false;
 }
 
+bool AnyCopyLoaded() {
+  HMODULE copies[1];
+  return GameCopies(copies, 1) != 0;
+}
+
 void PickInterposer(void* module) {
   Lock lock;
   g_picked = static_cast<HMODULE>(module);

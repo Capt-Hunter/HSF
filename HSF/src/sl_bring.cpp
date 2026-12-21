@@ -82,6 +82,7 @@ std::atomic<bool> g_tried{false};
 std::atomic<bool> g_up{false};
 std::atomic<bool> g_sl_started{false};  // slInit worked in this process, here or in an earlier load of HSF
 std::atomic<bool> g_shut{false};        // shut down for the exit: nothing more goes to Streamline
+std::atomic<int> g_init_failed{0};      // what slInit answered when it failed in this process (InitFailed), 0 while it has not
 std::atomic<ID3D12Device*> g_device{nullptr};
 ID3D12Device* g_device_set = nullptr;  // the one Streamline was told about
 SRWLOCK g_create_lock = SRWLOCK_INIT;
@@ -245,6 +246,24 @@ std::wstring FindGameDlssFolder() {
   return best.wstring();
 }
 
+// slInit behind HSF's own guard. Streamline catches most crashes inside itself and answers eErrorExceptionHandler; one it lets through stops here, not in the game.
+sl::Result GuardedInit(PFun_slInit* init, const sl::Preferences& pref) {
+  __try {
+    return init(pref, sl::kSDKVersion);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return sl::Result::eErrorExceptionHandler;
+  }
+}
+
+// slShutdown on a copy whose slInit failed half-way, guarded the same way.
+sl::Result GuardedShutdown() {
+  __try {
+    return g_sl_shutdown();
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return sl::Result::eErrorExceptionHandler;
+  }
+}
+
 bool StartStreamline() {
   const std::wstring dll = g_folder + L"\\sl.interposer.dll";
   g_interposer = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -303,9 +322,15 @@ bool StartStreamline() {
     return true;
   }
   if (done_length != 0) Line("Streamline mark from another process or an earlier copy of the interposer (%ls, now %ls): starting it here", done, mark);
-  const sl::Result result = init(pref, sl::kSDKVersion);
+  const sl::Result result = GuardedInit(init, pref);
   Line("slInit: %d, from %ls", static_cast<int>(result), dll.c_str());
-  if (result != sl::Result::eOk) return false;
+  if (result != sl::Result::eOk) {
+    // Cyberpunk 2077 (2026-12-20), next to the game's own Streamline: slInit crashed half-way inside itself (24, eErrorExceptionHandler), and the game closed
+    // two seconds later on every launch. What it did start is shut down again, and the add-on takes the route back (InitFailed).
+    g_init_failed = static_cast<int>(result);
+    if (g_sl_shutdown != nullptr) Line("slShutdown after the failed slInit: %d", static_cast<int>(GuardedShutdown()));
+    return false;
+  }
   SetEnvironmentVariableW(L"HSF_SL_BRING_UP", mark);
   g_sl_started = true;
   return true;
@@ -1694,6 +1719,8 @@ void Poll() {
 }
 
 void LogLine(const char* text) { Line("%s", text); }
+
+int InitFailed() { return g_init_failed.load(); }
 
 uint32_t FrameIndex() { return g_frame_index; }
 

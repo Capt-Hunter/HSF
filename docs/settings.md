@@ -66,7 +66,7 @@ Older files may still have `Presenter`, `Generated` and `Pacing`. They belonged 
 | `FpsCap` | `0` | 0 none, 30 to 1000 (1 to 29 read as 30) | Live | All | A cap on frames **shown** (real plus generated). With DLSS-G it is Reflex's frame limit, sent as 1000000/cap. Without DLSS-G, HSF's own limiter holds the game thread after its Present. |
 | `ReflexSleep` | `1` | 0, 1 | Live | D3D11, DX9, D3D12-B | The menu's REFLEX OFF/ON. 0 sends Reflex markers but never sleeps the game thread. |
 | `ReflexBoost` | `0` | 0, 1 | Live | All | Reflex low latency plus boost (keeps GPU clocks up). On D3D12-G HSF sends the game's Reflex options again with its cap and boost. |
-| `Reflex2` | `0` | 0, 1 | Live | D3D12-G | The menu's REFLEX 2: NVIDIA's Frame Warp on every picture shown. Needs the player's own `nvngx_latewarp.dll` in the folder of the game's Streamline. |
+| `Reflex2` | `0` | 0, 1 | Live | D3D12-G | The menu's REFLEX 2: NVIDIA's Frame Warp on every picture shown. Needs the player's own `nvngx_latewarp.dll`, in `HSF_streamline` (HSF copies it next to the game's DLSS) or in the folder of the game's Streamline. |
 | `Reflex2Key` | `0` | key code, 0 none | Live | D3D12-G | Turns REFLEX 2 on and off in game. |
 | `Reflex2MouseYaw`, `Reflex2MousePitch`, `Reflex2MouseInvert` | not set | written by HSF | Start | D3D12-G | How far the game's camera turns per mouse count, measured while playing and kept for the next start. |
 | `FollowVSync` | `1` | 0, 1 | Live | D3D11, DX9, Vulkan | DLSS-G's frames wait for the screen while the game's own V-Sync is on, so nothing tears. 0: they never wait, as before. |

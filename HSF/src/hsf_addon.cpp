@@ -3239,6 +3239,44 @@ void NoteStreamlineWithoutDlssg() {
 }
 #endif
 
+#ifdef HSF_SL_GAME
+// HSF's own Streamline did not start (slInit failed) in a game that runs its own: with SlBringIn=2, HSF's own value, the next launch goes back to the game's
+// Streamline (InGameDlssg=2), so the game is not left failing the same way on every launch. Cyberpunk 2077 (2026-12-20): slInit answered 24 (a crash
+// inside Streamline) next to the game's own Streamline, and the game closed two seconds later, every launch. SlBringIn=1 or 0, set by hand, stays.
+// SlOwnFailed keeps the answer for the menu (DrawUseOwnStreamline).
+bool g_bring_failed = false;  // this run: HSF's Streamline failed and the route went back to the game's
+void LeaveFailedBringIn() {
+  static bool s_done = false;
+  const int failed = hsf::slbring::InitFailed();
+  if (s_done || failed == 0) return;
+  s_done = true;
+  char text[320];
+  if (ReadRoute(L"SlBringIn") != Route::by_hsf) {
+    std::snprintf(text, sizeof(text), "route: HSF's own Streamline did not start (slInit %d); SlBringIn is set by hand in HSF.ini, so it stays", failed);
+    Log(text);
+    return;
+  }
+  // Loaded, not started: this runs while the game's own Streamline may still be making the device, and asking it then would call back into it.
+  if (!hsf::slgame::AnyCopyLoaded()) {
+    std::snprintf(text, sizeof(text), "route: HSF's own Streamline did not start (slInit %d), and the game has no Streamline of its own to go back to", failed);
+    Log(text);
+    return;
+  }
+  WriteRoute(L"SlBringIn", Route::unset);
+  WriteRoute(L"InGameDlssg", Route::by_hsf);
+  WritePrivateProfileStringW(L"HSF", L"SlUseOwn", nullptr, g_ini_path);
+  wchar_t value[16];
+  swprintf_s(value, L"%d", failed);
+  WritePrivateProfileStringW(L"HSF", L"SlOwnFailed", value, g_ini_path);
+  g_bring_failed = true;
+  std::snprintf(text, sizeof(text),
+                "route: HSF's own Streamline did not start next to the game's own (slInit %d), so the game's own Streamline is used again from the next launch "
+                "(InGameDlssg=2 written, SlBringIn removed)", failed);
+  Log(text);
+  Note("D3D12: HSF'S STREAMLINE FAILED HERE. BACK TO THE GAME'S OWN: RESTART THE GAME");
+}
+#endif
+
 // A D3D11 run in a game where HSF set up a D3D12 route (FF7R runs both, -dx11 picks D3D11): the D3D11 route needs neither, so it goes back off. SlBringIn=2 and
 // InGameDlssg=2 are HSF's own; InGameDlssg=1 is cleared too, as builds before 0.9.6 wrote 1 for the auto route and a D3D11 run never uses it.
 void LeaveAutoD3d12Route() {
@@ -5711,7 +5749,10 @@ void OnInitDevice([[maybe_unused]] device* dev) {
     if (const char* line = hsf::dxgiguard::Install(reshade::internal::get_reshade_module_handle())) Log(line);
   }
 #ifdef HSF_SL_GAME
-  if (g_sl_bring && dev->get_api() == device_api::d3d12) hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
+  if (g_sl_bring && dev->get_api() == device_api::d3d12) {
+    hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
+    LeaveFailedBringIn();
+  }
 #endif
 }
 
@@ -7972,6 +8013,10 @@ void SetForceBorderless(bool on) {
          : "window: back to the game's own windowed mode, from the menu (ForceBorderless=0)");
 }
 
+// SHOW EVERY SWITCH under CRASH PROTECTION (Hunter, 2026-12-21): every row of ADVANCED and CRASH PROTECTION, also the ones this game does not use, each
+// marked NOT USED IN THIS GAME. Closed again with the same button; not saved, so the menu stays short by default.
+bool g_show_all_switches = false;
+
 // Crash protection: every rule that switches something off by itself after a crash, in one list, and only the rows that apply to this game.
 // The SAFE TRY switch and its steps (safe_try.h), then the DX9 9Ex rule (Dx9ExCrash) and the borderless rule (BorderlessCrash), which keep their own
 // HSF.ini keys. Each row is an ON / OFF switch; a crash turns it OFF by itself (the row says so), and the player can turn it off or back on.
@@ -8019,10 +8064,9 @@ void DrawSafeTry() {
   };
   int hidden = 0;
   for (int i = 0; i < count; ++i) {
-    if (s_state[i] == hsf::safetry::ON && !applies(steps[i].path)) {
-      ++hidden;
-      continue;
-    }
+    const bool unused = !applies(steps[i].path);
+    if (unused) ++hidden;
+    if (s_state[i] == hsf::safetry::ON && unused && !g_show_all_switches) continue;
     if (ui::SettingLabel(steps[i].label)) ImGui::SetTooltip("%s", steps[i].tip);
     char id[48];
     std::snprintf(id, sizeof(id), "##safe%d", i);
@@ -8034,12 +8078,15 @@ void DrawSafeTry() {
     }
     if (s_state[i] == hsf::safetry::OFF_AFTER_CRASH) ui::RightNote("> OFF AFTER A CRASH", c::AMBER);
     else if (s_state[i] == hsf::safetry::OFF_BY_PLAYER) ui::RightNote("> OFF BY YOU", c::FAINT);
+    else if (unused) ui::RightNote("> NOT USED IN THIS GAME", c::FAINT);
   }
 
   // DX9 9EX: whether the next launch asks for a Direct3D 9Ex device (GPU copies) or plain D3D9 (CPU copies). A game that makes its own 9Ex device has no row:
   // HSF does not choose there. The rule itself is at device creation: a 9Ex launch that dies before its first frame, or a fault on 9Ex where something the game
   // asked for was not made, sets Dx9ExCrash; a plain launch that dies early too clears it again (9Ex was not the cause).
-  if (g_native9 != nullptr && !(g_dx9_device_ex && !g_dx9_ex_asked)) {
+  const bool dx9_row = g_native9 != nullptr && !(g_dx9_device_ex && !g_dx9_ex_asked);
+  if (!dx9_row) ++hidden;
+  if (dx9_row || g_show_all_switches) {
     static const char* const DX9_TIP =
         "DirectX 9 games only.\n\n"
         "ON: HSF asks for a Direct3D 9Ex device, so frames reach DLSS-G on the GPU,\n"
@@ -8060,10 +8107,13 @@ void DrawSafeTry() {
     }
     if (crashed) ui::RightNote("> OFF AFTER A CRASH", c::AMBER);
     else if (!g_dx9_ex) ui::RightNote("> OFF BY YOU", c::FAINT);
+    else if (!dx9_row) ui::RightNote("> NOT USED IN THIS GAME", c::FAINT);
   }
 
   // BORDERLESS: only for a game HSF makes borderless itself (WINDOW = BORDERLESS, or the rule turned it off). The same setting as ADVANCED > WINDOW.
-  if (g_force_borderless || g_borderless_crash) {
+  const bool borderless_row = g_force_borderless || g_borderless_crash;
+  if (!borderless_row) ++hidden;
+  if (borderless_row || g_show_all_switches) {
     static const char* const BORDERLESS_TIP =
         "Games that run in a window, with ADVANCED > WINDOW set to BORDERLESS.\n\n"
         "ON: HSF makes the game's window borderless fullscreen over its monitor.\n\n"
@@ -8077,13 +8127,17 @@ void DrawSafeTry() {
     bool on = g_force_borderless;
     if (ui::Toggle("##safeborderless", &on, BORDERLESS_TIP)) SetForceBorderless(on);
     if (g_borderless_crash && !g_force_borderless) ui::RightNote("> OFF AFTER A CRASH", c::AMBER);
+    else if (!borderless_row) ui::RightNote("> NOT USED: WINDOW IS GAME'S OWN", c::FAINT);
   }
 
-  if (hidden > 0) {
-    char note[96];
-    std::snprintf(note, sizeof(note), "%d MORE STEP%s NOT USED IN THIS GAME", hidden, hidden == 1 ? "" : "S");
-    ui::Caps(note, c::FAINT, 0.7f);
-  }
+  // Every row, the ones this game does not use too (and KEEP OVERLAYS OUT above, on Direct3D 12).
+  ui::SettingLabel("ALL SWITCHES");
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("Shows every switch in ADVANCED and CRASH PROTECTION,\nalso the ones this game does not use (marked NOT USED IN THIS GAME).\nClick again to hide them.");
+  char text[64];
+  if (g_show_all_switches) std::snprintf(text, sizeof(text), "HIDE THE ONES NOT USED HERE");
+  else std::snprintf(text, sizeof(text), "SHOW ALL (%d NOT USED HERE)", hidden);
+  if (ui::Button("##showall", text)) g_show_all_switches = !g_show_all_switches;
 }
 
 void StartupToggle(const char* label, const wchar_t* key, int fallback, const char* tip) {
@@ -8133,7 +8187,8 @@ void DrawUseOwnStreamline() {
   static const char* const TIP =
       "Games with their own Streamline that never bring DLSS-G (the menu says\n"
       "\"not found\" however long you play, with DLSS on). Some games load\n"
-      "Streamline for Reflex only.\n\n"
+      "Streamline for Reflex only. First try turning on frame generation\n"
+      "in the game's own settings: some games load DLSS-G only then.\n\n"
       "ON: HSF brings its own Streamline, with DLSS-G, from the next launch.\n"
       "The game keeps its own DLSS upscaling.\n\n"
       "OFF: HSF uses the game's own Streamline (the normal way).\n\n"
@@ -8154,7 +8209,9 @@ void DrawUseOwnStreamline() {
       Log("route: USE HSF'S STREAMLINE turned off from the menu: back to the game's own Streamline (InGameDlssg=2) from the next launch");
     }
   }
+  static const bool s_failed_before = GetPrivateProfileIntW(L"HSF", L"SlOwnFailed", 0, g_ini_path) != 0;
   if (g_use_own_changed) ui::RightNote("> RESTART THE GAME", c::AMBER);
+  else if (g_bring_failed || (!s_on && s_failed_before)) ui::RightNote("> FAILED IN THIS GAME", c::AMBER);
   else if (!s_on && g_no_dlssg_seen) ui::RightNote("> TRY THIS: GAME HAS NO DLSS-G", ui::Pulsing(c::AMBER));
 }
 #endif
@@ -8384,7 +8441,9 @@ bool DrawReflex2() {
     return changed;
   }
   if (warp.state == State::NO_DLL) {
-    if (hovered) ImGui::SetTooltip("%s\n\nIt needs NVIDIA's nvngx_latewarp.dll, which HSF may not ship. Put yours in:\n%ls\nthen restart the game.", WHAT, warp.folder);
+    if (hovered)
+      ImGui::SetTooltip("%s\n\nIt needs NVIDIA's nvngx_latewarp.dll, which HSF may not ship. Put yours in HSF_streamline\n"
+                        "(HSF copies it to where NVIDIA looks), or in:\n%ls\nthen restart the game.", WHAT, warp.folder);
     ui::Small("REFLEX 2 NEEDS NVIDIA'S NVNGX_LATEWARP.DLL // HOVER THE BUTTON FOR THE FOLDER", g_reflex2 ? c::AMBER : c::FAINT);
     return changed;
   }
@@ -8956,10 +9015,10 @@ void DrawPanel(effect_runtime* runtime) {
       if (ui::Toggle("##hud", hud.setting)) changed = true;
       ui::RightNote(hud.note, c::FAINT);
     }
-    if (!now.d3d12) {
+    if (!now.d3d12 || g_show_all_switches) {
       ui::SettingLabel("KEEP OVERLAYS OUT");
       if (ui::Toggle("##overlays", &g_keep_overlays_out)) changed = true;
-      ui::RightNote("RTSS / STEAM / DISCORD", c::FAINT);
+      ui::RightNote(now.d3d12 ? "> NOT USED IN THIS GAME (D3D11, DX9, VULKAN)" : "RTSS / STEAM / DISCORD", c::FAINT);
     }
     ui::SettingLabel("GPU RESERVE");
     if (ImGui::IsItemHovered())
