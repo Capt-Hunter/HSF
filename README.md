@@ -16,7 +16,17 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
-> **Status:** preview (0.12). HSF runs in a wide range of games across DX9, DX11, DX12 and Vulkan, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+> **Status:** preview (0.13). HSF runs in a wide range of games across DX9, DX11, DX12 and Vulkan, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+
+## New in 0.13
+
+- **Reflex 2 Frame Warp (BETA), DirectX 12 games.** Right before each picture is shown, real and generated, HSF turns it to your newest mouse or controller input. Off by default: turn on **REFLEX 2 BETA** in the HSF menu. HSF does not ship NVIDIA's `nvngx_latewarp.dll`: bring your own, put it in `HSF_streamline`, and restart the game once. ReLimiter is not supported with it yet. In some games parts of the HUD still move with the picture.
+- **OpenGL games (EXPERIMENTAL)**, through the helper route. Thanks to [RankFTW](https://github.com/RankFTW).
+- **ALL SWITCHES button** in ADVANCED shows every crash protection and switch, the ones your game doesn't use included.
+- **File details** on HSF's files, so Windows and ReShade show HSF's real name and version.
+- **Fixes.** No more crash at start-up in games with their own Streamline (for example Cyberpunk 2077 with mods): HSF goes back to the game's own Streamline. No hitch when the motion switches from DLSS to flow. No more missing frames in some DirectX 11 games with REFramework. Depth stays when a Vulkan or OpenGL game changes its depth buffer.
+
+Full patch notes are on the [0.13 release](https://github.com/Capt-Hunter/HSF/releases/tag/v0.13).
 
 ## New in 0.12
 
