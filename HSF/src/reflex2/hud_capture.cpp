@@ -70,6 +70,10 @@ std::atomic<uint64_t> g_captures_bb{0}, g_captures_final{0}, g_captures_compute{
 constexpr int kMerges = 4;
 std::atomic<uint64_t> g_merges[kMerges];
 std::atomic<uint64_t> g_merge_seen{kNever};  // frame of the last one
+// The same in the game's own colours (an HDR picture the last pass to the screen converts): the pipeline of the HUD's first blended draw onto it.
+std::atomic<uint64_t> g_foreign_tex{0};        // the picture in another format that the last pass converts onto the screen
+std::atomic<uint64_t> g_foreign_before{kNever};  // frame of the last copy before that HUD (Warp::capture_foreign)
+std::atomic<uint64_t> g_captures_foreign{0};
 constexpr uint64_t kMergeFresh = 60;
 
 // Screen-sized textures cleared to transparent black: the game draws its HUD into such a layer, then merges it with the finished picture.
@@ -101,9 +105,16 @@ struct ListState {
     uint64_t merge_res = 0, merge_pipeline = 0;
     bool merge_in_pass = false;
     uint64_t read_res = 0, read_pipeline = 0;
+    // The same for a screen-sized picture in another format than the back buffer's (Warp::capture_foreign).
+    uint64_t other = 0, fmerge_res = 0, fmerge_pipeline = 0, fread_res = 0, fread_pipeline = 0;
+    uint32_t fread_state = 0;
     // Trace: draws into one screen-sized render target, written as one line.
     uint64_t run_res = 0, run_frame = 0, run_pipeline = 0;
-    uint32_t run_draws = 0, run_full = 0, run_alpha = 0, run_depth = 0, run_unknown = 0;
+    uint32_t run_draws = 0, run_full = 0, run_alpha = 0, run_depth = 0, run_unknown = 0, run_full_alpha = 0;
+    // Alpha-blended draws into render target `alpha_target` in game frame `alpha_frame` since the picture was last drawn (Warp::copy_skip).
+    int alpha_target = -1;
+    uint64_t alpha_frame = 0;
+    uint32_t alpha_count = 0;
     char run_name[96] = "";
     bool trace_dispatches = false;  // this list changed a screen-sized texture: its dispatches are traced
 };
@@ -128,10 +139,10 @@ void trace_line(uint64_t frame, const char* fmt, ...) {
 void flush_run(ListState& s) {
     if (!s.run_res) return;
     if (s.run_draws)
-        trace_line(s.run_frame, "%u draw(s) into %s: %u full-screen opaque, %u alpha-blended, %u depth-tested, %u unknown pipeline (first pipeline %llx)",
-                   s.run_draws, s.run_name, s.run_full, s.run_alpha, s.run_depth, s.run_unknown,
+        trace_line(s.run_frame, "%u draw(s) into %s: %u full-screen opaque, %u alpha-blended (%u of them full-screen), %u depth-tested, %u unknown pipeline (first pipeline %llx)",
+                   s.run_draws, s.run_name, s.run_full, s.run_alpha, s.run_full_alpha, s.run_depth, s.run_unknown,
                    static_cast<unsigned long long>(s.run_pipeline));
-    s.run_draws = s.run_full = s.run_alpha = s.run_depth = s.run_unknown = 0;
+    s.run_draws = s.run_full = s.run_alpha = s.run_depth = s.run_unknown = s.run_full_alpha = 0;
 }
 
 ListState& list_state(command_list* cmd) {
@@ -253,6 +264,51 @@ void learn_merge(ListState& s, uint64_t frame) {
              static_cast<unsigned long long>(pipeline), s.merge_in_pass ? "; inside a render pass, where nothing can be copied" : ": copied before that from now on");
 }
 
+// A full-screen draw into the back buffer that reads a picture in another format (2026-12-20, RE Village: R11G11B10): what was blended onto that
+// picture last is the HUD. Its copy before the HUD (watch_foreign) gets its pair here, right before this pass changes the colours.
+// 2026-12-20 second try: the game keeps drawing effects onto that picture after its first alpha-blended draws, so only the last run of
+// alpha-blended draws counts (on_draw_any drops the pair when anything else draws on the picture after it). Learnt by texture, not pipeline:
+// the first alpha-blended draw changes with what is on screen.
+void learn_foreign(command_list* cmd, ListState& s, uint64_t frame) {
+    const uint64_t pipeline = s.fread_pipeline, res = s.fread_res;
+    const uint32_t state = s.fread_state;
+    s.fread_pipeline = s.fread_res = 0;
+    if (!res) return;
+    if (g_foreign_tex.load() != res) {
+        g_foreign_tex = res;
+        g_foreign_before = kNever;
+        static std::atomic<uint32_t> next{0};
+        if (next++ < 8)
+            logf(Log::info, "HUD: the game blends it onto a picture in its own colours (texture %llx, pipeline %llx), then converts that picture onto the screen%s",
+                 static_cast<unsigned long long>(res), static_cast<unsigned long long>(pipeline),
+                 s.in_pass ? "; inside a render pass, where nothing can be copied" : ": copied before the HUD and before the conversion from now on");
+        return;
+    }
+    if (s.in_pass || g_foreign_before.load() != frame) return;
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    if (list && g_warp.capture_foreign(list, reinterpret_cast<ID3D12Resource*>(res), state, frame, true)) {
+        g_merge_seen = frame;  // the other finders keep off
+        ++g_captures_foreign;
+        if (tracing(frame)) trace_line(frame, "copy of texture %llx with the HUD (before the last pass converts its colours)", static_cast<unsigned long long>(res));
+    }
+}
+
+// An alpha-blended draw into a picture in another format than the back buffer's.
+void watch_foreign(command_list* cmd, ListState& s, uint64_t res, uint64_t frame) {
+    if (s.fmerge_res == res) return;  // not the first one of this run
+    s.fmerge_res = res;
+    s.fmerge_pipeline = s.pipeline;
+    if (res != g_foreign_tex.load()) return;
+    auto* list = s.in_pass ? nullptr : reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    if (!list || !g_warp.capture_foreign(list, reinterpret_cast<ID3D12Resource*>(res), D3D12_RESOURCE_STATE_RENDER_TARGET, frame, false)) {
+        g_foreign_before = kNever;  // an earlier run's copy is no longer the picture before the HUD
+        return;
+    }
+    g_foreign_before = frame;
+    if (tracing(frame)) trace_line(frame, "HUD-less copy of texture %llx in the game's own colours (before the draw that puts the HUD onto it)",
+                                   static_cast<unsigned long long>(res));
+}
+
 // An alpha-blended draw into a picture texture (a render target now).
 void watch_merge(command_list* cmd, ListState& s, uint64_t res, uint64_t frame) {
     if (s.merge_res == res) return;  // not the first one
@@ -288,10 +344,27 @@ bool capture(command_list* cmd, int ti, uint32_t state, uint64_t frame, bool bef
     return true;
 }
 
+// A HUD layer needs an alpha channel: its see-through parts tell the merge where the picture shows. A texture without one cleared to black is
+// a scene buffer (2026-12-20, RE Village: an R11G11B10 lighting buffer was taken for the HUD layer and a G-buffer texture for the picture, so the
+// HUD-less copy differed in all of the screen).
+bool has_alpha(format f) {
+    switch (format_to_typeless(f)) {
+        case format::r8g8b8a8_typeless:
+        case format::b8g8r8a8_typeless:
+        case format::r10g10b10a2_typeless:
+        case format::r16g16b16a16_typeless:
+        case format::r32g32b32a32_typeless:
+            return true;
+        default:
+            return f == format::b5g5r5a1_unorm || f == format::b4g4r4a4_unorm;
+    }
+}
+
 // `res` was cleared. Only transparent black makes a HUD layer.
 void note_clear(device* dev, uint64_t res, const float* color, uint64_t frame) {
     if (!res || !color || color[0] != 0.0f || color[1] != 0.0f || color[2] != 0.0f || color[3] != 0.0f) return;
-    if (!screen_sized(dev->get_resource_desc(resource{res}))) return;
+    const resource_desc d = dev->get_resource_desc(resource{res});
+    if (!screen_sized(d) || !has_alpha(d.texture.format)) return;
     int slot = 0;
     for (int i = 0; i < kLayers; ++i) {
         if (g_layers[i].res.load() == res) {
@@ -335,6 +408,12 @@ void watch_layer(command_list* cmd, ListState& s, uint64_t res, uint32_t before,
     if (!screen_sized(d) || d.texture.samples != 1 || d.texture.levels != 1 || d.texture.depth_or_layers != 1) return;
     const uint64_t merged = res == s.merge_res ? s.merge_pipeline : 0;
     if (res == s.merge_res) s.merge_res = 0;
+    if (format_to_typeless(d.texture.format) != format_to_typeless(format(g_bb_format.load())) && res == s.fmerge_res) {
+        s.fread_res = res;
+        s.fread_state = after;
+        s.fread_pipeline = s.fmerge_pipeline;
+        s.fmerge_res = 0;
+    }
     if (is_layer(res, frame)) {
         s.layer = res;
         s.read_pipeline = s.merge_pipeline = 0;  // the layer is merged after what was blended onto the picture: that was not the HUD
@@ -433,6 +512,7 @@ void bind_target(command_list* cmd, ListState& s, uint64_t res) {
     s.bound = res;
     s.target = find_target(res);
     s.cand = 0;
+    s.other = 0;
     if (!res) return;
     const uint64_t frame = hooks::game_frame();
     const bool trace = tracing(frame);
@@ -451,6 +531,8 @@ void bind_target(command_list* cmd, ListState& s, uint64_t res) {
     if (s.target < 0 && patterns && d.texture.samples == 1 && d.texture.levels == 1 && d.texture.depth_or_layers == 1 &&
         format_to_typeless(d.texture.format) == format_to_typeless(format(g_bb_format.load())))
         s.cand = res;
+    else if (s.target < 0 && patterns && d.texture.samples == 1 && d.texture.levels == 1 && d.texture.depth_or_layers == 1)
+        s.other = res;
 }
 
 void on_bind_render_targets(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv) {
@@ -502,13 +584,21 @@ void on_draw_any(command_list* cmd, bool full_screen) {
             ++s.run_unknown;
         else if (depth_tested)
             ++s.run_depth;
-        else if (blend == kBlendAlpha)
+        else if (blend == kBlendAlpha) {
             ++s.run_alpha;
+            if (full_screen) ++s.run_full_alpha;
+        }
         else if (blend == kBlendOff && full_screen)
             ++s.run_full;
     }
+    if (s.other) {
+        // Anything drawn on the picture after its last alpha-blended run means that run was not the HUD (the pair would differ by the effect).
+        if (s.fread_res == s.other) s.fread_res = s.fread_pipeline = 0;
+        if (!(known && !depth_tested && blend == kBlendAlpha) && s.fmerge_res == s.other) s.fmerge_res = 0;  // the next alpha draw starts a new run
+    }
     if (!known || depth_tested || !patterns_on()) return;  // depth-tested draws are 3D geometry, not HUD
     const uint64_t frame = hooks::game_frame();
+    if (s.other && blend == kBlendAlpha) watch_foreign(cmd, s, s.other, frame);
     if (const uint64_t picture = s.target >= kFinalBase ? s.bound : s.target < 0 ? s.cand : 0; picture) {
         if (blend == kBlendAlpha)
             watch_merge(cmd, s, picture, frame);
@@ -535,7 +625,10 @@ void on_draw_any(command_list* cmd, bool full_screen) {
 
     if (blend == kBlendOff) {
         if (!full_screen) return;
-        if (back_buffer) learn_merge(s, frame);
+        if (back_buffer) {
+            learn_merge(s, frame);
+            learn_foreign(cmd, s, frame);
+        }
         // The full picture is (re)drawn. If it was already copied in this frame by the same pass,
         // that copy came too early (what looked like HUD was part of the picture).
         if (t.captured_frame.load() == frame && (t.before_pass.load() || t.scene_pipeline.load() == s.pipeline)) {
@@ -546,7 +639,16 @@ void on_draw_any(command_list* cmd, bool full_screen) {
         t.scene_frame = frame;
         t.scene_pipeline = s.pipeline;
         t.drawn_full_screen = true;
+        s.alpha_count = 0;
         return;
+    }
+    if (!composite && blend == kBlendAlpha) {
+        if (s.alpha_target != s.target || s.alpha_frame != frame) {
+            s.alpha_target = s.target;
+            s.alpha_frame = frame;
+            s.alpha_count = 0;
+        }
+        ++s.alpha_count;
     }
     // Composites are only copied before compute shaders change them (they may never reach the screen).
     if (composite || s.in_pass || blend != kBlendAlpha || t.captured_frame.load() == frame) return;
@@ -555,6 +657,8 @@ void on_draw_any(command_list* cmd, bool full_screen) {
     const bool picture_ready = t.scene_frame.load() == frame || (!back_buffer && !t.drawn_full_screen.load());
     if (!picture_ready) return;
     if (!back_buffer && t.seen_frame.load() + 240 < frame) return;  // no longer copied to the screen
+    // Let the first alpha-blended draws through when the copy before them never matched (a screen effect over the whole picture).
+    if (int(s.alpha_count) - 1 < g_warp.copy_skip(back_buffer ? HudSource::pattern_backbuffer : HudSource::pattern_final)) return;
     capture(cmd, s.target, D3D12_RESOURCE_STATE_RENDER_TARGET, frame, false);
 }
 

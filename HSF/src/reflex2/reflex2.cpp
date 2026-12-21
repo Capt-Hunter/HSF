@@ -2,8 +2,14 @@
 #include "reflex2.h"
 
 #include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <reshade.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -15,6 +21,8 @@
 #include "../hsf_log.h"
 #include "common.h"
 #include "feed.h"
+#include "camera.h"
+#include "flow_camera.h"
 #include "hud_capture.h"
 #include "mouse.h"
 #include "settings.h"
@@ -74,6 +82,33 @@ float ReadFloat(const wchar_t* key, float otherwise) {
 
 }  // namespace
 
+std::wstring dll_folder() { return DllFolder(); }
+
+// nvngx_latewarp.dll from HSF_streamline, copied to where NGX looks (DllFolder), so the player can keep it with HSF's other files. NGX takes the DLL only
+// from the folders the game named when it started NGX (tried in the stand-in game: in HSF_streamline itself NGX answers 0xBAD0000B). A copy already
+// there, the game's own included, is never replaced. Each folder is tried once a run. True when the DLL is there now.
+bool bring_dll() {
+    static std::mutex lock;
+    static std::wstring tried;
+    std::lock_guard<std::mutex> guard(lock);
+    const std::wstring folder = DllFolder();
+    if (Holds(folder, DLL)) return true;
+    if (folder.empty() || _wcsicmp(folder.c_str(), tried.c_str()) == 0) return false;
+    tried = folder;
+    std::wstring home = g_ini;
+    const size_t slash = home.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return false;
+    home = home.substr(0, slash) + L"\\HSF_streamline";
+    if (!Holds(home, DLL)) return false;
+    const std::wstring from = home + L"\\" + DLL, to = folder + L"\\" + DLL;
+    if (CopyFileW(from.c_str(), to.c_str(), TRUE)) {
+        logf(Log::info, "nvngx_latewarp.dll copied from HSF_streamline to where NGX looks for it: %ls", folder.c_str());
+        return true;
+    }
+    logf(Log::error, "nvngx_latewarp.dll could not be copied from HSF_streamline to %ls (error %lu); put it there by hand", folder.c_str(), GetLastError());
+    return false;
+}
+
 void logf(Log level, const char* fmt, ...) {
     char text[1024];
     const int prefix = std::snprintf(text, sizeof(text), "Reflex 2: %s", level == Log::error ? "ERROR: " : "");
@@ -93,6 +128,72 @@ void save_sensitivity() {
     WritePrivateProfileStringW(L"HSF", L"Reflex2MouseInvert", g_settings.invert_y ? L"1" : L"0", g_ini);
 }
 
+namespace {
+std::wstring ExeName() {
+    wchar_t path[MAX_PATH] = L"";
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    return slash ? slash + 1 : path;
+}
+}  // namespace
+
+bool load_flow_camera(float& yaw, float& pitch, int& delay_ms) {
+    wchar_t exe[MAX_PATH] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", exe, MAX_PATH, g_ini);
+    if (exe[0] == L'\0' || _wcsicmp(exe, ExeName().c_str()) != 0) return false;
+    wchar_t text[32] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowYaw", L"", text, 32, g_ini);
+    yaw = static_cast<float>(_wtof(text));
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowPitch", L"", text, 32, g_ini);
+    pitch = static_cast<float>(_wtof(text));
+    delay_ms = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2FlowDelay", 0, g_ini));
+    // Signed degrees per count; a sensible mouse turns well under 3 degrees and over 0.0005 per count.
+    const auto fine = [](float v) { return std::fabs(v) > 0.0005f && std::fabs(v) < 3.f; };
+    return fine(yaw) && fine(pitch);
+}
+
+void save_flow_camera(float yaw, float pitch, int delay_ms) {
+    wchar_t text[32];
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowExe", ExeName().c_str(), g_ini);
+    swprintf_s(text, L"%.6g", double(yaw));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowYaw", text, g_ini);
+    swprintf_s(text, L"%.6g", double(pitch));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowPitch", text, g_ini);
+    swprintf_s(text, L"%d", delay_ms);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowDelay", text, g_ini);
+}
+
+bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms) {
+    wchar_t exe[MAX_PATH] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", exe, MAX_PATH, g_ini);
+    if (exe[0] == L'\0' || _wcsicmp(exe, ExeName().c_str()) != 0) return false;
+    wchar_t text[32] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowStickYaw", L"", text, 32, g_ini);
+    yaw = static_cast<float>(_wtof(text));
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowStickPitch", L"", text, 32, g_ini);
+    pitch = static_cast<float>(_wtof(text));
+    model = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2FlowStickModel", -1, g_ini));
+    delay_ms = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2FlowStickDelay", 0, g_ini));
+    // Full push for a millisecond is 1000 units: a stick turns well under 10 and over 0.0001 degrees per millisecond.
+    const auto fine = [](float v) { return std::fabs(v) > 1e-7f && std::fabs(v) < 1e-2f; };
+    // The up and down turn may be unmeasured (0).
+    return fine(yaw) && (pitch == 0.0f || fine(pitch)) && model >= 0 && model < camera::kStickCurves * camera::kStickRamps;
+}
+
+void save_flow_stick(float yaw, float pitch, int model, int delay_ms) {
+    wchar_t text[32];
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowExe", ExeName().c_str(), g_ini);
+    swprintf_s(text, L"%.6g", double(yaw));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickYaw", text, g_ini);
+    swprintf_s(text, L"%.6g", double(pitch));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickPitch", text, g_ini);
+    swprintf_s(text, L"%d", model);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickModel", text, g_ini);
+    swprintf_s(text, L"%d", delay_ms);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickDelay", text, g_ini);
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickCurve", nullptr, g_ini);  // an earlier test build's
+}
+
 void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
     wcscpy_s(g_ini, ini_path);
     wcscpy_s(g_helper, helper_folder);
@@ -105,6 +206,7 @@ void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
     g_settings.test_yaw = static_cast<float>(_wtof(turn));  // 0.001: no turn to see, only the pauses go
     g_settings.ngx_front_door = GetPrivateProfileIntW(L"HSF", L"Reflex2NgxFrontDoor", 1, g_ini) != 0;
     g_settings.see_through_hud = GetPrivateProfileIntW(L"HSF", L"Reflex2SeeThroughHud", 0, g_ini) != 0;
+    g_settings.fg_newest_mouse = GetPrivateProfileIntW(L"HSF", L"Reflex2FgNewestMouse", 0, g_ini) != 0;
     g_settings.stand_out = GetPrivateProfileIntW(L"HSF", L"Reflex2StandOut", 0, g_ini) != 0;
     g_settings.keep_ngx_loaded = GetPrivateProfileIntW(L"HSF", L"Reflex2KeepNgx", 1, g_ini) != 0;
     g_settings.hud_pair = GetPrivateProfileIntW(L"HSF", L"Reflex2HudPair", 1, g_ini) != 0;
@@ -138,9 +240,23 @@ void Stop() {
     g_warp.stop();
 }
 
-void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap) {
+namespace {
+// HSF's own Streamline route: frame generation is on, so the warp runs on every picture DLSS-G sends out (BringPresent) and not at finish_effects.
+std::atomic<bool> g_bring_shown{false};
+
+// `warp`: runs the warp on this picture.
+template <typename Fn>
+void present_at(Fn&& warp, const char* hold) {
     if (!g_hooked) return;
-    g_warp.on_present(queue, swap);
+    if (hold) {
+        if (!g_settings.enabled) return;
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_paused = false;
+        g_playing = Status::WAITING;
+        std::snprintf(g_why, sizeof(g_why), "%s", hold);
+        return;
+    }
+    warp();
     if (!g_settings.enabled) return;
     const WarpStatus w = g_warp.status();
     // With frame generation some pictures go out as they are (a cut, a hitch), so running holds for a second.
@@ -167,6 +283,90 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
     std::snprintf(g_why, sizeof(g_why), "%s", w.state);
     if (w.warping) g_hud_moves = ms_since(hud_still_at) > 3000.0;
 }
+}  // namespace
+
+void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap) {
+    present_at([&] { g_warp.on_present(queue, swap); }, nullptr);
+}
+
+void BringFrame(reshade::api::command_queue* queue, reshade::api::device* dev, uint64_t back_buffer, uint32_t back_buffer_state, void* native_queue,
+                void* motion, void* depth, const float scale[2], bool depth_inverted, uint32_t index, void* ngx_device, bool frame_generation,
+                const uint32_t area[4]) {
+    if (!g_hooked || !dev || !back_buffer) return;
+    if (g_settings.enabled) {
+        g_warp.note_ngx_device(static_cast<ID3D12Device*>(ngx_device));
+        const D3D12_RESOURCE_DESC desc = reinterpret_cast<ID3D12Resource*>(back_buffer)->GetDesc();
+        flowcam::Frame(reinterpret_cast<ID3D12Device*>(dev->get_native()), static_cast<ID3D12CommandQueue*>(native_queue), static_cast<ID3D12Resource*>(motion),
+                       static_cast<ID3D12Resource*>(depth), scale, depth_inverted, index, uint32_t(desc.Width), desc.Height, area);
+    }
+    g_bring_shown = frame_generation;
+    // With frame generation the pictures are warped after ReShade drew its overlay onto the frame: the frame as it is now, for the overlay layer.
+    // ReShade's queued work (the effects) was flushed just before this call (hsf_addon.cpp Reflex2BringFrame).
+    if (frame_generation && g_settings.enabled)
+        g_warp.overlay_before(static_cast<ID3D12CommandQueue*>(native_queue), reinterpret_cast<ID3D12Resource*>(back_buffer), back_buffer_state);
+    if (!frame_generation) present_at([&] { g_warp.on_frame(queue, dev, back_buffer, back_buffer_state); }, nullptr);
+}
+
+void BringPresent(void* native_swap_chain, void* present_queue, bool generating) {
+    if (!g_hooked || !native_swap_chain || !g_bring_shown.load()) return;
+    using Microsoft::WRL::ComPtr;
+    // DLSS-G switched on: what the warp counts as frame generation running. The NGX hook may see DLSS-G's evaluations too; this does not depend on it.
+    if (generating) hooks::g_info.fg_qpc = qpc_now();
+    {
+        // Every 5 s: how many pictures come through here, and whether DLSS-G's picture markers come on the same thread (the warp groups pictures by them).
+        static int64_t since = 0;
+        static uint64_t pictures = 0, while_on = 0, named = 0, markers_before = 0;
+        ++pictures;
+        if (generating) ++while_on;
+        if (hooks::picture_named()) ++named;
+        if (!since) since = qpc_now();
+        if (ms_since(since) >= 5000.0) {
+            const uint64_t markers = hooks::g_info.shown_markers.load();
+            logf(Log::info, "last 5 s on DXGI's swap chain under Streamline: %llu pictures (%llu while DLSS-G is on), %llu with DLSS-G's picture marker on their own thread; "
+                 "%llu such markers in all, the last on thread %u; this present on thread %lu", (unsigned long long)pictures, (unsigned long long)while_on,
+                 (unsigned long long)named, (unsigned long long)(markers - markers_before), hooks::g_info.shown_thread.load(), GetCurrentThreadId());
+            markers_before = markers;
+            pictures = while_on = named = 0;
+            since = qpc_now();
+        }
+    }
+    present_at(
+        [&] {
+            ComPtr<IDXGISwapChain3> swap;
+            ComPtr<ID3D12CommandQueue> queue;
+            ComPtr<ID3D12Device> device;
+            ComPtr<ID3D12Resource> back_buffer;
+            HRESULT hr[4] = {E_FAIL, E_FAIL, E_FAIL, E_FAIL};
+            IUnknown* const unknown = static_cast<IUnknown*>(native_swap_chain);
+            hr[0] = unknown->QueryInterface(IID_PPV_ARGS(&swap));
+            // The queue DXGI made the swap chain with; asked of the swap chain where HSF did not see it made.
+            if (present_queue) hr[1] = static_cast<IUnknown*>(present_queue)->QueryInterface(IID_PPV_ARGS(&queue));
+            else if (swap) hr[1] = swap->GetDevice(IID_PPV_ARGS(&queue));
+            if (queue) hr[2] = queue->GetDevice(IID_PPV_ARGS(&device));
+            if (swap) hr[3] = swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back_buffer));
+            if (!swap || !queue || !device || !back_buffer) {
+                // Said once per kind of failure; the warp's state says it too, so the menu does not keep an older one.
+                static HRESULT said[4] = {S_OK, S_OK, S_OK, S_OK};
+                if (std::memcmp(said, hr, sizeof(hr)) != 0) {
+                    std::memcpy(said, hr, sizeof(hr));
+                    logf(Log::error, "DXGI's swap chain under Streamline: swap chain 0x%08lX, queue 0x%08lX (%s), device 0x%08lX, back buffer 0x%08lX: not warped",
+                         hr[0], hr[1], present_queue ? "the one it was made with" : "asked of the swap chain", hr[2], hr[3]);
+                }
+            }
+            g_warp.on_native_frame(queue.Get(), device.Get(), back_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT);
+        },
+        nullptr);
+}
+void BringOverlaysDrawn(reshade::api::effect_runtime* runtime) {
+    if (!g_hooked || !runtime || !g_bring_shown.load() || !g_settings.enabled) return;
+    reshade::api::command_queue* const queue = runtime->get_command_queue();
+    if (!queue) return;
+    // ReShade's overlay drawing first, then HSF's copy of the result on its own list. ReShade puts the back buffer back to PRESENT once it has drawn it.
+    queue->flush_immediate_command_list();
+    g_warp.overlay_after(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()), reinterpret_cast<ID3D12Resource*>(runtime->get_current_back_buffer().handle),
+                         D3D12_RESOURCE_STATE_PRESENT);
+}
+
 void RegisterEvents() { hud::RegisterEvents(); }
 void OnDestroySwapchain(reshade::api::swapchain* swap) {
     if (g_hooked) g_warp.on_destroy_swapchain(swap);
@@ -193,7 +393,7 @@ Status Snapshot() {
     if (ms_since(looked) > 2000.0) {
         looked = qpc_now();
         folder = DllFolder();
-        found = GetModuleHandleW(DLL) != nullptr || Holds(folder, DLL);
+        found = GetModuleHandleW(DLL) != nullptr || Holds(folder, DLL) || bring_dll();
     }
     wcsncpy_s(s.folder, folder.c_str(), _TRUNCATE);
     if (!found) {

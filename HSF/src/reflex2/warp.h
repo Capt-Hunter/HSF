@@ -18,6 +18,8 @@
 #include <cstdint>
 
 struct ID3D12GraphicsCommandList;
+struct ID3D12CommandQueue;
+struct ID3D12Device;
 struct ID3D12Resource;
 namespace reshade::api {
 struct command_queue;
@@ -101,7 +103,15 @@ public:
     void on_destroy_swapchain(reshade::api::swapchain* swapchain);
     void on_destroy_device(reshade::api::device* device);
     void on_init_command_list(reshade::api::command_list* cmd_list);
-    void on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain);
+    // `back_buffer_state`: its D3D12_RESOURCE_STATES now, and after the warp (0, PRESENT, at the present event).
+    void on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, uint32_t back_buffer_state = 0);
+    // The same with the device and the back buffer (an ID3D12Resource*) given: at ReShade's finish_effects, which has no swap chain object.
+    void on_frame(reshade::api::command_queue* queue, reshade::api::device* device, uint64_t back_buffer, uint32_t back_buffer_state);
+    // The same with DXGI's objects, on the swap chain under Streamline that DLSS-G presents on (HSF's own Streamline route with frame generation): `queue`
+    // is the one that presents, and ReShade has no queue there whose commands must go first.
+    void on_native_frame(ID3D12CommandQueue* queue, ID3D12Device* device, ID3D12Resource* back_buffer, uint32_t back_buffer_state);
+    // HSF's own Streamline route: the device that Streamline started NGX on, as no DLSS evaluation of the game's may ever show it.
+    void note_ngx_device(ID3D12Device* device);
     void stop();  // the add-on is unloaded while the game goes on
 
     // From the NGX hook, right after a successful DLSS evaluation on a game render thread.
@@ -118,15 +128,31 @@ public:
     // the texture's D3D12_RESOURCE_STATES at this point of the list. Paired with that HUD-less copy for the HUD mask (Settings::hud_pair).
     bool capture_with_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint32_t width, uint32_t height);
 
+    // The picture the game's last pass to the screen reads when its colours are not the frame's (an HDR picture, say): right before the HUD draws onto
+    // it (with_hud false) and right before that pass (true), both for the game's frame `game_frame`. The two differ only by the HUD (kForeign).
+    bool capture_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint64_t game_frame, bool with_hud);
+
+    // The overlays drawn after ReShade's effects (HSF's menu and overlay, ReShade's menu): the back buffer of a real frame at ReShade's finish_effects
+    // (overlay_before) and once ReShade drew its overlay, at reshade_present (overlay_after), on HSF's own command lists run on the game's `queue` (native) after ReShade's queued work. Where the two
+    // differ is laid back over every warped picture, so these stay where they were drawn. Needed where pictures are warped after the overlays are drawn:
+    // HSF's own Streamline route with frame generation, where DLSS-G sends the frame on with them (2026-12-20, RE Village: HSF's menu turned with the mouse).
+    void overlay_before(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer, uint32_t state);
+    void overlay_after(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer, uint32_t state);
+
     // hud_capture.cpp's copies, made before the HUD of the game's frame `game_frame`. Not wanted while the game hands Streamline its own HUD-less picture.
     bool wants_capture(HudSource source) const;
     bool capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, HudSource source, uint64_t game_frame,
                           uint64_t layer = 0);
     bool given_up(HudSource source) const;  // its copies did not match what the game shows
+    int copy_skip(HudSource source) const;  // alpha-blended draws of the frame to let through before the copy (warp.cpp, g_copy_skip)
     void invalidate_capture(HudSource source, uint64_t game_frame);  // what looked like the HUD was part of the picture
 
     uint64_t present_count() const;
     WarpStatus status() const;
+
+private:
+    void frame_at(reshade::api::command_queue* rqueue, ID3D12CommandQueue* native_queue, ID3D12Device* native_device, ID3D12Resource* back_buffer,
+                  uint32_t back_buffer_state);
 };
 
 extern Warp g_warp;

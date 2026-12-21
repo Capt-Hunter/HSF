@@ -41,7 +41,9 @@ struct Settings {
 
     // When not to warp.
     bool skip_when_cursor = true;        // a visible mouse cursor means a menu: the mouse does not turn the camera
-    bool skip_when_camera_still = true;  // the mouse moves but the game's camera does not turn (menus with the game's own cursor)
+    // The mouse moves but the game's camera does not turn (menus with the game's own cursor). Off like Reflex2Warp v0.7.3: the check could hold the warp
+    // paused while playing with a gamepad. The mouse turn itself still needs a camera that follows the mouse (camera::follows_mouse).
+    bool skip_when_camera_still = false;
 
     // HUD handling.
     bool hud_enable = true;
@@ -69,6 +71,10 @@ struct Settings {
     // Reflex2SeeThroughHud: with frame generation, the HUD's opacity per pixel is measured on the real frame, so the scene behind see-through HUD
     // parts moves with the warp (8-bit SDR only). Off: every HUD pixel is solid, as before.
     bool see_through_hud = false;  // off by default since 2026-12-19: it broke the HUD in Shadows and Witcher 3
+    // Reflex2FgNewestMouse (test only): with frame generation every picture turns to the newest mouse from its group's real frame (Reflex2Warp v0.7.4).
+    // Off by default since 2026-12-20: in RE Village (HSF's flow camera, no depth for the warp) it looked awful; each picture then advances one FG
+    // interval along the camera as before, with the reversal brake.
+    bool fg_newest_mouse = false;
     // Reflex2StandOut: with frame generation, only a difference that stands out from the picture 10 and 40 pixels around counts as HUD, so a soft
     // change spread over the picture (DLSS 5 in RenoDX) is not HUD. Off by default since 2026-12-19: it also drops the middle of big HUD pieces
     // (the minimap in Witcher 3), which then move with the warp.
@@ -93,6 +99,13 @@ struct Settings {
 
 extern Settings g_settings;
 void save_sensitivity();
+// HSF's flow camera (flow_camera.h): how the mouse turns the camera in this game, measured in an earlier session, in HSF.ini with the name of the exe it was
+// measured in. False when there is none or it is for another exe.
+bool load_flow_camera(float& yaw, float& pitch, int& delay_ms);
+void save_flow_camera(float yaw, float pitch, int delay_ms);
+// The same for the right stick: degrees per unit of camera::stick_at, which of its models (curve * kStickRamps + ramp) and the game's delay for it.
+bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms);
+void save_flow_stick(float yaw, float pitch, int model, int delay_ms);
 
 // Third-person character protection is on (it needs the game's depth; the first-person weapon mask replaces it).
 inline bool character_protection(const Settings& s) { return s.protect_character && s.use_depth && !s.weapon_mask; }

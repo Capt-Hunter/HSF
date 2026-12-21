@@ -1,0 +1,9 @@
+// hsf.addon64 / hsf.addon32: file details (file_info.rci).
+#ifdef HSF_64BIT  // set by CMakeLists.txt for the 64-bit build (rc.exe has no _WIN64)
+#define HSF_FILE_NAME "hsf.addon64"
+#else
+#define HSF_FILE_NAME "hsf.addon32"
+#endif
+#define HSF_FILE_DESCRIPTION "HSF - frame generation add-on for ReShade"
+#define HSF_FILE_TYPE VFT_DLL
+#include "file_info.rci"

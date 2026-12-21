@@ -44,7 +44,7 @@ $dlssnr = "$Clean\nvngx_dlssnr.dll"
 $uplift = "$Clean\GITC Uplift"
 $sl213 = "$Clean\DLSS 310.8.0 streamline 2.13 dll"
 $sl214 = "$root\build\dlssg_prod"
-foreach ($need in $renodx, $dlssnr, "$sl214\nvngx_dlss.dll", "$sl214\sl.dlss.dll", "$uplift\Addons\gitc-uplift.addon64", "$sl213\sl.interposer.dll", "$sl214\sl.interposer.dll") {
+foreach ($need in $renodx, $dlssnr, "$sl214\nvngx_dlss.dll", "$sl214\sl.dlss.dll", "$sl213\sl.interposer.dll", "$sl214\sl.interposer.dll") {
   if (-not (Test-Path $need)) { "Missing: $need"; exit 1 }
 }
 

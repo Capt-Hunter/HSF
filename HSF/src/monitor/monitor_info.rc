@@ -1,0 +1,5 @@
+// hsf-monitor.exe: file details (../file_info.rci).
+#define HSF_FILE_NAME "hsf-monitor.exe"
+#define HSF_FILE_DESCRIPTION "HSF Monitor"
+#define HSF_FILE_TYPE VFT_APP
+#include "../file_info.rci"

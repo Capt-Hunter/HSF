@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
-project(hsf VERSION 0.12.0 LANGUAGES C CXX RC)
+project(hsf VERSION 0.13.0 LANGUAGES C CXX RC)
 # Shown after the number in the menu and the logs. Empty for a release.
 set(HSF_VERSION_LABEL "")
 
@@ -28,7 +28,7 @@ add_library(hsf_minhook STATIC "${HSF_MINHOOK}/src/buffer.c" "${HSF_MINHOOK}/src
 target_include_directories(hsf_minhook SYSTEM PUBLIC "${HSF_MINHOOK}/include")
 target_compile_options(hsf_minhook PRIVATE /W0)
 
-add_library(hsf_addon SHARED src/hsf_addon.cpp src/ui.cpp src/dlssg_remote.cpp src/dx9_bridge.cpp src/gpu_fence9.cpp src/vk_bridge.cpp src/vk_hook.cpp src/gl_bridge.cpp src/score.cpp src/depth.cpp src/hud.cpp src/dxgi_guard.cpp src/safe_try.cpp src/hsf_log.cpp)
+add_library(hsf_addon SHARED src/hsf_addon.cpp src/ui.cpp src/dlssg_remote.cpp src/dx9_bridge.cpp src/gpu_fence9.cpp src/vk_bridge.cpp src/vk_hook.cpp src/gl_bridge.cpp src/score.cpp src/depth.cpp src/hud.cpp src/dxgi_guard.cpp src/safe_try.cpp src/hsf_log.cpp src/addon_info.rc)
 target_include_directories(hsf_addon SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include")
 target_link_libraries(hsf_addon PRIVATE hsf_minhook)
 # DLSS-G for D3D11 and DX9 games runs in hsf-dlssg-helper64.exe; the add-on hands it frames on the game's (or the DX9 bridge's) Direct3D 11 device.
@@ -39,13 +39,14 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
   add_executable(helper_exit_test tests/helper_exit_test.cpp)
 else()
   set_target_properties(hsf_addon PROPERTIES OUTPUT_NAME "hsf" SUFFIX ".addon64")
+  set_source_files_properties(src/addon_info.rc PROPERTIES COMPILE_DEFINITIONS HSF_64BIT)
   # The D3D12 routes (64-bit only): Streamline SDK 2.14 next to HSF. sl.interposer.dll is delay-loaded, so the add-on loads without it and
   # the bring-in route loads it from HSF_streamline first. Listed after dxgi and d3d11 so their own exports keep coming from the system DLLs.
   set(HSF_STREAMLINE "${CMAKE_SOURCE_DIR}/../Streamline SDK")
   # NVIDIA Optical Flow SDK 5.0 interface headers (NVIDIA's permissive licence, in each file). The engine itself is the driver's nvofapi64.dll.
   set(HSF_NVOF "${CMAKE_SOURCE_DIR}/third_party/nvof")
   target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
-                 src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp)
+                 src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp src/reflex2/flow_camera.cpp)
   target_compile_definitions(hsf_addon PRIVATE HSF_SL_GAME)
   # Reflex 2's warp (src/reflex2) uses NVIDIA's NGX headers, which come with the Streamline SDK.
   target_include_directories(hsf_addon SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_STREAMLINE}/external/ngx-sdk/include" "${HSF_NVOF}")
@@ -54,13 +55,13 @@ else()
   # DLSS-G for D3D11 and DX9 games: this 64-bit helper runs next to Streamline's DLLs in <game>\HSF_streamline; the add-on starts it
   # (dlssg_remote.cpp, dlssg_link.h). A Windows-subsystem exe, so no console window ever takes the foreground (DLSS-G stops without focus).
   add_executable(hsf_dlssg_helper WIN32 src/dlssg_helper.cpp src/dlssg_core.cpp src/hsf_log.cpp src/hdr_out.cpp src/compose.cpp src/frame_checks.cpp src/nvof_flow.cpp
-                 src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp src/reflex2/mouse_reader.cpp)
+                 src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp src/reflex2/mouse_reader.cpp src/helper_info.rc)
   set_target_properties(hsf_dlssg_helper PROPERTIES OUTPUT_NAME "hsf-dlssg-helper64")
   target_include_directories(hsf_dlssg_helper SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
   target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hid hsf_minhook)
   target_link_options(hsf_dlssg_helper PRIVATE "/ENTRY:wmainCRTStartup" "/DELAYLOAD:sl.interposer.dll")
   # HSF Monitor, the pop-out stats window (src/monitor): a program of its own that reads what the add-on writes (monitor_link.h). Goes in HSF_streamline.
-  add_executable(hsf_monitor WIN32 src/monitor/monitor.cpp src/monitor/canvas.cpp src/monitor/session.cpp src/monitor/recorder.cpp src/monitor/session_view.cpp src/monitor/pc_stats.cpp src/monitor/monitor.rc)
+  add_executable(hsf_monitor WIN32 src/monitor/monitor.cpp src/monitor/canvas.cpp src/monitor/session.cpp src/monitor/recorder.cpp src/monitor/session_view.cpp src/monitor/pc_stats.cpp src/monitor/monitor.rc src/monitor/monitor_info.rc)
   set_target_properties(hsf_monitor PROPERTIES OUTPUT_NAME "hsf-monitor")
   target_link_libraries(hsf_monitor PRIVATE d2d1 dwrite shcore pdh ntdll)
   # Offline test of HSF Monitor's recordings, no game needed (build\x64\session_test.exe). With "sample" it writes made-up sessions.
@@ -157,7 +158,7 @@ else()
 
   # HSF's Vulkan layer: adds the shared-semaphore extension to a Vulkan game's device, so the bridge hands frames over in the same frame.
   # Its manifest (hsf_vk_layer64.json) goes next to it.
-  add_library(hsf_vk_layer SHARED src/vk_layer.cpp src/hsf_log.cpp)
+  add_library(hsf_vk_layer SHARED src/vk_layer.cpp src/hsf_log.cpp src/vk_layer_info.rc)
   set_target_properties(hsf_vk_layer PROPERTIES OUTPUT_NAME "hsf_vk_layer64")
   target_include_directories(hsf_vk_layer SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include")
   add_custom_command(TARGET hsf_vk_layer POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/src/hsf_vk_layer64.json"
@@ -179,6 +180,8 @@ add_executable(camera_test tests/camera_test.cpp)
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
   # Offline test of how Reflex 2 turns a picture, no game or GPU needed (build\x64\reflex2_turn_test.exe).
   add_executable(reflex2_turn_test tests/reflex2_turn_test.cpp src/reflex2/camera.cpp)
+  # Offline test of the flow camera's mouse fit, no game or GPU needed (build\x64\flow_fit_test.exe).
+  add_executable(flow_fit_test tests/flow_fit_test.cpp)
 endif()
 # Offline test of what the add-on tells HSF Monitor, no game or GPU needed (build\<arch>\monitor_link_test.exe). With "feed" it plays a made-up game.
 add_executable(monitor_link_test tests/monitor_link_test.cpp)

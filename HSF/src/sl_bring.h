@@ -67,8 +67,19 @@ struct FrameFeed {
 // After the frame is finished and before Streamline gets its Present, on the thread that presents, with anything recorded for the same queue already submitted. False: this frame has no inputs.
 bool Frame(const FrameFeed& feed);
 void SetReflex(uint32_t fps_cap, bool boost, bool sleep);
+// The frame being made now: the index of its frame token (its Reflex markers carry the same number). 0 before the first.
+uint32_t FrameIndex();
+// Every picture DLSS-G sends out, real and generated, right before it goes to the screen: Present on DXGI's own swap chain under Streamline's, on the thread
+// that presents it (DLSS-G's own while it generates). `swap_chain` is that IDXGISwapChain; `queue`: the ID3D12CommandQueue DXGI made it with, which presents
+// its pictures (nullptr: not known); `generating`: DLSS-G is switched on. nullptr: no more.
+using ShownPictureFn = void (*)(void* swap_chain, void* queue, bool generating);
+void FollowShownPictures(ShownPictureFn call);
+// The device Streamline was given (slSetD3DDevice), on which it started NGX: ReShade's proxy under ReShade. nullptr before.
+ID3D12Device* NgxDevice();
 // A line in this file's log, for ngx_input.cpp.
 void LogLine(const char* text);
+// What slInit answered when HSF's own Streamline failed to start in this process (an sl::Result above 0), 0 while it has not.
+int InitFailed();
 // Stops catching swap chains. Streamline itself stays, as a swap chain made through it may be in use. A process that is exiting has nothing to put back.
 void Stop(bool process_exiting);
 // The process is exiting and its threads still run: called from the add-on's exit hook, before Windows unloads any DLL. If HSF started Streamline in this

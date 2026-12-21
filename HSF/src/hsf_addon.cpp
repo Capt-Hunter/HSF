@@ -200,7 +200,10 @@ bool g_vk_dlss_depth_empty = false;
 bool g_vk_dlss_depth_good = false;      // a read-back of the DLSS depth was not flat: it is kept
 uint32_t g_vk_dlss_depth_since = 0;     // the read-back count from which Current() is of the DLSS depth, 0 before the first set with it
 uint32_t g_mfg_key = VK_F7;   // HSF.ini MfgKey: virtual-key code that cycles DlssgFrames in game (0 = none)
-bool g_reflex2 = false;        // HSF.ini Reflex2: NVIDIA's Frame Warp on every picture shown (reflex2/reflex2.h). In-game route only
+bool g_reflex2_beta_seen = false;  // HSF.ini Reflex2BetaSeen: the player has had the one-time note that REFLEX 2 is a work-in-progress beta
+bool g_reflex2_beta_note = false;  // that note shows in the menu until OK
+void Reflex2TurnedOn();
+bool g_reflex2 = false;        // HSF.ini Reflex2: NVIDIA's Frame Warp on every picture shown (reflex2/reflex2.h). In-game route and HSF's own Streamline route
 uint32_t g_reflex2_key = 0;    // HSF.ini Reflex2Key: turns it on and off in game (0 = none)
 uint32_t g_fg_key = 0;        // HSF.ini FrameGenKey: turns frame generation (Extra) on and off in game (0 = none)
 uint32_t g_osd_key = 0;       // HSF.ini OsdKey: turns the on-screen overlay off, and back to the look it had (0 = none)
@@ -765,6 +768,7 @@ void PollIni() {
   g_gpu_reserve = GetPrivateProfileIntW(L"HSF", L"GpuReserve", 1, g_ini_path) != 0;
   g_reflex_boost = GetPrivateProfileIntW(L"HSF", L"ReflexBoost", 0, g_ini_path) != 0;
   g_reflex2 = GetPrivateProfileIntW(L"HSF", L"Reflex2", 0, g_ini_path) != 0;
+  g_reflex2_beta_seen = GetPrivateProfileIntW(L"HSF", L"Reflex2BetaSeen", 0, g_ini_path) != 0;
   g_reflex2_key = std::min<UINT>(GetPrivateProfileIntW(L"HSF", L"Reflex2Key", 0, g_ini_path), 255);
   g_vk_overlay_window = GetPrivateProfileIntW(L"HSF", L"VkOverlayWindow", 1, g_ini_path) != 0;
   g_overlay_window = GetPrivateProfileIntW(L"HSF", L"OverlayWindow", 1, g_ini_path) != 0;
@@ -850,6 +854,7 @@ void HandleToggleKeys(effect_runtime* runtime) {
   if (g_reflex2_key != 0 && runtime->is_key_pressed(g_reflex2_key)) {
     last = now;
     g_reflex2 = !g_reflex2;
+    if (g_reflex2) Reflex2TurnedOn();
     SaveIni();
   }
   if (g_osd_key != 0 && runtime->is_key_pressed(g_osd_key)) {
@@ -3234,6 +3239,44 @@ void NoteStreamlineWithoutDlssg() {
 }
 #endif
 
+#ifdef HSF_SL_GAME
+// HSF's own Streamline did not start (slInit failed) in a game that runs its own: with SlBringIn=2, HSF's own value, the next launch goes back to the game's
+// Streamline (InGameDlssg=2), so the game is not left failing the same way on every launch. Cyberpunk 2077 (2026-12-20): slInit answered 24 (a crash
+// inside Streamline) next to the game's own Streamline, and the game closed two seconds later, every launch. SlBringIn=1 or 0, set by hand, stays.
+// SlOwnFailed keeps the answer for the menu (DrawUseOwnStreamline).
+bool g_bring_failed = false;  // this run: HSF's Streamline failed and the route went back to the game's
+void LeaveFailedBringIn() {
+  static bool s_done = false;
+  const int failed = hsf::slbring::InitFailed();
+  if (s_done || failed == 0) return;
+  s_done = true;
+  char text[320];
+  if (ReadRoute(L"SlBringIn") != Route::by_hsf) {
+    std::snprintf(text, sizeof(text), "route: HSF's own Streamline did not start (slInit %d); SlBringIn is set by hand in HSF.ini, so it stays", failed);
+    Log(text);
+    return;
+  }
+  // Loaded, not started: this runs while the game's own Streamline may still be making the device, and asking it then would call back into it.
+  if (!hsf::slgame::AnyCopyLoaded()) {
+    std::snprintf(text, sizeof(text), "route: HSF's own Streamline did not start (slInit %d), and the game has no Streamline of its own to go back to", failed);
+    Log(text);
+    return;
+  }
+  WriteRoute(L"SlBringIn", Route::unset);
+  WriteRoute(L"InGameDlssg", Route::by_hsf);
+  WritePrivateProfileStringW(L"HSF", L"SlUseOwn", nullptr, g_ini_path);
+  wchar_t value[16];
+  swprintf_s(value, L"%d", failed);
+  WritePrivateProfileStringW(L"HSF", L"SlOwnFailed", value, g_ini_path);
+  g_bring_failed = true;
+  std::snprintf(text, sizeof(text),
+                "route: HSF's own Streamline did not start next to the game's own (slInit %d), so the game's own Streamline is used again from the next launch "
+                "(InGameDlssg=2 written, SlBringIn removed)", failed);
+  Log(text);
+  Note("D3D12: HSF'S STREAMLINE FAILED HERE. BACK TO THE GAME'S OWN: RESTART THE GAME");
+}
+#endif
+
 // A D3D11 run in a game where HSF set up a D3D12 route (FF7R runs both, -dx11 picks D3D11): the D3D11 route needs neither, so it goes back off. SlBringIn=2 and
 // InGameDlssg=2 are HSF's own; InGameDlssg=1 is cleared too, as builds before 0.9.6 wrote 1 for the auto route and a D3D11 run never uses it.
 void LeaveAutoD3d12Route() {
@@ -3441,7 +3484,16 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
   return true;
 }
 
+// This frame's motion and depth as BringFrame gave them to DLSS-G, for Reflex 2's camera: flow, or the game's DLSS data with the part of it in use (nullptr: none).
+ID3D12Resource* g_bring_motion = nullptr;
+ID3D12Resource* g_bring_depth = nullptr;
+float g_bring_scale[2] = {};
+bool g_bring_inverted = false;
+uint32_t g_bring_area[4] = {};  // x, y, width, height; all 0 for flow, whose textures are used whole
+
 void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
+  g_bring_motion = g_bring_depth = nullptr;
+  g_bring_area[0] = g_bring_area[1] = g_bring_area[2] = g_bring_area[3] = 0;
   if (g_mfg_key != 0 && !g_menu_open && runtime->is_key_pressed(g_mfg_key)) {
     g_dlssg_frames = NextFrames(hsf::slbring::GetStats().max_frames);
     SaveIni();
@@ -3496,6 +3548,21 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
   if (use_ngx) {
     ngx_feed.reset = ngx_frame.reset || source_changed;
     send_common(ngx_feed);
+    // Reflex 2's camera measures the mouse from these too: without them it would wait on flow that is not made while the game's DLSS data comes.
+    // Always the game's own depth, at its own size: HSF.fx's copy (which DLSS-G may get instead) is ReShade's depth, often empty when the game renders
+    // below the screen's size. The camera reads the two at the same spot of the picture.
+    g_bring_motion = ngx_feed.motion;
+    g_bring_depth = ngx_frame.depth != nullptr ? ngx_frame.depth : ngx_feed.depth;
+    g_bring_scale[0] = ngx_feed.scale[0];
+    g_bring_scale[1] = ngx_feed.scale[1];
+    g_bring_inverted = ngx_frame.depth != nullptr ? ngx_frame.depth_inverted : ngx_feed.depth_inverted;
+    // The part in use is in render pixels; vectors at the output's size (already dilated) are read whole, the depth by the same share of the picture.
+    if (!ngx_feed.dilated) {
+      g_bring_area[0] = ngx_feed.x;
+      g_bring_area[1] = ngx_feed.y;
+      g_bring_area[2] = ngx_feed.width;
+      g_bring_area[3] = ngx_feed.height;
+    }
     return;
   }
 
@@ -3516,6 +3583,37 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
   feed.nvof = NvofOn();
   feed.nvof_size = static_cast<uint32_t>(g_nvof_size);
   send_common(feed);
+  if (!feed.nvof) {
+    g_bring_motion = motion;
+    g_bring_depth = depth;
+    g_bring_scale[0] = feed.scale[0];
+    g_bring_scale[1] = feed.scale[1];
+    g_bring_inverted = feed.depth_inverted;
+  }
+}
+
+// Reflex 2 on HSF's own Streamline route, right after the frame's feed: HSF's camera from the mouse and the flow, then the warp (reflex2.h BringFrame).
+// With frame generation on it waits: these frames are DLSS-G's real ones, before it makes the others from them, and warping them first would break that.
+void Reflex2BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
+  static bool marked = false;
+  if (g_reflex2 && !marked && (GetModuleHandleW(L"_nvngx.dll") != nullptr || GetModuleHandleW(L"nvngx.dll") != nullptr)) {
+    marked = true;
+    hsf::safetry::Begin("R1_reflex2");
+  }
+  const bool fg = FgNow();
+  hsf::reflex2::SetEnabled(g_reflex2);
+  hsf::reflex2::SetFrameGeneration(fg);
+  // With frame generation the warp runs on every picture DLSS-G sends out, under Streamline (reflex2::BringPresent). Followed from the first time both are on.
+  static bool following = false;
+  if (g_reflex2 && fg && !following) {
+    following = true;
+    hsf::slbring::FollowShownPictures([](void* swap_chain, void* queue, bool generating) { hsf::reflex2::BringPresent(swap_chain, queue, generating); });
+  }
+  command_queue* const queue = runtime->get_command_queue();
+  queue->flush_immediate_command_list();
+  hsf::reflex2::BringFrame(queue, dev, target.handle, state, reinterpret_cast<void*>(queue->get_native()), g_bring_motion,
+                           g_bring_depth, g_bring_scale, g_bring_inverted, hsf::slbring::FrameIndex(), hsf::slbring::NgxDevice(), fg && following,
+                           g_bring_area);
 }
 
 // In-game route, every frame at present (effect events can be missing, as in Shadows with no effects loaded). The best motion the game gives, in this order:
@@ -5447,6 +5545,7 @@ void ProcessMotionFrame(effect_runtime* runtime, resource target, bool at_presen
   const auto state = at_present ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_RENDER_TARGET;
   if (g_sl_bring && dev->get_api() == device_api::d3d12) {
     BringFrame(runtime, dev, target, state);
+    if (g_sl_warp) Reflex2BringFrame(runtime, dev, target, state);
     return;
   }
   if (g_sl_drive && dev->get_api() == device_api::d3d12) {
@@ -5622,7 +5721,10 @@ void OnReshadePresent(effect_runtime* runtime) {
 
 // HSF's presenters take the native device under ReShade's proxy of their own new device from here (they ignore every other device).
 #ifdef HSF_SL_GAME
-void OnSlBringPresent(effect_runtime*) { hsf::slbring::Poll(); }
+void OnSlBringPresent(effect_runtime* runtime) {
+  hsf::slbring::Poll();
+  if (g_reflex2 && runtime->get_device()->get_api() == device_api::d3d12) hsf::reflex2::BringOverlaysDrawn(runtime);
+}
 #endif
 
 bool g_in_helper = false;  // True inside HSF's own DLSS-G helper process.
@@ -5647,7 +5749,10 @@ void OnInitDevice([[maybe_unused]] device* dev) {
     if (const char* line = hsf::dxgiguard::Install(reshade::internal::get_reshade_module_handle())) Log(line);
   }
 #ifdef HSF_SL_GAME
-  if (g_sl_bring && dev->get_api() == device_api::d3d12) hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
+  if (g_sl_bring && dev->get_api() == device_api::d3d12) {
+    hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
+    LeaveFailedBringIn();
+  }
 #endif
 }
 
@@ -7908,6 +8013,10 @@ void SetForceBorderless(bool on) {
          : "window: back to the game's own windowed mode, from the menu (ForceBorderless=0)");
 }
 
+// SHOW EVERY SWITCH under CRASH PROTECTION (Hunter, 2026-12-21): every row of ADVANCED and CRASH PROTECTION, also the ones this game does not use, each
+// marked NOT USED IN THIS GAME. Closed again with the same button; not saved, so the menu stays short by default.
+bool g_show_all_switches = false;
+
 // Crash protection: every rule that switches something off by itself after a crash, in one list, and only the rows that apply to this game.
 // The SAFE TRY switch and its steps (safe_try.h), then the DX9 9Ex rule (Dx9ExCrash) and the borderless rule (BorderlessCrash), which keep their own
 // HSF.ini keys. Each row is an ON / OFF switch; a crash turns it OFF by itself (the row says so), and the player can turn it off or back on.
@@ -7955,10 +8064,9 @@ void DrawSafeTry() {
   };
   int hidden = 0;
   for (int i = 0; i < count; ++i) {
-    if (s_state[i] == hsf::safetry::ON && !applies(steps[i].path)) {
-      ++hidden;
-      continue;
-    }
+    const bool unused = !applies(steps[i].path);
+    if (unused) ++hidden;
+    if (s_state[i] == hsf::safetry::ON && unused && !g_show_all_switches) continue;
     if (ui::SettingLabel(steps[i].label)) ImGui::SetTooltip("%s", steps[i].tip);
     char id[48];
     std::snprintf(id, sizeof(id), "##safe%d", i);
@@ -7970,12 +8078,15 @@ void DrawSafeTry() {
     }
     if (s_state[i] == hsf::safetry::OFF_AFTER_CRASH) ui::RightNote("> OFF AFTER A CRASH", c::AMBER);
     else if (s_state[i] == hsf::safetry::OFF_BY_PLAYER) ui::RightNote("> OFF BY YOU", c::FAINT);
+    else if (unused) ui::RightNote("> NOT USED IN THIS GAME", c::FAINT);
   }
 
   // DX9 9EX: whether the next launch asks for a Direct3D 9Ex device (GPU copies) or plain D3D9 (CPU copies). A game that makes its own 9Ex device has no row:
   // HSF does not choose there. The rule itself is at device creation: a 9Ex launch that dies before its first frame, or a fault on 9Ex where something the game
   // asked for was not made, sets Dx9ExCrash; a plain launch that dies early too clears it again (9Ex was not the cause).
-  if (g_native9 != nullptr && !(g_dx9_device_ex && !g_dx9_ex_asked)) {
+  const bool dx9_row = g_native9 != nullptr && !(g_dx9_device_ex && !g_dx9_ex_asked);
+  if (!dx9_row) ++hidden;
+  if (dx9_row || g_show_all_switches) {
     static const char* const DX9_TIP =
         "DirectX 9 games only.\n\n"
         "ON: HSF asks for a Direct3D 9Ex device, so frames reach DLSS-G on the GPU,\n"
@@ -7996,10 +8107,13 @@ void DrawSafeTry() {
     }
     if (crashed) ui::RightNote("> OFF AFTER A CRASH", c::AMBER);
     else if (!g_dx9_ex) ui::RightNote("> OFF BY YOU", c::FAINT);
+    else if (!dx9_row) ui::RightNote("> NOT USED IN THIS GAME", c::FAINT);
   }
 
   // BORDERLESS: only for a game HSF makes borderless itself (WINDOW = BORDERLESS, or the rule turned it off). The same setting as ADVANCED > WINDOW.
-  if (g_force_borderless || g_borderless_crash) {
+  const bool borderless_row = g_force_borderless || g_borderless_crash;
+  if (!borderless_row) ++hidden;
+  if (borderless_row || g_show_all_switches) {
     static const char* const BORDERLESS_TIP =
         "Games that run in a window, with ADVANCED > WINDOW set to BORDERLESS.\n\n"
         "ON: HSF makes the game's window borderless fullscreen over its monitor.\n\n"
@@ -8013,13 +8127,17 @@ void DrawSafeTry() {
     bool on = g_force_borderless;
     if (ui::Toggle("##safeborderless", &on, BORDERLESS_TIP)) SetForceBorderless(on);
     if (g_borderless_crash && !g_force_borderless) ui::RightNote("> OFF AFTER A CRASH", c::AMBER);
+    else if (!borderless_row) ui::RightNote("> NOT USED: WINDOW IS GAME'S OWN", c::FAINT);
   }
 
-  if (hidden > 0) {
-    char note[96];
-    std::snprintf(note, sizeof(note), "%d MORE STEP%s NOT USED IN THIS GAME", hidden, hidden == 1 ? "" : "S");
-    ui::Caps(note, c::FAINT, 0.7f);
-  }
+  // Every row, the ones this game does not use too (and KEEP OVERLAYS OUT above, on Direct3D 12).
+  ui::SettingLabel("ALL SWITCHES");
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("Shows every switch in ADVANCED and CRASH PROTECTION,\nalso the ones this game does not use (marked NOT USED IN THIS GAME).\nClick again to hide them.");
+  char text[64];
+  if (g_show_all_switches) std::snprintf(text, sizeof(text), "HIDE THE ONES NOT USED HERE");
+  else std::snprintf(text, sizeof(text), "SHOW ALL (%d NOT USED HERE)", hidden);
+  if (ui::Button("##showall", text)) g_show_all_switches = !g_show_all_switches;
 }
 
 void StartupToggle(const char* label, const wchar_t* key, int fallback, const char* tip) {
@@ -8069,7 +8187,8 @@ void DrawUseOwnStreamline() {
   static const char* const TIP =
       "Games with their own Streamline that never bring DLSS-G (the menu says\n"
       "\"not found\" however long you play, with DLSS on). Some games load\n"
-      "Streamline for Reflex only.\n\n"
+      "Streamline for Reflex only. First try turning on frame generation\n"
+      "in the game's own settings: some games load DLSS-G only then.\n\n"
       "ON: HSF brings its own Streamline, with DLSS-G, from the next launch.\n"
       "The game keeps its own DLSS upscaling.\n\n"
       "OFF: HSF uses the game's own Streamline (the normal way).\n\n"
@@ -8090,7 +8209,9 @@ void DrawUseOwnStreamline() {
       Log("route: USE HSF'S STREAMLINE turned off from the menu: back to the game's own Streamline (InGameDlssg=2) from the next launch");
     }
   }
+  static const bool s_failed_before = GetPrivateProfileIntW(L"HSF", L"SlOwnFailed", 0, g_ini_path) != 0;
   if (g_use_own_changed) ui::RightNote("> RESTART THE GAME", c::AMBER);
+  else if (g_bring_failed || (!s_on && s_failed_before)) ui::RightNote("> FAILED IN THIS GAME", c::AMBER);
   else if (!s_on && g_no_dlssg_seen) ui::RightNote("> TRY THIS: GAME HAS NO DLSS-G", ui::Pulsing(c::AMBER));
 }
 #endif
@@ -8276,11 +8397,21 @@ void PickXemfgRunsOn(int runs_on) {
 
 // REFLEX 2 at the end of the REFLEX row: NVIDIA's Frame Warp (reflex2/reflex2.h). Green while it runs, amber with the reason under the row while it cannot. True when
 // it was switched. ReShade's menu pauses the warp, so the colour says how it did just before the menu opened.
+// The first time the player turns REFLEX 2 on in a game (that game's HSF.ini keeps it), the menu says it is a work-in-progress beta.
+void Reflex2TurnedOn() {
+  if (g_reflex2_beta_seen) return;
+  g_reflex2_beta_seen = true;
+  g_reflex2_beta_note = true;
+  WritePrivateProfileStringW(L"HSF", L"Reflex2BetaSeen", L"1", g_ini_path);
+  Log("menu: REFLEX 2 turned on for the first time, the beta note shows (Reflex2BetaSeen=1)");
+}
+
 bool DrawReflex2() {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
   constexpr const char* WHAT = "NVIDIA Reflex 2 (Frame Warp): each picture is turned to your newest mouse or controller input right before it is shown, so the game answers faster.\n"
-                               "With it on, every generated picture is warped too. HSF adds it, not the game.";
+                               "With it on, every generated picture is warped too. HSF adds it, not the game.\n"
+                               "Beta: ReLimiter is not supported with it yet.";
   bool changed = false;
   ImGui::SameLine(0.f, ImGui::GetFontSize() * 0.9f);
 #ifdef HSF_SL_GAME
@@ -8288,11 +8419,22 @@ bool DrawReflex2() {
   const hsf::reflex2::Status warp = hsf::reflex2::Snapshot();
   const bool there = warp.state != State::NOT_HERE && warp.state != State::NO_DLL;
   const State now = warp.state == State::PAUSED ? warp.playing : warp.state;
-  if (ui::FeatureButton("##reflex2", "REFLEX 2", g_reflex2, now == State::RUNNING ? c::GREEN : c::AMBER, !there)) {
+  if (ui::FeatureButton("##reflex2", "REFLEX 2 BETA", g_reflex2, now == State::RUNNING ? c::GREEN : c::AMBER, !there)) {
     g_reflex2 = !g_reflex2;
+    if (g_reflex2) Reflex2TurnedOn();
     changed = true;
   }
   const bool hovered = ImGui::IsItemHovered();
+  if (g_reflex2_beta_note && ui::AlertBox("##reflex2beta", "REFLEX 2 IS A WORK-IN-PROGRESS BETA FEATURE",
+                                          "ROUGH EDGES: THE HUD CAN MOVE WITH THE PICTURE // RELIMITER NOT SUPPORTED YET", "OK", c::AMBER)) {
+    g_reflex2_beta_note = false;
+    Log("menu: the player pressed OK on the Reflex 2 beta note");
+  }
+  // ReLimiter next to Reflex 2: not supported yet. In AC Shadows (2026-12-21) its cap with 4x frame generation and Reflex 2 sank the game's own frames
+  // to about 6 a second; without ReLimiter it ran fine. Said under the row while both are on, as the beta note shows only once.
+  static const bool relimiter = GetModuleHandleW(L"relimiter.addon64") != nullptr || GetModuleHandleW(L"relimiter.addon") != nullptr ||
+                                GetModuleHandleW(L"relimiter.addon32") != nullptr;
+  if (relimiter && g_reflex2) ui::SmallWrapped("RELIMITER IS NOT SUPPORTED WITH REFLEX 2 YET // EXPECT LOW FPS", c::AMBER);
   if (warp.state == State::NOT_HERE && g_sl_warp_off != hsf::safetry::ON) {
     const bool crash = g_sl_warp_off == hsf::safetry::OFF_AFTER_CRASH;
     if (hovered) ImGui::SetTooltip("%s\n\nOff in this game: %s.\nTo try it again: ADVANCED, CRASH PROTECTION, REFLEX 2 on, then restart the game.", WHAT,
@@ -8301,11 +8443,13 @@ bool DrawReflex2() {
     return changed;
   }
   if (warp.state == State::NOT_HERE) {
-    if (hovered) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a Direct3D 12 game with its own Streamline (DLSS).", WHAT);
+    if (hovered) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a Direct3D 12 game.", WHAT);
     return changed;
   }
   if (warp.state == State::NO_DLL) {
-    if (hovered) ImGui::SetTooltip("%s\n\nIt needs NVIDIA's nvngx_latewarp.dll, which HSF may not ship. Put yours in:\n%ls\nthen restart the game.", WHAT, warp.folder);
+    if (hovered)
+      ImGui::SetTooltip("%s\n\nIt needs NVIDIA's nvngx_latewarp.dll, which HSF may not ship. Put yours in HSF_streamline\n"
+                        "(HSF copies it to where NVIDIA looks), or in:\n%ls\nthen restart the game.", WHAT, warp.folder);
     ui::Small("REFLEX 2 NEEDS NVIDIA'S NVNGX_LATEWARP.DLL // HOVER THE BUTTON FOR THE FOLDER", g_reflex2 ? c::AMBER : c::FAINT);
     return changed;
   }
@@ -8317,7 +8461,7 @@ bool DrawReflex2() {
   if (g_reflex2 && now == State::RUNNING && warp.hud_moves) ui::SmallWrapped("IF THE HUD MOVES: TURN ON THE GAME'S OWN FRAME GENERATION TOO, WHERE IT HAS ONE", c::AMBER);
   if (g_reflex2 && now == State::FAILED) ui::SmallWrapped("REFLEX 2 DID NOT START: RESTART THE GAME IF YOU ONLY JUST ADDED THE DLL, ELSE SEE HSF.LOG", c::AMBER);
 #else
-  ui::FeatureButton("##reflex2", "REFLEX 2", false, c::GREEN, true);
+  ui::FeatureButton("##reflex2", "REFLEX 2 BETA", false, c::GREEN, true);
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a 64-bit Direct3D 12 game with its own Streamline (DLSS).", WHAT);
 #endif
   return changed;
@@ -8877,10 +9021,10 @@ void DrawPanel(effect_runtime* runtime) {
       if (ui::Toggle("##hud", hud.setting)) changed = true;
       ui::RightNote(hud.note, c::FAINT);
     }
-    if (!now.d3d12) {
+    if (!now.d3d12 || g_show_all_switches) {
       ui::SettingLabel("KEEP OVERLAYS OUT");
       if (ui::Toggle("##overlays", &g_keep_overlays_out)) changed = true;
-      ui::RightNote("RTSS / STEAM / DISCORD", c::FAINT);
+      ui::RightNote(now.d3d12 ? "> NOT USED IN THIS GAME (D3D11, DX9, VULKAN)" : "RTSS / STEAM / DISCORD", c::FAINT);
     }
     ui::SettingLabel("GPU RESERVE");
     if (ImGui::IsItemHovered())
@@ -10063,6 +10207,11 @@ void RegisterEvents() {
     reshade::register_event<reshade::addon_event::init_effect_runtime>(OnBringRuntimeInit);
     reshade::register_event<reshade::addon_event::present>(SyncOutputRuntime);
     reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
+    if (g_sl_warp) {  // the warp itself runs with the frame's feed (Reflex2BringFrame)
+      hsf::reflex2::RegisterEvents();
+      reshade::register_event<reshade::addon_event::init_command_list>(hsf::reflex2::OnInitCommandList);
+      reshade::register_event<reshade::addon_event::destroy_device>(hsf::reflex2::OnDestroyDevice);
+    }
   }
   reshade::register_event<reshade::addon_event::execute_command_list>(OnVkSubmit);
   if (g_sl_game) {
@@ -10239,6 +10388,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
                   : "exit hook not in: the game may crash at quit (DLSS-G's fail fast)");
         g_ngx_input = GetPrivateProfileIntW(L"HSF", L"NgxInput", 1, g_ini_path) != 0;
         if (g_ngx_input) hsf::ngx::Start(&hsf::slbring::LogLine);
+        // Reflex 2 with HSF's own Streamline: the game gives no camera, so HSF makes one from the mouse and its flow (reflex2/flow_camera.h).
+        g_sl_warp = g_ngx_input && hsf::safetry::Allowed("R1_reflex2");
+        if (g_sl_warp) hsf::reflex2::Start(g_ini_path, g_sl_folder);
+        else if (g_ngx_input) g_sl_warp_off = hsf::safetry::State("R1_reflex2");
       }
       if (g_sl_game) {
         wchar_t log_path[MAX_PATH];

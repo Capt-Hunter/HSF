@@ -144,6 +144,14 @@ std::atomic<int> g_sens_yaw_n{0}, g_sens_pitch_n{0};
 
 struct MouseSample {
     int64_t qpc = 0, x = 0, y = 0;
+    // Counts moved so far, both ways summed, independent of the ring wrapping (Reflex2Warp v0.7.4, MIT): a reversal shows as travel the net turn hides.
+    double travel_x = 0.0, travel_y = 0.0;
+    void advance(int64_t nx, int64_t ny) {
+        travel_x += std::fabs(double(nx) - double(x));
+        travel_y += std::fabs(double(ny) - double(y));
+        x = nx;
+        y = ny;
+    }
 };
 // Running sums with the time of each: mouse counts, or how long and how far a stick was held.
 struct History {
@@ -153,6 +161,8 @@ struct History {
 
     void add(int64_t qpc, int64_t x, int64_t y);
     bool at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled);
+    bool at_locked(int64_t qpc, MouseSample& out, bool* sampled, bool interpolate = true);
+    bool window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel);
     // How often it moves between two moments: the average time from one change to the next (0: it did not move).
     int64_t pace(int64_t from, int64_t to) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -171,6 +181,10 @@ struct History {
     }
 };
 History g_mouse, g_stick;
+History g_stick_shaped[kStickCurves][kStickRamps];  // stick_at
+double g_shaped_x[kStickCurves][kStickRamps] = {}, g_shaped_y[kStickCurves][kStickRamps] = {};
+double g_ramp_x[kStickCurves][kStickRamps] = {}, g_ramp_y[kStickCurves][kStickRamps] = {};  // the push followed with each ramp
+std::atomic<int64_t> g_input_delay{0};  // the newest frame's FrameCam::input_delay, for mouse_flick
 
 // How the camera answers each input (turn_model.h): the mouse and the stick, to the side and up.
 struct Answer {
@@ -403,6 +417,7 @@ void on_constants(const FrameCam& c) {
         g_frames[slot].shot = g_prev.valid && c.qpc - g_prev.qpc <= qpc_freq() / 10 ? g_prev.shot : c.qpc;
     g_frames[slot].valid = true;
     g_frames[slot].input_qpc = marker ? marker_qpc : c.qpc;
+    g_input_delay.store(c.input_delay, std::memory_order_relaxed);
 
     if (!c.orientation_ok) return;
     const bool same_frame = g_prev.valid && (c.has_index && g_prev.has_index ? c.index == g_prev.index : qpc_ms(c.qpc - g_prev.qpc) < 1.0);
@@ -661,9 +676,26 @@ Shift step_between(const Pose& from, const Pose& to) {
     return r;
 }
 
+// A fast flick the mouse explains is a turn, not a cut, even with no eye position (2026-12-20, RE Village through HSF's flow camera: a 25.6 degree
+// flick within one 25 ms frame was taken for a cut, and two pictures went without a turn). The mouse is read at the two frames' input times, earlier
+// by the game's delay, and its turn must be within half to twice the picture's. Up to 60 degrees (kFlickDot).
+static bool mouse_flick(const float fwd_a[3], int64_t t_a, const float fwd_b[3], int64_t t_b) {
+    if (g_sens_yaw_n.load() < 5 || g_sens_pitch_n.load() < 5 || t_b <= t_a) return false;
+    const float dot = dot3(fwd_a, fwd_b);
+    if (dot < kFlickDot) return false;
+    const double picture = std::acos(std::min(dot, 1.0f)) * kDegrees;
+    const int64_t delay = g_input_delay.load(std::memory_order_relaxed);
+    int64_t x0, y0, x1, y1;
+    if (!g_mouse.at(t_a - delay, x0, y0, nullptr) || !g_mouse.at(t_b - delay, x1, y1, nullptr)) return false;
+    const double mouse = std::hypot(double(x1 - x0) * g_sens_yaw.load(), double(y1 - y0) * g_sens_pitch.load());
+    return mouse >= 0.5 * picture && mouse <= 2.0 * picture;
+}
+
 // A direct DLSS camera has no frame number, so there every big change stays a cut.
 static bool flick(const Pose& a, const Pose& b, float orbit) {
-    return !a.ngx && !b.ngx && a.pos_ok && b.pos_ok && dot3(a.right, b.right) >= kFlickDot && is_flick(a.fwd, b.fwd, a.pos, b.pos, b.scale, orbit);
+    if (a.ngx || b.ngx || dot3(a.right, b.right) < kFlickDot) return false;
+    if (a.pos_ok && b.pos_ok) return is_flick(a.fwd, b.fwd, a.pos, b.pos, b.scale, orbit);
+    return mouse_flick(a.fwd, a.t, b.fwd, b.t);
 }
 
 bool continuous(const Pose& a, const Pose& b, float orbit) {
@@ -781,7 +813,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         const Rel& a = r[i - 1];
         const Rel& b = r[i];
         if ((std::fabs(b.yaw - a.yaw) > kCut || std::fabs(b.pitch - a.pitch) > kCut) &&
-            (base.ngx || !moves || !s[i].pos_ok || !s[i - 1].pos_ok || !is_flick(s[i - 1].fwd, s[i].fwd, s[i - 1].pos, s[i].pos, base.scale, orbit))) return true;
+            (base.ngx || (moves && s[i].pos_ok && s[i - 1].pos_ok ? !is_flick(s[i - 1].fwd, s[i].fwd, s[i - 1].pos, s[i].pos, base.scale, orbit)
+                                                               : !mouse_flick(s[i - 1].fwd, s[i - 1].t, s[i].fwd, s[i].t)))) return true;
         if (!moves) return false;
         const float dx = b.move[0] - a.move[0], dy = b.move[1] - a.move[1], dz = b.move[2] - a.move[2];
         if (dx * dx + dy * dy + dz * dz <= jump * jump) return false;
@@ -942,6 +975,12 @@ void record_mouse(int64_t qpc, int64_t x, int64_t y) { g_mouse.add(qpc, x, y); }
 
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) { return g_mouse.at(qpc, x, y, sampled); }
 
+std::atomic<int64_t> g_trace_until{0};
+
+bool mouse_window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel) {
+    return g_mouse.window(start, end, live, x, y, travel);
+}
+
 void add_stick(int64_t qpc, int x, int y) {
     const int64_t last = g_stick_last.exchange(qpc);
     const int64_t f = qpc_freq();
@@ -952,6 +991,38 @@ void add_stick(int64_t qpc, int x, int y) {
         g_stick_y += std::llround(double(y) * ms);
     }
     g_stick.add(qpc, g_stick_x, g_stick_y);
+    // The same through each response curve a game may give its stick (stick_at).
+    if (last && qpc > last && qpc - last < f / 10) {
+        const double ms = qpc_ms(qpc - last);
+        constexpr double kDead = 8689.0;
+        const auto push = [&](int v) {
+            const double a = std::fabs(double(v));
+            return a <= kDead ? 0.0 : std::min(1.0, (a - kDead) / (32767.0 - kDead)) * (v < 0 ? -1.0 : 1.0);
+        };
+        const double px = push(x), py = push(y);
+        for (int c = 0; c < kStickCurves; ++c) {
+            const double k = double(c + 1);
+            const double vx = std::copysign(std::pow(std::fabs(px), k), px), vy = std::copysign(std::pow(std::fabs(py), k), py);
+            for (int r = 0; r < kStickRamps; ++r) {
+                const double follow = kStickRampMs[r] > 0 ? 1.0 - std::exp(-ms / double(kStickRampMs[r])) : 1.0;
+                g_ramp_x[c][r] += (vx - g_ramp_x[c][r]) * follow;
+                g_ramp_y[c][r] += (vy - g_ramp_y[c][r]) * follow;
+                g_shaped_x[c][r] += g_ramp_x[c][r] * ms * 1000.0;
+                g_shaped_y[c][r] += g_ramp_y[c][r] * ms * 1000.0;
+            }
+        }
+    } else {
+        // A gap in the readings (no controller for a while): the ramps start again from rest.
+        for (int c = 0; c < kStickCurves; ++c)
+            for (int r = 0; r < kStickRamps; ++r) g_ramp_x[c][r] = g_ramp_y[c][r] = 0.0;
+    }
+    for (int c = 0; c < kStickCurves; ++c)
+        for (int r = 0; r < kStickRamps; ++r) g_stick_shaped[c][r].add(qpc, std::llround(g_shaped_x[c][r]), std::llround(g_shaped_y[c][r]));
+}
+
+bool stick_at(int curve, int ramp, int64_t qpc, int64_t& x, int64_t& y) {
+    if (curve < 0 || curve >= kStickCurves || ramp < 0 || ramp >= kStickRamps) return false;
+    return g_stick_shaped[curve][ramp].at(qpc, x, y, nullptr);
 }
 
 void record_stick(int64_t qpc) {
@@ -975,14 +1046,19 @@ namespace {
 
 void History::add(int64_t qpc, int64_t x, int64_t y) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (n && qpc <= ring[(next + kMouse - 1) % kMouse].qpc) return;
-    ring[next] = MouseSample{qpc, x, y};
+    MouseSample s{qpc, x, y};
+    if (n) {
+        s = ring[(next + kMouse - 1) % kMouse];
+        if (qpc <= s.qpc) return;
+        s.qpc = qpc;
+        s.advance(x, y);
+    }
+    ring[next] = s;
     next = (next + 1) % kMouse;
     n = std::min(n + 1, kMouse);
 }
 
-bool History::at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
-    std::lock_guard<std::mutex> lock(mutex);
+bool History::at_locked(int64_t qpc, MouseSample& out, bool* sampled, bool interpolate) {
     if (sampled) *sampled = false;
     if (!n) return false;
     const int oldest = (next + kMouse - n) % kMouse;
@@ -990,13 +1066,11 @@ bool History::at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
     const MouseSample& first = ring[oldest];
     if (sampled) *sampled = qpc >= first.qpc && qpc <= last.qpc;
     if (qpc >= last.qpc) {
-        x = last.x;
-        y = last.y;
+        out = last;
         return true;
     }
     if (qpc < first.qpc) {
-        x = first.x;
-        y = first.y;
+        out = first;
         return false;
     }
     int lo = 0, hi = n - 1;  // ages from the oldest sample
@@ -1008,10 +1082,45 @@ bool History::at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
             hi = mid;
     }
     const MouseSample& a = ring[(oldest + lo) % kMouse];
+    out = a;
+    if (!interpolate || qpc == a.qpc) return true;
     const MouseSample& b = ring[(oldest + hi) % kMouse];
     const double t = b.qpc > a.qpc ? double(qpc - a.qpc) / double(b.qpc - a.qpc) : 0.0;
-    x = a.x + std::llround(double(b.x - a.x) * t);
-    y = a.y + std::llround(double(b.y - a.y) * t);
+    out.qpc = qpc;
+    out.advance(a.x + std::llround((double(b.x) - double(a.x)) * t), a.y + std::llround((double(b.y) - double(a.y)) * t));
+    return true;
+}
+
+bool History::at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
+    std::lock_guard<std::mutex> lock(mutex);
+    MouseSample s;
+    const bool ok = at_locked(qpc, s, sampled);
+    if (n) {
+        x = s.x;
+        y = s.y;
+    }
+    return ok;
+}
+
+// Reflex2Warp v0.7.4 (MIT): the counts at `end` (live: the caller's own, already read) and how far the mouse travelled since `start`, both ways summed.
+bool History::window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel) {
+    std::lock_guard<std::mutex> lock(mutex);
+    travel = {};
+    MouseSample a, b;
+    // The live counts already describe the end. Don't interpolate towards a newer report that arrived while taking the lock.
+    if (!at_locked(end, b, nullptr, !live)) return live;
+    if (live)
+        b.advance(x, y);
+    else {
+        x = b.x;
+        y = b.y;
+    }
+    // With incomplete history the caller can still bound the net turn.
+    if (start < end && start <= b.qpc && at_locked(start, a, nullptr)) {
+        travel.has_start = true;
+        travel.x = b.travel_x - a.travel_x;
+        travel.y = b.travel_y - a.travel_y;
+    }
     return true;
 }
 

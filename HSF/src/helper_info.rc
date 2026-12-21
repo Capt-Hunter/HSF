@@ -1,0 +1,5 @@
+// hsf-dlssg-helper64.exe: file details (file_info.rci).
+#define HSF_FILE_NAME "hsf-dlssg-helper64.exe"
+#define HSF_FILE_DESCRIPTION "HSF frame generation helper for DirectX 11, DirectX 9 and 32-bit games"
+#define HSF_FILE_TYPE VFT_APP
+#include "file_info.rci"
