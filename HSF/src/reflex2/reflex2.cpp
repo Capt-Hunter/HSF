@@ -22,6 +22,7 @@
 #include "common.h"
 #include "feed.h"
 #include "camera.h"
+#include "draw_ahead.h"
 #include "flow_camera.h"
 #include "hud_capture.h"
 #include "mouse.h"
@@ -163,6 +164,21 @@ void save_flow_camera(float yaw, float pitch, int delay_ms) {
     WritePrivateProfileStringW(L"HSF", L"Reflex2FlowDelay", text, g_ini);
 }
 
+float load_flow_view() {
+    wchar_t text[MAX_PATH] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", text, MAX_PATH, g_ini);
+    if (text[0] == L'\0' || _wcsicmp(text, ExeName().c_str()) != 0) return 0.0f;
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowView", L"", text, 32, g_ini);
+    return static_cast<float>(_wtof(text));
+}
+
+void save_flow_view(float degrees) {
+    wchar_t text[32];
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowExe", ExeName().c_str(), g_ini);
+    swprintf_s(text, L"%.4g", double(degrees));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowView", text, g_ini);
+}
+
 bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms) {
     wchar_t exe[MAX_PATH] = L"";
     GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", exe, MAX_PATH, g_ini);
@@ -210,9 +226,14 @@ void Start(const wchar_t* ini_path, const wchar_t* helper_folder) {
     g_settings.stand_out = GetPrivateProfileIntW(L"HSF", L"Reflex2StandOut", 0, g_ini) != 0;
     g_settings.keep_ngx_loaded = GetPrivateProfileIntW(L"HSF", L"Reflex2KeepNgx", 1, g_ini) != 0;
     g_settings.hud_pair = GetPrivateProfileIntW(L"HSF", L"Reflex2HudPair", 1, g_ini) != 0;
+    g_settings.hud_pieces = GetPrivateProfileIntW(L"HSF", L"Reflex2HudPieces", 1, g_ini) != 0;
+    g_settings.hud_finder = GetPrivateProfileIntW(L"HSF", L"Reflex2HudFinder", 1, g_ini) != 0;
+    g_settings.draw_ahead = GetPrivateProfileIntW(L"HSF", L"Reflex2DrawAhead", 0, g_ini) != 0;
+    g_settings.bend = GetPrivateProfileIntW(L"HSF", L"Reflex2Bend", 0, g_ini) != 0;
     g_settings.hud_safety_net = GetPrivateProfileIntW(L"HSF", L"Reflex2HudSafetyNet", 1, g_ini) != 0;
     g_settings.warp_brake = GetPrivateProfileIntW(L"HSF", L"Reflex2Brake", 1, g_ini) != 0;
     g_settings.character_memory = GetPrivateProfileIntW(L"HSF", L"Reflex2CharacterMemory", 1, g_ini) != 0;
+    g_settings.bring_depth = GetPrivateProfileIntW(L"HSF", L"Reflex2BringDepth", 1, g_ini) != 0;
     g_settings.hud_hold = GetPrivateProfileIntW(L"HSF", L"Reflex2HudHold", 1, g_ini) != 0;
     g_settings.camera_check = std::clamp(int(GetPrivateProfileIntW(L"HSF", L"Reflex2CameraCheck", 1, g_ini)), 0, 2);
     hooks::remember_features();
@@ -225,6 +246,7 @@ void SetEnabled(bool on) {
         g_hooked = true;
         hooks::start();
         g_input.start(g_helper);
+        draw_ahead::Start();
     }
     g_settings.enabled = on;
     logf(Log::info, on ? "on" : "off");
@@ -235,6 +257,7 @@ void SetFrameGeneration(bool wanted) { g_settings.fg_wanted = wanted; }
 void Stop() {
     g_settings.enabled = false;
     if (!g_hooked) return;
+    draw_ahead::Stop();
     hooks::stop();
     g_input.stop();
     g_warp.stop();
@@ -295,10 +318,13 @@ void BringFrame(reshade::api::command_queue* queue, reshade::api::device* dev, u
     if (!g_hooked || !dev || !back_buffer) return;
     if (g_settings.enabled) {
         g_warp.note_ngx_device(static_cast<ID3D12Device*>(ngx_device));
+        g_warp.frame_shown(index);
         const D3D12_RESOURCE_DESC desc = reinterpret_cast<ID3D12Resource*>(back_buffer)->GetDesc();
         flowcam::Frame(reinterpret_cast<ID3D12Device*>(dev->get_native()), static_cast<ID3D12CommandQueue*>(native_queue), static_cast<ID3D12Resource*>(motion),
                        static_cast<ID3D12Resource*>(depth), scale, depth_inverted, index, uint32_t(desc.Width), desc.Height, area);
     }
+    if (g_settings.enabled && depth && frame_generation)
+        g_warp.bring_depth(static_cast<ID3D12CommandQueue*>(native_queue), static_cast<ID3D12Resource*>(depth), depth_inverted, index, area);
     g_bring_shown = frame_generation;
     // With frame generation the pictures are warped after ReShade drew its overlay onto the frame: the frame as it is now, for the overlay layer.
     // ReShade's queued work (the effects) was flushed just before this call (hsf_addon.cpp Reflex2BringFrame).

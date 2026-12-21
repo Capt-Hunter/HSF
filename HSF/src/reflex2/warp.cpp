@@ -6,6 +6,9 @@
 #include "frame_generation.h"
 #include "feed.h"
 #include "flow_camera.h"
+#include "draw_ahead.h"
+#include "hud_capture.h"
+#include "hud_pairs.h"
 #include "mouse.h"
 #include "settings.h"
 #include "shaders.h"
@@ -60,7 +63,7 @@ namespace {
 // ----------------------------------------------------------------------------------------------------
 
 constexpr int kSlots = 4;                 // game-queue frames the add-on can have in flight
-constexpr UINT kSlotDescriptors = 64;
+constexpr UINT kSlotDescriptors = 88;
 constexpr int kDepthEntries = 5;          // ring of DLSS depth copies: the game may be a few frames ahead of the screen
 constexpr UINT kDepthSets = 16;           // descriptor sets for the depth copies recorded into game lists
 constexpr UINT kDepthSetSize = 8;
@@ -69,10 +72,10 @@ constexpr UINT kOverlayBase = kDepthBase + kDepthSets * kDepthSetSize;
 // Two sets for the overlay layer (Warp::overlay_after), one per layer: 0..3 kOverlay's SRVs (t0 picture after the effects, t1 with the overlays), 4..7 its UAVs
 // (u0 layer, u1 count), 8..12 the paste's graphics table (t0 layer, t3 count), 13..15 unused (SRVs).
 constexpr UINT kOverlaySetSize = 16;
-// One set per slot for kScrub: 0 t0 picture after the effects, 1 t1 overlay layer, 2 t2 picture being warped, 4 u0 the result.
+// Two sets per slot for kScrub (the picture being warped, then the finished frame a HUD-less picture is rebuilt from): 0 t0 picture after the effects, 1 t1 overlay layer, 2 t2 picture being warped, 4 u0 the result.
 constexpr UINT kScrubBase = kOverlayBase + 2 * kOverlaySetSize;
 constexpr UINT kScrubSetSize = 8;
-constexpr UINT kHeapSize = kScrubBase + kSlots * kScrubSetSize;
+constexpr UINT kHeapSize = kScrubBase + 2 * kSlots * kScrubSetSize;
 constexpr UINT kRtvs = 3 * kSlots;        // one per slot, then two more per slot: the pictures frame generation made (record_compose)
 constexpr int kLatewarpFeature = 15;      // NVSDK_NGX_Feature_Reserved15
 constexpr DXGI_FORMAT kWarpFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // Latewarp output and UI layer
@@ -105,11 +108,15 @@ enum : UINT {
     kCarryUav = 48,   // u0 shown view's map, u1 drawn picture's map, u2 the warp's depth, u3 the warped picture
     kPatchSrv = 52,   // the kCarry pass after it: t0 depth, t1 HUD-less game frame, t2 no-warp mask, t3 matrix buffer
     kForeignSrv = 56, // kForeign: t0 picture before the HUD, t1 the same with the HUD, t2 finished frame
-    kForeignUav = 60, // u0 HUD-less picture in the frame's colours, u1 colour tables
+    kForeignUav = 60, // u0 HUD-less picture in the frame's colours, u1 colour tables, u2 what stays on the screen (kHudSteady)
+    kScoreSrv = 64,   // kHudSteady: t0 picture before the HUD, t1 with it
+    kScoreUav = 68,   // u0 this frame's cells, u1 the earlier frame's, u2 how sure they stay, u3 counts and sums
+    kBendSrv = 72,    // kBend: t0 the picture without the HUD, t1 UI layer, t2 the warp's depth, t3 no-warp mask
+    kBendUav = 76,    // u0 the warped picture, u1 cells read, u2 cells written, u3 matrices; twice, the cells swapped
 };
 bool slot_descriptor_is_uav(UINT local) {
     return (local >= kCovUav && local < kMaskSrv) || (local >= kMaskUav && local < kBlitSrv) || (local >= kFillUav && local < kConvSrv) ||
-           (local >= kConvUav && local < kComposeSrv) || (local >= kCarryUav && local < kPatchSrv) || local >= kForeignUav;
+           (local >= kConvUav && local < kComposeSrv) || (local >= kCarryUav && local < kPatchSrv) || (local >= kForeignUav && local < kScoreSrv) || (local >= kScoreUav && local < kBendSrv) || local >= kBendUav;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -231,7 +238,7 @@ HANDLE start_thread(LPTHREAD_START_ROUTINE fn) {
 
 struct Blobs {
     ComPtr<ID3DBlob> depth_copy, depth_convert, fill, coverage, mask, near_mask, character_mask, character_hold, carry, blit_vs, blit_ps, compose_ps, foreign_clear, foreign_gather,
-        foreign_build, overlay, paste_ps, scrub;
+        foreign_build, pieces_count, pieces_build, overlay, paste_ps, scrub, score_mark, score_block, score_settle, score_label, score_link, score_tally, score_hold, bend;
     std::atomic<int> state{0};  // 0 not tried, 2 being made, 1 ready, -1 failed
 } g_blobs;
 
@@ -265,6 +272,16 @@ bool compile_all_shaders() {
                     one(shaders::kForeign, "foreign_clear", "clear_main", "cs_5_1", g_blobs.foreign_clear) &&
                     one(shaders::kForeign, "foreign_gather", "gather_main", "cs_5_1", g_blobs.foreign_gather) &&
                     one(shaders::kForeign, "foreign_build", "build_main", "cs_5_1", g_blobs.foreign_build) &&
+                    one(shaders::kHudSteady, "score_mark", "mark_main", "cs_5_1", g_blobs.score_mark) &&
+                    one(shaders::kHudSteady, "score_block", "block_main", "cs_5_1", g_blobs.score_block) &&
+                    one(shaders::kHudSteady, "score_label", "label_main", "cs_5_1", g_blobs.score_label) &&
+                    one(shaders::kHudSteady, "score_link", "link_main", "cs_5_1", g_blobs.score_link) &&
+                    one(shaders::kHudSteady, "score_tally", "tally_main", "cs_5_1", g_blobs.score_tally) &&
+                    one(shaders::kHudSteady, "score_settle", "settle_main", "cs_5_1", g_blobs.score_settle) &&
+                    one(shaders::kHudSteady, "score_hold", "hold_main", "cs_5_1", g_blobs.score_hold) &&
+                    one(shaders::kBend, "bend", "main", "cs_5_1", g_blobs.bend) &&
+                    one(shaders::kPieces, "pieces_count", "count_main", "cs_5_1", g_blobs.pieces_count) &&
+                    one(shaders::kPieces, "pieces_build", "build_main", "cs_5_1", g_blobs.pieces_build) &&
                     one(shaders::kBlit, "blit_vs", "vs_main", "vs_5_1", g_blobs.blit_vs) &&
                     one(shaders::kBlit, "blit_ps", "ps_main", "ps_5_1", g_blobs.blit_ps) &&
                     one(shaders::kBlit, "compose_ps", "ps_compose", "ps_5_1", g_blobs.compose_ps) &&
@@ -609,6 +626,11 @@ struct Dev {
     ComPtr<ID3D12RootSignature> cs_rs, gfx_rs;
     ComPtr<ID3D12PipelineState> pso_depth_copy, pso_depth_convert, pso_fill, pso_coverage, pso_mask, pso_near_mask, pso_blit, pso_compose;
     ComPtr<ID3D12PipelineState> pso_foreign_clear, pso_foreign_gather, pso_foreign_build;  // kForeign
+    ComPtr<ID3D12PipelineState> pso_score_mark, pso_score_block, pso_score_label, pso_score_link, pso_score_tally, pso_score_settle, pso_score_hold;  // kHudSteady
+    ComPtr<ID3D12PipelineState> pso_bend;                         // kBend
+    ComPtr<ID3D12Resource> bend_cells[2], bend_matrix;
+    uint32_t bend_w = 0, bend_h = 0;
+    ComPtr<ID3D12PipelineState> pso_pieces_count, pso_pieces_build;  // kPieces
     ComPtr<ID3D12Resource> foreign_bins;  // kForeign's colour tables
     ComPtr<ID3D12PipelineState> pso_overlay, pso_paste, pso_scrub;  // kOverlay and ps_paste (Warp::overlay_after), kScrub (scrub_overlay)
     DXGI_FORMAT paste_format = DXGI_FORMAT_UNKNOWN;
@@ -736,6 +758,7 @@ struct Frame {
     ComPtr<ID3D12Resource> ui, out, mask, depth;  // warp in the game's frames
     ComPtr<ID3D12Resource> shown_map, drawn_map;  // kCarry's
     ComPtr<ID3D12Resource> gen;                // warp in the game's frames: what Latewarp moves of a picture frame generation made
+    ComPtr<ID3D12Resource> frame_scrub;        // the finished frame with the overlays taken out, for kForeign
     ComPtr<ID3D12Resource> scrub;              // the picture Latewarp moves with the overlays taken out (kScrub)
     // Only coverage can carry over to interpolated pictures. Keep an adjacent
     // difference mask until the GPU has validated the new one, never old UI colours.
@@ -795,13 +818,41 @@ TagRing g_tags_hudless, g_tags_depth, g_tags_motion, g_tags_ui, g_tags_alpha;
 // The picture right after the game's HUD draw (Warp::capture_with_hud), indexed like the HUD-less copy taken just before that draw.
 TagRing g_tags_hud_pic;
 // The picture the game's last pass to the screen reads, when its colours are not the frame's: right before the HUD draws onto it, and right before
-// that pass (Warp::capture_foreign). The same game frame index for both.
-TagRing g_tags_foreign_before, g_tags_foreign_after;
+// that pass (Warp::capture_foreign). Which belong together and to which frame: hud_pairs.h. Guarded by g_tags_mutex.
+struct ForeignPairs {
+    PairBook<kSlots> book;
+    ComPtr<ID3D12Resource> tex[kSlots][2];  // before the HUD, with it
+    uint64_t key[kSlots] = {};              // the group of draws it was copied before (hud_start.h), 0: by the simpler rule
+    // For the log, since its last line. renamed: pairs whose number at recording time was another frame's, which is what mixed two frames up.
+    uint64_t shown = 0, none = 0, renamed = 0, no_slot = 0, taken = 0;
+    int64_t log_at = 0;
+} g_foreign, g_pieces;  // g_pieces: the back buffer before the HUD pieces that come ahead of a screen effect, and with them (Warp::capture_pieces)
+// What stays on the screen while the camera turns: this frame's cells against an earlier frame's (kHudSteady).
+struct HudScoring {
+    ComPtr<ID3D12Resource> cells[2], steady, sums, readback;
+    uint32_t cw = 0, ch = 0;
+    int kept = 0;  // cells[kept] is the earlier frame's
+    bool have = false;
+    camera::Pose pose;
+    int64_t time = 0, last = 0;  // the earlier frame's; the last frame's
+    struct Pending {
+        bool on = false, compared = false;
+        uint64_t key = 0;
+        uint32_t total = 0;
+    } pending[kSlots];
+    // For the log, since its last line.
+    uint64_t pairs = 0, compared = 0, no_camera = 0, small_turn = 0, cut = 0;
+    double share = 0.0, held = 0.0, turn_px = 0.0;
+    float share_most = 0.0f, held_most = 0.0f;
+} g_score;  // on the present thread
+std::atomic<int> g_foreign_open{0};       // copies on lists that have not gone to the queue yet
+std::atomic<int64_t> g_bring_shown_qpc{0};  // the last frame HSF's own Streamline route showed (Warp::frame_shown)
 // The newest indexed HUD-less snapshot: its frame index and when it was taken (capture_with_hud gives its copy the same index).
 std::atomic<uint32_t> g_hudless_index{0};
 std::atomic<int64_t> g_hudless_qpc{0};
 std::atomic<uint64_t> g_pair_copies{0};  // capture_with_hud's copies (game threads), for the log
 std::atomic<int64_t> g_sl_depth_qpc{0};
+std::atomic<int64_t> g_bring_depth_qpc{0};  // the last depth from Warp::bring_depth
 std::atomic<int64_t> g_snapshot_depth_qpc{0};
 
 struct DepthEntry {
@@ -874,6 +925,7 @@ std::atomic<bool> g_other_proven{false};
 // BLACKTAIL: the copy before the first one differed in 98% of the screen, steadily and softly, while the frame numbers matched).
 std::atomic<int> g_copy_skip[kHudSources];
 constexpr int kMaxCopySkip = 4;
+int copy_skip_now() { return g_copy_skip[int(HudSource::pattern_backbuffer)].load(std::memory_order_relaxed); }
 constexpr uint32_t kMixedDrop = 3;      // rests in a row, each after a stretch with right and wrong pictures mixed
 constexpr uint32_t kGoodStretch = 300;  // this many right ones since the last rest: the copy is fine, the counts start over
 constexpr uint32_t kDropAfter = 40;
@@ -1056,6 +1108,7 @@ constexpr uint32_t kFgLatePlaces = 2;
 
 void bury(ComPtr<ID3D12Resource>&& r);
 void drop_overlay();
+void drop_foreign();
 void log_guesses();
 
 void track_fg() {
@@ -1066,11 +1119,12 @@ void track_fg() {
             // Retain fresh game tags that arrived during the NGX activity timeout.
             std::lock_guard<std::mutex> lock(g_tags_mutex);
             g_snapshot_depth_qpc = 0;
-            for (auto* ring : {&g_tags_hudless, &g_tags_depth, &g_tags_motion, &g_tags_ui, &g_tags_alpha, &g_tags_hud_pic, &g_tags_foreign_before, &g_tags_foreign_after})
+            for (auto* ring : {&g_tags_hudless, &g_tags_depth, &g_tags_motion, &g_tags_ui, &g_tags_alpha, &g_tags_hud_pic})
                 for (auto& e : ring->e) {
                     if (e.snapshot) bury(std::move(e.res));
                     if (e.snapshot || e.qpc <= last_fg || ms_since(e.qpc) > 100.0) e = {};
                 }
+            drop_foreign();
         }
         g_fg = {};
         g_fg.on = on;
@@ -1645,6 +1699,7 @@ bool latch_once() {
     const int64_t now = qpc_now();
     camera::record_mouse(now, x, y);
     camera::record_stick(now);
+    draw_ahead::Tick(now);
     // Moved, not just nudged: a few counts from where it last moved (sensor noise, a bumped desk stay below).
     static int64_t anchor_x = 0, anchor_y = 0;
     const int64_t moved = (x > anchor_x ? x - anchor_x : anchor_x - x) + (y > anchor_y ? y - anchor_y : anchor_y - y);
@@ -1903,8 +1958,10 @@ void teardown() {
         std::lock_guard<std::mutex> lock(g_tags_mutex);
         g_tags_hudless = TagRing{};
         g_tags_hud_pic = TagRing{};
-        g_tags_foreign_before = TagRing{};
-        g_tags_foreign_after = TagRing{};
+        g_foreign = ForeignPairs{};
+        g_score = HudScoring{};
+        g_pieces = ForeignPairs{};
+        g_foreign_open = 0;
         g_tags_depth = TagRing{};
         g_tags_motion = TagRing{};
         g_tags_ui = TagRing{};
@@ -1946,6 +2003,19 @@ void teardown() {
     g_dev.pso_foreign_clear.Reset();
     g_dev.pso_foreign_gather.Reset();
     g_dev.pso_foreign_build.Reset();
+    g_dev.pso_score_mark.Reset();
+    g_dev.pso_score_block.Reset();
+    g_dev.pso_score_label.Reset();
+    g_dev.pso_score_link.Reset();
+    g_dev.pso_score_tally.Reset();
+    g_dev.pso_score_settle.Reset();
+    g_dev.pso_score_hold.Reset();
+    g_dev.pso_bend.Reset();
+    for (auto& c : g_dev.bend_cells) c.Reset();
+    g_dev.bend_matrix.Reset();
+    g_dev.bend_w = g_dev.bend_h = 0;
+    g_dev.pso_pieces_count.Reset();
+    g_dev.pso_pieces_build.Reset();
     g_dev.foreign_bins.Reset();
     g_dev.pso_mask.Reset();
     g_dev.pso_blit.Reset();
@@ -2074,6 +2144,14 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     else
         g_dev.foreign_bins = make_buffer(3 * 256 * 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                          L"HSF Reflex 2 HUD colour tables");
+    if (FAILED(compute_pso(g_blobs.score_mark.Get(), g_dev.pso_score_mark)) || FAILED(compute_pso(g_blobs.score_block.Get(), g_dev.pso_score_block)) ||
+        FAILED(compute_pso(g_blobs.score_label.Get(), g_dev.pso_score_label)) || FAILED(compute_pso(g_blobs.score_link.Get(), g_dev.pso_score_link)) ||
+        FAILED(compute_pso(g_blobs.score_tally.Get(), g_dev.pso_score_tally)) || FAILED(compute_pso(g_blobs.score_settle.Get(), g_dev.pso_score_settle)) ||
+        FAILED(compute_pso(g_blobs.score_hold.Get(), g_dev.pso_score_hold)))
+        g_dev.pso_score_mark.Reset();
+    if (FAILED(compute_pso(g_blobs.bend.Get(), g_dev.pso_bend))) g_dev.pso_bend.Reset();
+    if (FAILED(compute_pso(g_blobs.pieces_count.Get(), g_dev.pso_pieces_count)) || FAILED(compute_pso(g_blobs.pieces_build.Get(), g_dev.pso_pieces_build)))
+        g_dev.pso_pieces_build.Reset();
     if (FAILED(hr = compute_pso(g_blobs.mask.Get(), g_dev.pso_mask))) return fail("CreateComputePipelineState (mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.near_mask.Get(), g_dev.pso_near_mask))) return fail("CreateComputePipelineState (near mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.character_mask.Get(), g_dev.pso_character_mask)))
@@ -2220,12 +2298,13 @@ struct Overlay {
     int64_t log_at = 0;
     // Its own command lists, run on the game's queue after ReShade's: recording into ReShade's immediate list changed its descriptor heaps, and ReShade then
     // drew its overlay (HSF's menu and overlay with it) with HSF's heap, so nothing showed (2026-12-20, Village).
-    ComPtr<ID3D12CommandAllocator> alloc[4];
+    static constexpr int kAllocs = 12;  // up to three lists a frame (the depth too, Warp::bring_depth), four frames deep
+    ComPtr<ID3D12CommandAllocator> alloc[kAllocs];
     ComPtr<ID3D12GraphicsCommandList> list;
     ID3D12CommandList* exec = nullptr;
     ComPtr<ID3D12Fence> fence;
     HANDLE event = nullptr;
-    uint64_t value = 0, alloc_value[4] = {};
+    uint64_t value = 0, alloc_value[kAllocs] = {};
     int next_alloc = 0;
 } g_ov;
 
@@ -2260,7 +2339,7 @@ void submit_overlay_list(ID3D12CommandQueue* queue) {
     queue->ExecuteCommandLists(1, &g_ov.exec);
     queue->Signal(g_ov.fence.Get(), ++g_ov.value);
     g_ov.alloc_value[k] = g_ov.value;
-    g_ov.next_alloc = (k + 1) % 4;
+    g_ov.next_alloc = (k + 1) % Overlay::kAllocs;
 }
 
 void drop_overlay_locked() {
@@ -2362,9 +2441,11 @@ void paste_overlay(ID3D12GraphicsCommandList* L, Slot& s, uint32_t w, uint32_t h
 
 // Before the warp: the picture it moves without the overlays ReShade drew into the real frame (kScrub). Returns the picture to warp: `picture` itself when
 // there is no fresh layer or no overlay showed lately. `state`: the picture's state, also its state afterwards.
-ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_index, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, uint32_t w, uint32_t h) {
+ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_index, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, uint32_t w, uint32_t h,
+                              bool finished_frame = false) {
     Frame& f = g_frame;
-    if (!g_dev.pso_scrub || !f.scrub || !picture) return picture;
+    ID3D12Resource* const out = finished_frame ? f.frame_scrub.Get() : f.scrub.Get();
+    if (!g_dev.pso_scrub || !out || !picture) return picture;
     std::lock_guard<std::mutex> lock(g_ov.mutex);
     if (g_ov.ready < 0 || g_ov.w != w || g_ov.h != h || ms_since(g_ov.built_qpc) > kOverlayFreshMs || !g_ov.counts) return picture;
     // Both layers' last counts (the newest may still be on the GPU): no overlay in either, nothing to take out.
@@ -2374,14 +2455,14 @@ ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_i
     const int j = g_ov.ready;
     s.held[7] = g_ov.layer[j];
     s.held[9] = g_ov.clean;
-    const UINT base = kScrubBase + slot_index * kScrubSetSize;
+    const UINT base = kScrubBase + (slot_index * 2 + (finished_frame ? 1 : 0)) * kScrubSetSize;
     write_srv(base + 0, g_ov.clean.Get(), typed_format(g_ov.format));
     write_srv(base + 1, g_ov.layer[j].Get(), kWarpFormat);
     const D3D12_RESOURCE_DESC pd = picture->GetDesc();
     write_srv(base + 2, picture, typed_format(pd.Format));
-    write_uav(base + 4, f.scrub.Get(), kWarpFormat);
+    write_uav(base + 4, out, kWarpFormat);
     if (state != kNpsr && state != kAllSrv) barrier(L, picture, state, kNpsr);
-    barrier(L, f.scrub.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    barrier(L, out, kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
     L->SetDescriptorHeaps(1, heaps);
     L->SetComputeRootSignature(g_dev.cs_rs.Get());
@@ -2391,10 +2472,10 @@ ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_i
     L->SetComputeRootDescriptorTable(2, gpu_at(base + 4));
     L->SetPipelineState(g_dev.pso_scrub.Get());
     L->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
-    barrier(L, f.scrub.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
+    barrier(L, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
     if (state != kNpsr && state != kAllSrv) barrier(L, picture, kNpsr, state);
-    ++g_ov.scrubs;
-    return f.scrub.Get();
+    if (!finished_frame) ++g_ov.scrubs;
+    return out;
 }
 
 // Textures that depend on the back buffer size and format (present thread).
@@ -2436,7 +2517,7 @@ bool ensure_fg_snapshots() {
 // The textures of the warp in the game's frames.
 bool ensure_inband_textures() {
     Frame& f = g_frame;
-    if (f.ui && f.out && f.mask && f.depth && f.gen && f.scrub) return true;
+    if (f.ui && f.out && f.mask && f.depth && f.gen && f.scrub && f.frame_scrub) return true;
     const auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const auto rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     f.ui = make_texture(f.w, f.h, kWarpFormat, uav | rt, kAllSrv, L"HSF Reflex 2 UI layer");
@@ -2447,7 +2528,8 @@ bool ensure_inband_textures() {
     f.mask = make_texture(f.w, f.h, kMaskFormat, uav, kAllSrv, L"HSF Reflex 2 weapon mask");
     f.depth = make_texture(f.w, f.h, kWarpDepthFormat, uav, kNpsr, L"HSF Reflex 2 depth");
     f.scrub = make_texture(f.w, f.h, kWarpFormat, uav, kNpsr, L"HSF Reflex 2 picture without the overlays");
-    return f.ui && f.out && f.mask && f.depth && f.gen && f.scrub;
+    f.frame_scrub = make_texture(f.w, f.h, kWarpFormat, uav, kNpsr, L"HSF Reflex 2 finished frame without the overlays");
+    return f.ui && f.out && f.mask && f.depth && f.gen && f.scrub && f.frame_scrub;
 }
 
 // Records a copy of subresource 0 of `src` (in `state`) into `dst`, restoring both states.
@@ -2583,6 +2665,9 @@ struct Prep {
     bool pair = false;              // the HUD mask compares hud_pic with the HUD-less picture, not the finished frame
     TagEntry foreign_before, foreign_after;  // the picture in the game's colours before and with its HUD (Warp::capture_foreign)
     bool foreign = false;                    // the HUD-less picture is rebuilt from them (kForeign)
+    uint64_t score_key = 0;  // the group of draws the pair was copied before (hud_start.h)
+    bool hud_known = false;  // the HUD-less picture differs only where the HUD was found by what stays on the screen (kHudSteady)
+    bool pieces = false;                     // they are the back buffer before and with the HUD pieces ahead of a screen effect (kPieces)
     int64_t scene_tag = 0;
     D3D12_RESOURCE_STATES sl_state = D3D12_RESOURCE_STATE_COMMON;
     bool sl_has_index = false, sl_stale = false;
@@ -2749,8 +2834,7 @@ FgTag pick_fg_tag(TagRing& ring, uint32_t index, uint32_t place, TagEntry& out, 
     std::lock_guard<std::mutex> lock(g_tags_mutex);
     int match = -1;
     bool newer = false, older = false;
-    const double lifetime = &ring == &g_tags_hudless || &ring == &g_tags_hud_pic || &ring == &g_tags_foreign_before || &ring == &g_tags_foreign_after
-                                ? kDifferenceLifetimeMs : 1000.0;
+    const double lifetime = &ring == &g_tags_hudless || &ring == &g_tags_hud_pic ? kDifferenceLifetimeMs : 1000.0;
     for (int k = 0; k < kTagRing + kSlots; ++k) {
         const TagEntry& e = ring.e[k];
         if (!e.res || !e.has_index || (scene_tag && e.scene_tag != scene_tag)) continue;
@@ -2863,10 +2947,8 @@ bool saving_fg_tags() {
 // on the game's list. The group's first present converts this into its own snapshot.
 bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSource source = HudSource::streamline,
                      const CopyOrigin& origin = {}) {
-    // Both colour snapshots may already be copy sources without being compute shader inputs. Type 3: a colour picture kept in its own format
-    // (Warp::capture_foreign).
-    const bool foreign = t.type == 3;
-    const bool color = t.type == 2 || foreign;
+    // Both colour snapshots may already be copy sources without being compute shader inputs.
+    const bool color = t.type == 2;
     if (!t.has_index || !t.list || !saving_fg_tags() ||
         t.state == ~0u || (!color && !(t.state & kNpsr)) || t.list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
     std::shared_lock<std::shared_mutex> device(g_dev_lock, std::try_to_lock);
@@ -2880,13 +2962,7 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSo
     auto format = d.Format;
     uint32_t width = uint32_t(d.Width), height = d.Height;
     HudCopy copy;
-    if (foreign) {
-        std::lock_guard<std::mutex> lock(g_hud_mutex);
-        if (!g_frame.bb_copy || d.Width != g_frame.w || d.Height != g_frame.h || format_family(format) == format_family(g_frame.format)) return false;
-        // Only formats a view reads as they are (typeless ones would need a guess).
-        if (format != DXGI_FORMAT_R11G11B10_FLOAT && format != DXGI_FORMAT_R16G16B16A16_FLOAT && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
-            format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM) return false;
-    } else if (color) {
+    if (color) {
         std::lock_guard<std::mutex> lock(g_hud_mutex);
         if (!g_frame.bb_copy) return false;
         copy = hud_copy(t.resource, t.extent);
@@ -2943,7 +3019,7 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSo
     } else e = {};
     if (!e.res) {
         e.res = make_texture(width, height, format, D3D12_RESOURCE_FLAG_NONE, kNpsr,
-                                     scene_tag ? L"HSF Reflex 2 picture before interpolation" : foreign ? L"HSF Reflex 2 picture in the game's colours" :
+                                     scene_tag ? L"HSF Reflex 2 picture before interpolation" :
                                      color ? L"HSF Reflex 2 tagged scene" :
                                      t.type == 0 ? L"HSF Reflex 2 tagged depth" : L"HSF Reflex 2 tagged motion");
         if (!e.res) { e = {}; return false; }
@@ -2960,6 +3036,62 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSo
     e.source = source;
     e.origin = origin;
     e.read_until = 0;
+    return true;
+}
+
+// The kept pairs go (frame generation stopped). Under g_tags_mutex.
+void drop_foreign() {
+    for (ForeignPairs* set : {&g_foreign, &g_pieces}) {
+        for (auto& pair : set->tex)
+            for (auto& t : pair)
+                if (t) bury(std::move(t));
+        set->book.Clear();
+    }
+    g_foreign_open = 0;
+}
+
+// Copies the picture in the game's own colours before (`with_hud` false) or after its HUD on the game's list; the two on one list make a pair (hud_pairs.h).
+// g_pieces: the back buffer itself, before and after its first HUD pieces (kPieces).
+bool copy_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint32_t said, bool with_hud, ForeignPairs& set, uint64_t key = 0) {
+    const bool pieces = &set == &g_pieces;
+    if (!saving_fg_tags() || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+    std::shared_lock<std::shared_mutex> device(g_dev_lock, std::try_to_lock);
+    if (!device.owns_lock() || !g_dev.ready.load()) return false;
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev))) || (dev.Get() != g_dev.dev.Get() && dev.Get() != g_dev.native)) return false;
+    const auto d = texture->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1 || d.MipLevels != 1) return false;
+    auto format = d.Format;
+    {
+        std::lock_guard<std::mutex> lock(g_hud_mutex);
+        if (!g_frame.bb_copy || d.Width != g_frame.w || d.Height != g_frame.h || (format_family(format) == format_family(g_frame.format)) != pieces) return false;
+        if (pieces) format = typed_format(g_frame.format);
+        // Only formats a view reads as they are (typeless ones would need a guess).
+        if (!pieces && format != DXGI_FORMAT_R11G11B10_FLOAT && format != DXGI_FORMAT_R16G16B16A16_FLOAT && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+            format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM) return false;
+    }
+    std::lock_guard<std::mutex> lock(g_tags_mutex);
+    const int64_t now = qpc_now(), oldest = now - int64_t(kDifferenceLifetimeMs * double(qpc_freq()) / 1000.0);
+    const int slot = with_hud ? set.book.End(list) : set.book.Begin(list, said, now, oldest, g_dev.fence->GetCompletedValue());
+    if (slot < 0) {
+        if (!with_hud) ++set.no_slot;
+        return false;
+    }
+    auto& copy = set.tex[slot][with_hud];
+    if (copy) {
+        const auto old = copy->GetDesc();
+        if (old.Width != d.Width || old.Height != d.Height || old.Format != format) bury(std::move(copy));
+    }
+    if (!copy) copy = make_texture(uint32_t(d.Width), d.Height, format, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"HSF Reflex 2 picture in the game's colours");
+    if (!copy) {
+        set.book.Drop(slot);
+        return false;
+    }
+    record_copy(list, texture, D3D12_RESOURCE_STATES(state), copy.Get(), nullptr);
+    if (!with_hud) {
+        set.key[slot] = key;
+        ++g_foreign_open;
+    }
     return true;
 }
 
@@ -2999,6 +3131,29 @@ void read_depth_probes(int oldest, uint64_t done) {
         }
         s.probe_qpc = 0;
     }
+}
+
+// The counts of a comparison whose list the GPU has finished.
+void read_hud_score(int slot) {
+    auto& w = g_score.pending[slot];
+    if (!w.on) return;
+    w.on = false;
+    void* ptr = nullptr;
+    const D3D12_RANGE range{SIZE_T(slot) * 32, SIZE_T(slot) * 32 + 32};
+    if (!g_score.readback || FAILED(g_score.readback->Map(0, &range, &ptr)) || !ptr) return;
+    const uint32_t* v = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(ptr) + slot * 32);
+    const float share = w.total ? float(v[0]) / float(w.total) : 0.0f, held = w.total ? float(v[1]) / float(w.total) : 0.0f;
+    const D3D12_RANGE none{0, 0};
+    g_score.readback->Unmap(0, &none);
+    ++g_score.pairs;
+    g_score.share += share;
+    g_score.share_most = std::max(g_score.share_most, share);
+    g_score.held += held;
+    g_score.held_most = std::max(g_score.held_most, held);
+    if (!w.compared) return;
+    ++g_score.compared;
+    std::lock_guard<std::mutex> lock(hud::g_start_mutex);
+    hud::g_start.Judge(w.key, share);
 }
 
 // Takes a free slot, resets its list and picks this frame's HUD-less picture, depth and camera.
@@ -3106,13 +3261,17 @@ void log_guesses() {
                  g.used.off / n, g.used.most, g.used.beyond / n, (unsigned long long)g.used.times, g.held.off / n, g.held.most, g.held.beyond / n, (unsigned long long)g.held.times,
                  g.before.off / n, g.before.most, g.before.beyond / n, (unsigned long long)g.before.times);
             const camera::Answered a = camera::answered();
-            char side[2][120];
+            char side[2][180];
             for (int k = 0; k < 2; ++k) {
                 if (a.ok[k])
                     std::snprintf(side[k], sizeof(side[k]), "%.0f ms late, %.0f%% carried over, %.4f degrees %s, trusted %.0f%%", a.lag_ms[k], a.carry[k] * 100.0f,
-                                  a.stick ? a.gain[k] * 1000.0f * 32767.0f : a.gain[k], a.stick ? "a second at full stick" : "a count", a.share[k] * 100.0f);
+                                  a.gain[k], a.stick ? "a second at full stick" : "a count", a.share[k] * 100.0f);
                 else
                     std::snprintf(side[k], sizeof(side[k]), "no match");
+                if (a.stick && a.curve[k]) {
+                    const size_t used = std::strlen(side[k]);
+                    std::snprintf(side[k] + used, sizeof(side[k]) - used, " (response curve %d, ramp %d ms)", a.curve[k], a.ramp_ms[k]);
+                }
             }
             logf(Log::info, "turn guesses, the input: %.0f%% of each guess came from it on average; the %s turns the camera sideways %s; up and down %s; held back %llu times for a slowing turn, "
                  "%llu for the mouse, %llu for the stick", g.by_input / n * 100.0, a.stick ? "stick" : "mouse", side[0], side[1],
@@ -3147,6 +3306,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     }
     for (auto& r : s.held) r.Reset();
     read_depth_probes(slot_index, done);
+    read_hud_score(slot_index);
     if (s.stats_pending) {
         void* ptr = nullptr;
         D3D12_RANGE range{0, kStatsAlloc};
@@ -3239,6 +3399,15 @@ bool begin_frame(Prep& p, WarpStatus& st) {
                         p.sl_state = tag.state;
                         f.color_source = tag.source;
                         f.color_origin = tag.origin;
+                        if (tag.source == HudSource::pattern_backbuffer && g_settings.hud_pieces && copy_skip_now() >= 2) {
+                            std::lock_guard<std::mutex> lock(g_tags_mutex);
+                            const int k = g_pieces.book.Take(p.present_index, qpc_now() - int64_t(kDifferenceLifetimeMs * double(qpc_freq()) / 1000.0), g_dev.fence_next + 1);
+                            if (k >= 0 && g_pieces.tex[k][0] && g_pieces.tex[k][1]) {
+                                p.foreign_before.res = g_pieces.tex[k][0];
+                                p.foreign_after.res = g_pieces.tex[k][1];
+                                p.pieces = true;
+                            }
+                        }
                         // The same frame's picture right after its HUD draw: with the HUD-less copy, a pair that differs only by the HUD.
                         TagEntry pic;
                         const FgTag with_hud = g_settings.hud_pair ? pick_fg_tag(g_tags_hud_pic, p.present_index, place, pic) : FgTag::none;
@@ -3248,17 +3417,22 @@ bool begin_frame(Prep& p, WarpStatus& st) {
                 }
             }
             // Else the HUD drawn onto a picture in the game's own colours: the frame's HUD-less picture is rebuilt from the copies before and with it.
-            if (!own_color && !p.sl_res && g_settings.hud_enable && g_dev.pso_foreign_clear) {
-                TagEntry before, with;
-                const FgTag a = pick_fg_tag(g_tags_foreign_before, p.present_index, place, before);
-                const FgTag b = (a == FgTag::found || a == FgTag::late) ? pick_fg_tag(g_tags_foreign_after, p.present_index, place, with) : FgTag::none;
-                if ((b == FgTag::found || b == FgTag::late) && before.snapshot && with.snapshot && before.res->GetDesc().Format == with.res->GetDesc().Format) {
-                    p.foreign_before = before;
-                    p.foreign_after = with;
+            // Only on the group's last picture, the game's own frame: the rebuilt picture takes its colours from the picture on screen, and the HUD mask and the fill
+            // after the warp need the game's frame. Rebuilt from a generated picture, a third to two thirds of the screen passed for HUD while the camera turned, and the
+            // fill took its pixels from the wrong place (2026-12-22, RE Village). Generated pictures go on with the frame before.
+            if (!own_color && g_fg.cadence.original() && !p.sl_res && g_settings.hud_enable && g_dev.pso_foreign_clear) {
+                std::lock_guard<std::mutex> lock(g_tags_mutex);
+                const int64_t oldest = qpc_now() - int64_t(kDifferenceLifetimeMs * double(qpc_freq()) / 1000.0);
+                const int k = g_foreign.book.Take(p.present_index, oldest, g_dev.fence_next + 1);
+                if (k >= 0 && g_foreign.tex[k][0] && g_foreign.tex[k][1] && g_foreign.tex[k][0]->GetDesc().Format == g_foreign.tex[k][1]->GetDesc().Format) {
+                    p.foreign_before.res = g_foreign.tex[k][0];
+                    p.foreign_after.res = g_foreign.tex[k][1];
                     p.foreign = true;
-                    p.scene_tag = before.qpc;
+                    p.score_key = g_foreign.key[k];
+                    p.scene_tag = g_foreign.book[k].time;
                     f.color_source = HudSource::pattern_merge;
-                    f.color_origin = before.origin;
+                    f.color_origin = {};
+                    ++g_foreign.taken;
                 }
             }
             const bool own = own_color || p.sl_res != nullptr || p.foreign;
@@ -3519,6 +3693,118 @@ void prepare_fg_mask(Frame& f, uint32_t index, bool native) {
     f.previous_ok = true;
 }
 
+// Which of the things drawn since the picture was copied stay on the screen while the camera turns (kHudSteady): this frame's are compared with an earlier frame's once the
+// camera has turned far enough between the two. True: g_score.steady is there for kForeign.
+bool record_hud_steady(Prep& p) {
+    constexpr float kLeastTurn = 40.0f;  // pixels at the middle of the picture: ten cells, so that a long bar of the HUD does not only move onto itself
+    HudScoring& w = g_score;
+    if (!g_settings.hud_finder || !g_dev.pso_score_mark || !p.foreign) return false;
+    const uint32_t cw = (p.w + 3) / 4, ch = (p.h + 3) / 4, bw = (cw + 7) / 8, bh = (ch + 7) / 8, cell_bytes = cw * ch * 4, sum_bytes = 16 + bw * bh * 16;
+    if (!w.sums || w.cw != cw || w.ch != ch) {
+        const auto fresh = [](ComPtr<ID3D12Resource>& b, UINT64 bytes) {
+            if (b) bury(std::move(b));
+            b = make_buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, L"HSF Reflex 2 HUD cells");
+        };
+        fresh(w.cells[0], cell_bytes);
+        fresh(w.cells[1], cell_bytes);
+        fresh(w.steady, shaders::kHudSteadyParts * cell_bytes);
+        fresh(w.sums, sum_bytes);
+        if (!w.readback)
+            w.readback = make_buffer(32 * kSlots, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"HSF Reflex 2 HUD counts readback");
+        w.have = false;
+        w.cw = cw;
+        w.ch = ch;
+    }
+    if (!w.cells[0] || !w.cells[1] || !w.steady || !w.sums || !w.readback) return false;
+    const bool camera = p.cam_match == 2 && p.cam.orientation_ok && p.cam.vfov > 0.05f && p.cam.vfov < 3.0f && !p.cam.ngx;
+    const float ty = camera ? std::tan(p.cam.vfov * 0.5f) : 1.0f, tx = ty * float(p.w) / float(p.h);
+    const camera::Pose pose = camera ? camera::pose_of(p.cam) : camera::Pose{};
+    const int64_t now = qpc_now();
+    bool compare = false, keep = false;  // keep: the earlier frame stays the one to compare with, the camera has not turned far enough yet
+    float rest = 0.0f;                   // the camera rests: seconds since the last frame
+    camera::Shift turn;
+    if (!camera) {
+        ++w.no_camera;
+        w.have = false;
+    } else if (w.have && qpc_ms(now - w.time) < 600.0) {
+        turn = camera::step_between(w.pose, pose);
+        const float px = turn.ok ? std::hypot(std::tan(turn.yaw) / tx * 0.5f * float(p.w), std::tan(turn.pitch) / ty * 0.5f * float(p.h)) : 1e9f;
+        if (px < kLeastTurn) {
+            keep = true;
+            ++w.small_turn;
+            if (px < 3.0f) rest = std::min(0.1f, float(qpc_ms(now - w.last)) * 0.001f);
+        } else if (std::fabs(turn.yaw) > 0.45f * std::atan(tx) * 2.0f || std::fabs(turn.pitch) > 0.45f * std::atan(ty) * 2.0f || !turn.ok) {
+            ++w.cut;  // hardly any scenery in common
+        } else {
+            compare = true;
+            w.turn_px += px;
+        }
+    }
+    w.last = now;
+    ID3D12GraphicsCommandList* L = p.L;
+    const int cur = w.kept ^ 1;
+    const DXGI_FORMAT pic = p.foreign_before.res->GetDesc().Format;
+    write_srv(p.base + kScoreSrv + 0, p.foreign_before.res.Get(), pic);
+    write_srv(p.base + kScoreSrv + 1, p.foreign_after.res.Get(), pic);
+    write_uav_raw(p.base + kScoreUav + 0, w.cells[cur].Get(), cell_bytes);
+    write_uav_raw(p.base + kScoreUav + 1, w.cells[w.kept].Get(), cell_bytes);
+    write_uav_raw(p.base + kScoreUav + 2, w.steady.Get(), shaders::kHudSteadyParts * cell_bytes);
+    write_uav_raw(p.base + kScoreUav + 3, w.sums.Get(), sum_bytes);
+    barrier(L, w.sums.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    L->CopyBufferRegion(w.sums.Get(), 0, g_dev.zeros.Get(), 0, 16);
+    barrier(L, w.sums.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
+    L->SetDescriptorHeaps(1, heaps);
+    L->SetComputeRootSignature(g_dev.cs_rs.Get());
+    struct {
+        uint32_t w, h, cw, ch;
+        float tx, ty, yaw, pitch;
+        uint32_t compare;
+        float rest;
+        uint32_t pad[2];
+    } c{p.w, p.h, cw, ch, tx, ty, turn.yaw, turn.pitch, compare ? 1u : 0u, rest, {}};
+    L->SetComputeRoot32BitConstants(0, 12, &c, 0);
+    L->SetComputeRootDescriptorTable(1, gpu_at(p.base + kScoreSrv));
+    L->SetComputeRootDescriptorTable(2, gpu_at(p.base + kScoreUav));
+    D3D12_RESOURCE_BARRIER all{};
+    all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    const auto pass = [&](ID3D12PipelineState* pso) {
+        L->SetPipelineState(pso);
+        L->Dispatch(bw, bh, 1);
+        L->ResourceBarrier(1, &all);
+    };
+    pass(g_dev.pso_score_mark.Get());
+    if (compare) pass(g_dev.pso_score_block.Get());
+    pass(g_dev.pso_score_label.Get());
+    pass(g_dev.pso_score_link.Get());
+    pass(g_dev.pso_score_tally.Get());
+    pass(g_dev.pso_score_settle.Get());
+    pass(g_dev.pso_score_hold.Get());
+    barrier(L, w.sums.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    L->CopyBufferRegion(w.readback.Get(), UINT64(p.slot_index) * 32, w.sums.Get(), 0, 16);
+    barrier(L, w.sums.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    w.pending[p.slot_index] = {true, compare, p.score_key, cw * ch};
+    if (!keep && camera) {
+        w.kept = cur;
+        w.have = true;
+        w.pose = pose;
+        w.time = now;
+    }
+    return true;
+}
+
+void log_hud_score() {
+    HudScoring& w = g_score;
+    if (w.pairs)
+        logf(Log::info, "HUD, what stays on the screen, last 10 s: %llu pairs read, %.2f%% of the screen drawn over after the copy on average, at most %.2f%%; %.2f%% of the screen stays and "
+             "is held still, at most %.2f%% (the rest goes with the scenery); %llu compared after a turn of %.0f pixels on average, %llu waited for a longer turn, %llu turned too far, "
+             "%llu without a camera", (unsigned long long)w.pairs, 100.0 * w.share / double(w.pairs), 100.0f * w.share_most, 100.0 * w.held / double(w.pairs), 100.0f * w.held_most,
+             (unsigned long long)w.compared, w.compared ? w.turn_px / double(w.compared) : 0.0, (unsigned long long)w.small_turn, (unsigned long long)w.cut, (unsigned long long)w.no_camera);
+    w.pairs = w.compared = w.no_camera = w.small_turn = w.cut = 0;
+    w.share = w.held = w.turn_px = 0.0;
+    w.share_most = w.held_most = 0.0f;
+}
+
 // Frame copy, HUD-less copy, the warp's depth (into `depth_target`), HUD layer (into `ui_target`) and no-warp
 // mask (into `mask_target`). The back buffer goes from t_bb_state (PRESENT at the present event) to `bb_after`.
 void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_target, ID3D12Resource* depth_target,
@@ -3567,17 +3853,24 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         if (!f.foreign_out || f.foreign_out->GetDesc().Format != typed_format(f.format))
             f.foreign_out = make_texture(f.w, f.h, typed_format(f.format), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr, L"HSF Reflex 2 HUD-less picture (rebuilt)");
         if (f.foreign_out) {
+            const bool steady = p.hud_known = record_hud_steady(p);
+            // The finished frame has HSF's and ReShade's menus in it. Left in the rebuilt picture they came back at the edge a turn uncovers, a second time beside the
+            // still ones (2026-12-22, RE Village), and spoiled the colour tables. The HUD mask compares the same picture, or the menus would be HUD.
+            ID3D12Resource* const finished = g_fg.on && g_settings.debug_view == 0 ? scrub_overlay(L, s, UINT(p.slot_index), f.bb_copy.Get(), kNpsr, p.w, p.h, true) : f.bb_copy.Get();
+            const DXGI_FORMAT finished_view = finished == f.bb_copy.Get() ? view_format : kWarpFormat;
+            write_srv(base + kCovSrv + 0, finished, finished_view);
             const DXGI_FORMAT pic = p.foreign_before.res->GetDesc().Format;
             write_srv(base + kForeignSrv + 0, p.foreign_before.res.Get(), pic);
             write_srv(base + kForeignSrv + 1, p.foreign_after.res.Get(), pic);
-            write_srv(base + kForeignSrv + 2, f.bb_copy.Get(), typed_format(f.format));
+            write_srv(base + kForeignSrv + 2, finished, finished_view);
             write_uav(base + kForeignUav + 0, f.foreign_out.Get(), typed_format(f.format));
             write_uav_raw(base + kForeignUav + 1, g_dev.foreign_bins.Get(), 3 * 256 * 8);
+            write_uav_raw(base + kForeignUav + 2, steady ? g_score.steady.Get() : nullptr, steady ? g_score.cw * g_score.ch * 4 : 4);
             ID3D12DescriptorHeap* fh[] = {g_dev.heap.Get()};
             L->SetDescriptorHeaps(1, fh);
             L->SetComputeRootSignature(g_dev.cs_rs.Get());
-            const uint32_t size[2] = {p.w, p.h};
-            L->SetComputeRoot32BitConstants(0, 2, size, 0);
+            const uint32_t size[3] = {p.w, p.h, steady ? 1u : 0u};
+            L->SetComputeRoot32BitConstants(0, 3, size, 0);
             L->SetComputeRootDescriptorTable(1, gpu_at(base + kForeignSrv));
             L->SetComputeRootDescriptorTable(2, gpu_at(base + kForeignUav));
             D3D12_RESOURCE_BARRIER u = {};
@@ -3601,6 +3894,42 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
                 f.scene_tag = p.scene_tag;
             }
             ++g_captures[int(HudSource::pattern_merge)];
+        }
+    }
+    // 2a'. The HUD pieces the game drew ahead of a screen effect are still in that copy: taken out (kPieces).
+    if (p.pieces && p.sl_res && p.hudless && g_dev.pso_pieces_build && g_dev.foreign_bins) {
+        const DXGI_FORMAT typed = typed_format(f.format);
+        if (!f.foreign_out || f.foreign_out->GetDesc().Format != typed)
+            f.foreign_out = make_texture(f.w, f.h, typed, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr, L"HSF Reflex 2 HUD-less picture (rebuilt)");
+        if (f.foreign_out) {
+            write_srv(base + kForeignSrv + 0, p.foreign_before.res.Get(), typed);
+            write_srv(base + kForeignSrv + 1, p.foreign_after.res.Get(), typed);
+            write_srv(base + kForeignSrv + 2, p.hudless, typed);
+            write_uav(base + kForeignUav + 0, f.foreign_out.Get(), typed);
+            write_uav_raw(base + kForeignUav + 1, g_dev.foreign_bins.Get(), 3 * 256 * 8);
+            ID3D12DescriptorHeap* fh[] = {g_dev.heap.Get()};
+            L->SetDescriptorHeaps(1, fh);
+            L->SetComputeRootSignature(g_dev.cs_rs.Get());
+            const uint32_t size[2] = {p.w, p.h};
+            L->SetComputeRoot32BitConstants(0, 2, size, 0);
+            L->SetComputeRootDescriptorTable(1, gpu_at(base + kForeignSrv));
+            L->SetComputeRootDescriptorTable(2, gpu_at(base + kForeignUav));
+            D3D12_RESOURCE_BARRIER u = {};
+            u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            u.UAV.pResource = g_dev.foreign_bins.Get();
+            barrier(L, f.foreign_out.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            L->SetPipelineState(g_dev.pso_foreign_clear.Get());
+            L->Dispatch(6, 1, 1);
+            L->ResourceBarrier(1, &u);
+            L->SetPipelineState(g_dev.pso_pieces_count.Get());
+            L->Dispatch((p.w + 15) / 16, (p.h + 15) / 16, 1);
+            L->ResourceBarrier(1, &u);
+            L->SetPipelineState(g_dev.pso_pieces_build.Get());
+            L->Dispatch((p.w + 15) / 16, (p.h + 15) / 16, 1);
+            barrier(L, f.foreign_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            record_copy(L, f.foreign_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, p.hudless);
+            barrier(L, f.foreign_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kNpsr);
+            ++g_pieces.taken;
         }
     }
     // 2b. The same frame's picture right after its HUD draw (before the game's final pass).
@@ -3763,8 +4092,18 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         struct {
             uint32_t w, h;
             float threshold;
-            uint32_t radius, mode, pad[3];
-        } c{p.w, p.h, std::max(0.001f, g_settings.hud_threshold), uint32_t(std::clamp(g_settings.hud_dilate, 0, 4)), mode, {!pair && g_settings.stand_out ? 1u : 0u, 0, 0}};
+            uint32_t radius, mode, strict, known, unused;
+        } c{};
+        // A HUD found by what stays on the screen is held in full. The check for a soft change of the whole picture (a mod after the copy) took its soft panels and
+        // glows out again, more or fewer of them depending on the scene behind (2026-12-22, RE Village: about a quarter of the HUD).
+        const bool known = g_fg.on && !native && !pair && p.hud_known;
+        c.w = p.w;
+        c.h = p.h;
+        c.threshold = std::max(0.001f, known ? std::min(0.01f, g_settings.hud_threshold) : g_settings.hud_threshold);
+        c.radius = uint32_t(std::clamp(g_settings.hud_dilate, 0, 4));
+        c.mode = mode;
+        c.strict = !pair && !known && g_settings.stand_out ? 1u : 0u;
+        c.known = known ? 1u : 0u;
         L->SetPipelineState(g_dev.pso_coverage.Get());
         L->SetComputeRoot32BitConstants(0, 8, &c, 0);
         L->SetComputeRootDescriptorTable(1, gpu_at(base + kCovSrv));
@@ -3828,13 +4167,13 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
     // 6. First-person cameras: what is nearer than the limit (the hands, the weapon) stays where it is, from the warp's
     //    own depth. (After chasmlol's reflex2-framewarp-reshade, MIT.)
     if (!p.masked && !g_settings.weapon_mask && g_settings.near_exclude > 0.0f && p.depth_source != DepthSource::none &&
-        first_person()) {
+        (first_person() || p.cam.near_still > 0.0f)) {
         write_srv(base + kMaskSrv + 0, depth_target, kWarpDepthFormat);
         struct {
             uint32_t w, h;
             float near_o, far_o, limit;
             uint32_t pad[3];
-        } c{p.w, p.h, p.near_o, p.far_o, g_settings.near_exclude, {0, 0, 0}};
+        } c{p.w, p.h, p.near_o, p.far_o, p.cam.near_still > 0.0f ? p.cam.near_still : g_settings.near_exclude, {0, 0, 0}};
         L->SetPipelineState(g_dev.pso_near_mask.Get());
         L->SetComputeRoot32BitConstants(0, 8, &c, 0);
         L->SetComputeRootDescriptorTable(1, gpu_at(base + kMaskSrv));
@@ -3871,7 +4210,7 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
             c.ref_start = rq - p.cam.input_delay;
         }
     }
-    c.ref_x = rx;
+    c.ref_x = rx + camera::lead_at(rq - p.cam.input_delay);  // the counts the game drew it with: Draw ahead's loan included
     c.ref_y = ry;
     c.ref_qpc = rq;
     constexpr float d2r = 3.14159265358979f / 180.0f;
@@ -3893,7 +4232,7 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
         const float fov = std::clamp(g_settings.fov, 10.0f, 170.0f) * d2r;
         c.vfov = g_settings.fov_horizontal ? 2.0f * std::atan(std::tan(fov * 0.5f) / c.aspect) : fov;
     }
-    c.pitch0 = p.cam_match && p.cam.orientation_ok ? p.cam.pitch : 0.0f;
+    c.pitch0 = p.cam_match && p.cam.orientation_ok ? p.cam.view_pitch() : 0.0f;
     // Turning around a point in front of the camera moves near things differently from far ones: only
     // with the game's depth.
     c.orbit = p.depth_source != DepthSource::none ? p.orbit : 0.0f;
@@ -3968,7 +4307,7 @@ CamParams lerp_cam(const CamParams& a, const CamParams& b, float t) {
 void fg_camera(const Prep& p, CamParams& c) {
     c.grouped = g_fg.on;
     if (!g_fg.on || !p.by_index) return;
-    if (p.depth_match == 2 && c.depth) ++g_fg.paired_depth;
+    if ((p.depth_match == 2 || p.own_copy) && c.depth) ++g_fg.paired_depth;
     if (c.character_mask) ++g_fg.protected_pictures;
     if (!g_fg.current_ok || (!g_fg.current.base.ok && c.base.ok)) {
         g_fg.current = c;
@@ -3984,7 +4323,7 @@ void fg_camera(const Prep& p, CamParams& c) {
                 if (camera::continuous(pose, c.base, c.orbit) && c.base.t - pose.t <= qpc_freq() / 10) {
                     g_fg.prev = {};
                     g_fg.prev.base = pose;
-                    g_fg.prev.pitch0 = old.pitch;
+                    g_fg.prev.pitch0 = old.view_pitch();
                     g_fg.prev.vfov = c.vfov;
                     if (g_settings.use_markers)
                         hooks::frame_ref(old.index, g_fg.prev.ref_x, g_fg.prev.ref_y, g_fg.prev.ref_qpc);
@@ -4261,6 +4600,68 @@ bool record_carry(Prep& p, const float* m) {
     return true;
 }
 
+// HSF's own warp in place of NVIDIA's (kBend), into `in.out`. False: not possible, NVIDIA's goes on.
+bool record_bend(Prep& p, const WarpInputs& in) {
+    if (!g_settings.bend || !g_dev.pso_bend || !in.hudless || !in.depth || !in.matrix) return false;
+    const uint32_t cw = (in.w + 3) / 4, ch = (in.h + 3) / 4;
+    const UINT bytes = cw * ch * 20;
+    if (g_dev.bend_w != cw || g_dev.bend_h != ch || !g_dev.bend_matrix) {
+        for (auto& c : g_dev.bend_cells) {
+            if (c) bury(std::move(c));
+            c = make_buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, L"HSF Reflex 2 bend cells");
+        }
+        if (!g_dev.bend_matrix)
+            g_dev.bend_matrix = make_buffer(128, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, L"HSF Reflex 2 bend cameras");
+        g_dev.bend_w = cw;
+        g_dev.bend_h = ch;
+    }
+    if (!g_dev.bend_cells[0] || !g_dev.bend_cells[1] || !g_dev.bend_matrix) return false;
+    ID3D12GraphicsCommandList* L = p.L;
+    const auto view = [](ID3D12Resource* r) { return typed_format(r->GetDesc().Format); };
+    write_srv(p.base + kBendSrv + 0, in.hudless, view(in.hudless));
+    write_srv(p.base + kBendSrv + 1, in.ui, in.ui ? view(in.ui) : kWarpFormat);
+    write_srv(p.base + kBendSrv + 2, in.depth, kWarpDepthFormat);
+    write_srv(p.base + kBendSrv + 3, in.mask, kMaskFormat);
+    for (UINT k = 0; k < 2; ++k) {
+        const UINT at = p.base + kBendUav + 4 * k;
+        write_uav(at, in.out, kWarpFormat);
+        write_uav_raw(at + 1, g_dev.bend_cells[k].Get(), bytes);
+        write_uav_raw(at + 2, g_dev.bend_cells[k ^ 1].Get(), bytes);
+        write_uav_raw(at + 3, g_dev.bend_matrix.Get(), 128);
+    }
+    // The latch thread rewrites the matrices until the GPU gets here: one copy, so that every pass turns by the same angle.
+    barrier(L, g_dev.bend_matrix.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    L->CopyBufferRegion(g_dev.bend_matrix.Get(), 0, in.matrix, 0, 128);
+    barrier(L, g_dev.bend_matrix.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
+    L->SetDescriptorHeaps(1, heaps);
+    L->SetComputeRootSignature(g_dev.cs_rs.Get());
+    L->SetPipelineState(g_dev.pso_bend.Get());
+    L->SetComputeRootDescriptorTable(1, gpu_at(p.base + kBendSrv));
+    UINT table = 0;
+    const auto pass = [&](uint32_t stage, uint32_t step) {
+        struct {
+            uint32_t w, h, cw, ch, stage, step;
+            float stretch;
+            uint32_t has_ui;
+        } c{in.w, in.h, cw, ch, stage, step, 0.5f, in.ui ? 1u : 0u};
+        L->SetComputeRoot32BitConstants(0, 8, &c, 0);
+        L->SetComputeRootDescriptorTable(2, gpu_at(p.base + kBendUav + 4 * table));
+        const uint32_t w = stage == 3 ? in.w : cw, h = stage == 3 ? in.h : ch;
+        L->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        D3D12_RESOURCE_BARRIER all{};
+        all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        L->ResourceBarrier(1, &all);
+        table ^= 1;
+    };
+    pass(0, 0);
+    for (const uint32_t step : shaders::kBendSteps) pass(1, step);
+    pass(2, 0);
+    pass(3, 0);
+    barrier(L, g_dev.bend_matrix.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    return true;
+}
+
 // Warp in the game's frames: the frame is warped once and written back into the game's back buffer.
 // `queue`: ReShade's queue, whose own commands go first; nullptr on DXGI's swap chain under Streamline, where ReShade has none. `native_queue`: the queue that presents.
 void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native_queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
@@ -4299,6 +4700,13 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
     Miss why = Miss::none;
     const bool timed = game_target(p, cam, target, why);
     if (g_fg.on) check_guesses();
+    {
+        static int64_t logged = 0;
+        if (ms_since(logged) >= 10000.0) {
+            logged = qpc_now();
+            log_hud_score();
+        }
+    }
     track_misses(p, cam, why);
     st.movement_warped = timed && target.move;
     const bool composed = g_fg.on && record_compose(p, f.gen.Get(), f.ui.Get(), kNpsr);
@@ -4326,7 +4734,8 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
     const bool big_ui = menu_ui || braked || cam_bad;
     if (g_fg.on && menu_ui) ++g_fg.big_ui;
     View submitted;
-    if (!big_ui && timed) {
+    const bool bend = g_settings.bend && g_dev.pso_bend;  // HSF's own warp: always with late updates
+    if (!big_ui && timed && !bend) {
         const int64_t now = qpc_now();
         in.route = select_route(cam, h, frame, now, game_aim_elapsed(cam, target, now), [&] {
             int64_t x, y;
@@ -4338,7 +4747,8 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
     float own[32];
     const bool carried = !big_ui && timed && carry_matrices(p, cam, own) && record_carry(p, own);
     if (carried) ++g_fg.carried;
-    const bool warped = !big_ui && timed && evaluate_latewarp(L, in);
+    const bool bent = bend && !big_ui && timed && record_bend(p, in);
+    const bool warped = bent || (!big_ui && timed && evaluate_latewarp(L, in));
     if (!big_ui && timed) {
         g_fail_bits = (g_fail_bits << 1) | (warped ? 0u : 1u);
         if (g_settings.warp_brake && std::popcount(g_fail_bits) >= 6) {
@@ -4350,7 +4760,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
         }
     }
     // Only when the game frame's picture without the HUD is here.
-    if (carried && warped && p.hudless && p.hud_match == 2) {
+    if (carried && warped && !bent && p.hudless && p.hud_match == 2) {
         D3D12_RESOURCE_BARRIER done{};
         done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         L->ResourceBarrier(1, &done);
@@ -4425,6 +4835,14 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
         s.trace_live = s.active;
         s.trace_submit = s.latched_qpc;
         s.input_qpc = cam.ref_qpc;
+    }
+    if (g_settings.draw_ahead && warped) {
+        // Only while the mouse turns the camera at a known rate, and the game does not smooth it: a loan the camera reaches bit by bit could not be told from a turn.
+        const camera::Sensitivity m = camera::measured();
+        const camera::Answered a = camera::answered();
+        const bool known = m.yaw_ok && !flowcam::Learning() && camera::follows_mouse() == 1 && !a.stick && a.ok[0] && std::fabs(a.carry[0]) < 0.25f;
+        const int64_t cover = target.lead > 0 ? target.lead : qpc_now() - cam.ref_qpc;
+        draw_ahead::Warped(std::fabs(cam.yaw_per_count), cover, known && cam.ref_qpc > 0);
     }
     g_input_age.roll();
 
@@ -4570,16 +4988,62 @@ bool Warp::capture_hud_free(ID3D12GraphicsCommandList* list, ID3D12Resource* tex
     return true;
 }
 
-bool Warp::capture_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint64_t game_frame, bool with_hud) {
+bool Warp::capture_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint64_t game_frame, bool with_hud, uint64_t key) {
     if (!list || !texture || !g_settings.enabled || !g_settings.hud_enable || !saving_fg_tags() || !g_dev.pso_foreign_clear) return false;
-    SlTag t;
-    t.type = 3;
-    t.list = list;
-    t.resource = texture;
-    t.state = state;
-    t.has_index = true;
-    t.index = uint32_t(game_frame);
-    return snapshot_fg_tag(with_hud ? g_tags_foreign_after : g_tags_foreign_before, t);
+    return copy_foreign(list, texture, state, uint32_t(game_frame), with_hud, g_foreign, key);
+}
+
+void Warp::cancel_foreign(ID3D12GraphicsCommandList* list) {
+    std::lock_guard<std::mutex> lock(g_tags_mutex);
+    g_foreign.book.Cancel(list);
+}
+
+bool Warp::capture_pieces(ID3D12GraphicsCommandList* list, ID3D12Resource* back_buffer, uint32_t state, uint64_t game_frame, bool with_pieces) {
+    if (!g_settings.enabled || !g_settings.hud_enable || !g_settings.hud_pieces || !g_dev.pso_pieces_build || !g_dev.foreign_bins) return false;
+    return copy_foreign(list, back_buffer, state, uint32_t(game_frame), with_pieces, g_pieces);
+}
+
+void Warp::list_sent(ID3D12GraphicsCommandList* list) {
+    if (g_foreign_open.load(std::memory_order_relaxed) <= 0) return;
+    // HSF's own Streamline route numbers a frame when the game shows it (frame_shown); elsewhere the game's frame tokens are right from the start.
+    const bool number_now = ms_since(g_bring_shown_qpc.load()) > 1000.0;
+    std::lock_guard<std::mutex> lock(g_tags_mutex);
+    int open = 0;
+    for (ForeignPairs* set : {&g_foreign, &g_pieces}) {
+        set->book.Submit(list, number_now);
+        for (int i = 0; i < kSlots; ++i) open += set->book[i].used && !set->book[i].submitted;
+    }
+    g_foreign_open = open;
+}
+
+void Warp::frame_shown(uint32_t index) {
+    g_bring_shown_qpc = qpc_now();
+    if (!saving_fg_tags()) return;
+    std::lock_guard<std::mutex> lock(g_tags_mutex);
+    g_pieces.book.Show(index);
+    const int k = g_foreign.book.Show(index);
+    if (k < 0) {
+        ++g_foreign.none;
+    } else {
+        ++g_foreign.shown;
+        if (g_foreign.book[k].said != index) ++g_foreign.renamed;
+    }
+    if (!g_pieces.log_at) g_pieces.log_at = qpc_now();
+    if (ms_since(g_pieces.log_at) >= 10000.0) {
+        if (g_pieces.taken)
+            logf(Log::info, "HUD pieces drawn before the game's screen effect: taken out of %llu frames in the last 10 s (%llu copies without a free slot)",
+                 (unsigned long long)g_pieces.taken, (unsigned long long)g_pieces.no_slot);
+        g_pieces.taken = g_pieces.no_slot = 0;
+        g_pieces.log_at = qpc_now();
+    }
+    if (!g_foreign.log_at) g_foreign.log_at = qpc_now();
+    if (ms_since(g_foreign.log_at) < 10000.0) return;
+    if (g_foreign.shown)
+        logf(Log::info, "HUD in the game's own colours, last 10 s: %llu frames with a pair before and with the HUD (%llu of them were recorded under another frame's number, now "
+             "put right), %llu without; %llu used by the warp, %llu copies without a free slot", (unsigned long long)g_foreign.shown, (unsigned long long)g_foreign.renamed,
+             (unsigned long long)g_foreign.none, (unsigned long long)g_foreign.taken, (unsigned long long)g_foreign.no_slot);
+    g_foreign.shown = g_foreign.none = g_foreign.renamed = g_foreign.no_slot = g_foreign.taken = 0;
+    g_foreign.log_at = qpc_now();
 }
 
 void Warp::overlay_before(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer, uint32_t state) {
@@ -4727,7 +5191,28 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     const bool tagged = ms_since(g_sl_depth_qpc.load()) <= 1000.0 ||
                         (g_settings.fg_support && ms_since(g_snapshot_depth_qpc.load()) <= 1000.0);
     const bool wanted = g_settings.weapon_mask || (g_settings.use_depth && (camera_qpc || !tagged));
-    if (!g_settings.enabled || !wanted || !list || !depth || !w || !h) return;
+    if (!wanted || ms_since(g_bring_depth_qpc.load()) <= 1000.0) return;  // (the frame's own depth comes at its present: bring_depth)
+    copy_depth(list, depth, bx, by, w, h, inverted, camera_qpc, uint32_t(hooks::game_frame()), false);
+}
+
+void Warp::bring_depth(ID3D12CommandQueue* queue, ID3D12Resource* depth, bool inverted, uint32_t index, const uint32_t area[4]) {
+    if (!g_settings.enabled || !g_settings.use_depth || !g_settings.bring_depth || !g_dev.ready.load() || !queue || !depth) return;
+    const D3D12_RESOURCE_DESC d = depth->GetDesc();
+    uint32_t bx = 0, by = 0, w = uint32_t(d.Width), h = d.Height;
+    if (area && area[2] && area[3] && uint64_t(area[0]) + area[2] <= d.Width && uint64_t(area[1]) + area[3] <= d.Height) bx = area[0], by = area[1], w = area[2], h = area[3];
+    std::lock_guard<std::mutex> lock(g_ov.mutex);
+    t_own_commands = true;
+    if (ID3D12GraphicsCommandList* const list = begin_overlay_list()) {
+        copy_depth(list, depth, bx, by, w, h, inverted, 0, index, true);
+        submit_overlay_list(queue);
+        g_bring_depth_qpc = qpc_now();
+    }
+    t_own_commands = false;
+}
+
+void Warp::copy_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h, bool inverted, int64_t camera_qpc,
+                      uint32_t game_frame, bool brought) {
+    if (!g_settings.enabled || !list || !depth || !w || !h) return;
     std::shared_lock<std::shared_mutex> dev_lock(g_dev_lock, std::try_to_lock);
     if (!dev_lock.owns_lock() || !g_dev.ready.load(std::memory_order_acquire)) return;
     const D3D12_COMMAND_LIST_TYPE type = list->GetType();
@@ -4771,14 +5256,14 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     barrier(list, e.tex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
 
     static bool logged = false;
-    if (!logged) logf(Log::info, "depth: copied after the game's DLSS (%ux%u format %u), as the game tags none", w, h, unsigned(dd.Format));
+    if (!logged) logf(Log::info, "depth: copied %s (%ux%u format %u), as the game tags none", brought ? "at each frame's present" : "after the game's DLSS", w, h, unsigned(dd.Format));
     logged = true;
 
     e.w = w;
     e.h = h;
     e.inverted = inverted;
     e.frame = g_presents.load();
-    e.game_frame = uint32_t(hooks::game_frame());
+    e.game_frame = game_frame;
     e.camera_qpc = camera_qpc;
     g_depth_latest = k;
 }

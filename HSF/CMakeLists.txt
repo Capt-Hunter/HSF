@@ -46,7 +46,7 @@ else()
   # NVIDIA Optical Flow SDK 5.0 interface headers (NVIDIA's permissive licence, in each file). The engine itself is the driver's nvofapi64.dll.
   set(HSF_NVOF "${CMAKE_SOURCE_DIR}/third_party/nvof")
   target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
-                 src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp src/reflex2/flow_camera.cpp)
+                 src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp src/reflex2/flow_camera.cpp src/reflex2/draw_ahead.cpp)
   target_compile_definitions(hsf_addon PRIVATE HSF_SL_GAME)
   # Reflex 2's warp (src/reflex2) uses NVIDIA's NGX headers, which come with the Streamline SDK.
   target_include_directories(hsf_addon SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_STREAMLINE}/external/ngx-sdk/include" "${HSF_NVOF}")
@@ -182,6 +182,18 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
   add_executable(reflex2_turn_test tests/reflex2_turn_test.cpp src/reflex2/camera.cpp)
   # Offline test of the flow camera's mouse fit, no game or GPU needed (build\x64\flow_fit_test.exe).
   add_executable(flow_fit_test tests/flow_fit_test.cpp)
+  # Offline test of how the picture before the HUD is paired with the one after it, no game or GPU needed (build\x64\hud_pairs_test.exe).
+  add_executable(hud_pairs_test tests/hud_pairs_test.cpp)
+  # Offline test of how the hands and the weapon are told from the scenery, no game or GPU needed (build\x64\near_still_test.exe).
+  add_executable(near_still_test tests/near_still_test.cpp)
+  # Offline test of how the camera's pitch and field of view are measured from the picture, no game or GPU needed (build\x64\turn_view_test.exe).
+  add_executable(turn_view_test tests/turn_view_test.cpp)
+  # Offline test of how the place where the game starts to draw its HUD is found, no game or GPU needed (build\x64\hud_start_test.exe).
+  add_executable(hud_start_test tests/hud_start_test.cpp)
+  # Offline test of the mouse counts Draw ahead lends the game, no game or GPU needed (build\x64\lead_book_test.exe).
+  add_executable(lead_book_test tests/lead_book_test.cpp)
+  # Runs Reflex 2's HUD finder and its own warp on the graphics card with made-up pictures, no game needed (build\x64\reflex2_shaders_test.exe).
+  add_executable(reflex2_shaders_test tests/reflex2_shaders_test.cpp)
 endif()
 # Offline test of what the add-on tells HSF Monitor, no game or GPU needed (build\<arch>\monitor_link_test.exe). With "feed" it plays a made-up game.
 add_executable(monitor_link_test tests/monitor_link_test.cpp)

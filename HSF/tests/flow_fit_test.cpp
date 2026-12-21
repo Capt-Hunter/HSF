@@ -4,6 +4,7 @@
 
 #include "../src/reflex2/flow_fit.h"
 
+
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -80,12 +81,98 @@ void TestNoClearTurns() {
     Check(f.clear == 0 && f.sens == 0.0 && f.error == 1.0f, "no clear step: nothing fitted", f.error);
 }
 
+// A stick held and let go in random pushes, through 3 response curves and 5 ramps like camera::stick_at, and a game that uses one of them `late` ms after it.
+constexpr int kCurves = 3, kRamps = 5, kModels = kCurves * kRamps, kDelays = 29, kFirstMs = -8, kStepMs = 2;
+constexpr int kRampMs[kRamps] = {0, 40, 80, 140, 220};
+struct StickRun {
+    std::vector<double> sum[kModels][2];  // each millisecond
+    std::vector<float> yaw, pitch;
+    std::vector<int> at;  // the frames' times
+    static constexpr int kFrame = 25;
+
+    StickRun(unsigned seed, int model, int late, float sens_x, float sens_y, float noise_deg, int turns) {
+        std::mt19937 random(seed);
+        std::normal_distribution<float> noise(0.0f, 1.0f);
+        const int length = 400 + turns * kFrame + 400;
+        for (auto& m : sum) m[0].resize(length), m[1].resize(length);
+        double push[2] = {}, ramp[kModels][2] = {};
+        int until = 0;
+        for (int t = 1; t < length; ++t) {
+            if (t >= until) {
+                until = t + 80 + int(random() % 300);
+                for (double& p : push) p = random() % 3 == 0 ? 0.0 : (0.25 + 0.75 * double(random() % 1000) / 1000.0) * (random() % 2 ? 1 : -1);
+            }
+            for (int m = 0; m < kModels; ++m)
+                for (int axis = 0; axis < 2; ++axis) {
+                    const double v = std::copysign(std::pow(std::fabs(push[axis]), m / kRamps + 1), push[axis]);
+                    const int r = kRampMs[m % kRamps];
+                    ramp[m][axis] += (v - ramp[m][axis]) * (r ? 1.0 - std::exp(-1.0 / r) : 1.0);
+                    sum[m][axis][t] = sum[m][axis][t - 1] + ramp[m][axis] * 1000.0;
+                }
+        }
+        for (int i = 0; i < turns; ++i) {
+            const int t = 400 + i * kFrame;
+            at.push_back(t);
+            const auto turn = [&](int axis) { return sum[model][axis][t - late] - sum[model][axis][t - late - kFrame]; };
+            const bool glitch = i % 12 == 5;
+            yaw.push_back(glitch ? 4.0f * noise(random) : float(sens_x * turn(0)) + noise_deg * noise(random));
+            pitch.push_back(glitch ? 4.0f * noise(random) : float(sens_y * turn(1)) + noise_deg * noise(random));
+        }
+    }
+    int32_t step(int i, bool vertical, int m, int j) const {
+        const int t = at[size_t(i)] - (kFirstMs + j * kStepMs);
+        return int32_t(sum[m][vertical][size_t(t)] - sum[m][vertical][size_t(t - kFrame)]);
+    }
+    hsf::reflex2::flowfit::ModelFit fit(int keep_model = -1, int keep_delay = -1) const {
+        return hsf::reflex2::flowfit::FitModels(yaw.data(), pitch.data(), int(yaw.size()), kModels, kDelays, kModels - 1, 1000, kTrim, keep_model, keep_delay,
+                                                [this](int i, bool vertical, int m, int j) { return step(i, vertical, m, j); });
+    }
+};
+
+void TestStick() {
+    constexpr float kSide = 0.00018f, kUp = -0.00011f;  // Village's good run, and a slower turn up and down
+    char what[160];
+    for (const int model : {0, 1, 6, 12})
+        for (unsigned seed = 1; seed <= 3; ++seed) {
+            const auto f = StickRun(seed, model, 12, kSide, kUp, 0.15f, 96).fit();
+            std::snprintf(what, sizeof(what), "stick, curve %d, ramp %d ms, seed %u: side explained", model / kRamps + 1, kRampMs[model % kRamps], seed);
+            Check(f.ok && f.side.error <= kGood, what, f.side.error);
+            Check(f.up.error <= 0.35f, "  up and down explained", f.up.error);
+            // Speed over a long push: the same whatever ramp is found; a neighbouring curve gives another scale.
+            Check(f.model / kRamps == model / kRamps, "  the curve", f.model / kRamps + 1);
+            Check(std::fabs(f.side.sens - kSide) <= 0.12 * kSide, "  the speed to the side", f.side.sens * 1e4);
+            Check(std::fabs(f.up.sens - kUp) <= 0.15 * -kUp, "  the speed up and down", f.up.sens * 1e4);
+        }
+    // Turns that only the corner of the range, or something outside it, explains.
+    for (unsigned seed = 1; seed <= 3; ++seed) {
+        const StickRun late(seed, 0, 120, kSide, kUp, 0.05f, 96);
+        const auto f = late.fit();
+        std::snprintf(what, sizeof(what), "stick, 120 ms late, seed %u: nothing at the end of the range is taken", seed);
+        Check(!f.ok || (f.delay > 0 && f.delay < kDelays - 1 && f.model != kModels - 1), what, f.delay);
+    }
+    // The fit in use stays while it is about as good.
+    const StickRun run(7, 1, 12, kSide, kUp, 1.2f, 96);
+    const auto first = run.fit();
+    const int beside = first.delay + 1;
+    const auto second = run.fit(first.model, beside);
+    Check(second.model == first.model && second.delay == beside, "the stick's fit in use stays while no other is clearly better", second.delay);
+}
+
+void TestSanity() {
+    using namespace hsf::reflex2::flowfit;
+    Check(AtEnd(0, kDelays) && AtEnd(kDelays - 1, kDelays) && !AtEnd(10, kDelays), "the ends of the range", 1);
+    Check(!SaneRatio(0.1916, -0.0171), "BLACKTAIL's saved fit is refused", 0.1916 / 0.0171);
+    Check(SaneRatio(0.17, -0.17) && SaneRatio(0.17, 0.08) && !SaneRatio(0.17, 0.0), "ordinary ones are not", 1);
+}
+
 }  // namespace
 
 int main() {
     TestRealTurns();
     TestRandomTurns();
     TestNoClearTurns();
+    TestStick();
+    TestSanity();
     std::printf(g_failed == 0 ? "passed\n" : "%d FAILED\n", g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -95,6 +95,8 @@ struct Options {
   bool draw_hud = false;
   bool layer_hud = false;
   bool merge_hud = false;
+  bool hdr_mixed = false;  // --hdr-hud with markers over things in the world between the HUD pieces, drawn as the HUD is, and at times a veil over all of it
+  bool hdr_hud = false;  // the HUD goes onto an R11G11B10 picture, after smoke that belongs to the scenery (RE Village)
   float turn = 0.0f;  // degrees a second
   bool sway = false;
   bool hand = false;
@@ -129,6 +131,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--draw-hud") o.draw_hud = true;
     else if (a == L"--layer-hud") o.draw_hud = o.layer_hud = true;
     else if (a == L"--merge-hud") o.draw_hud = o.layer_hud = o.merge_hud = true;
+    else if (a == L"--hdr-hud") o.draw_hud = o.hdr_hud = true;
+    else if (a == L"--hdr-mixed") o.draw_hud = o.hdr_hud = o.hdr_mixed = true;
     else if (a == L"--sway") o.sway = true;
     else if (a == L"--hand") o.sway = o.hand = true;
     else if (a == L"--world") o.world = true;
@@ -720,6 +724,62 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
 
+  // --hdr-hud: the picture in the game's own colours, a HUD of three pieces (the middle one added, not alpha-blended) and the last pass that brings it to the screen.
+  ComPtr<ID3D12Resource> hdr;
+  ComPtr<ID3D12DescriptorHeap> hdr_heap;
+  ComPtr<ID3D12RootSignature> hdr_root;
+  ComPtr<ID3D12PipelineState> hdr_in, hdr_out, hdr_alpha, hdr_smoke, hdr_added;
+  if (o.hdr_hud) {
+    constexpr DXGI_FORMAT OWN = DXGI_FORMAT_R11G11B10_FLOAT;
+    hdr = MakeTexture(device.Get(), width, height, OWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, READ, nullptr);
+    D3D12_DESCRIPTOR_HEAP_DESC h{};
+    h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    h.NumDescriptors = 2;
+    h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (!hdr || FAILED(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&hdr_heap)))) return 3;
+    device->CreateRenderTargetView(hdr.Get(), nullptr, rtv(BUFFERS + 2));
+    const char HLSL[] =
+        "#define ROOT \"RootConstants(num32BitConstants=8,b0),DescriptorTable(SRV(t0,numDescriptors=2))\"\n"
+        "cbuffer C:register(b0){float4 box;float4 colour;};Texture2D finished:register(t0);Texture2D own:register(t1);"
+        "[RootSignature(ROOT)] float4 full(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,0,1);}"
+        "[RootSignature(ROOT)] float4 quad(uint i:SV_VertexID):SV_Position{const uint2 c[6]={{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};return float4(lerp(box.xy,box.zw,float2(c[i])),0,1);}"
+        "[RootSignature(ROOT)] float4 in_(float4 p:SV_Position):SV_Target{float3 c=min(finished[uint2(p.xy)].rgb,0.95);return float4(c/(1-c*0.9),1);}"
+        "[RootSignature(ROOT)] float4 out_(float4 p:SV_Position):SV_Target{float3 c=own[uint2(p.xy)].rgb;return float4(c/(1+c*0.9),1);}"
+        "[RootSignature(ROOT)] float4 plain(float4 p:SV_Position):SV_Target{return colour;}"
+        "[RootSignature(ROOT)] float4 smoke(float4 p:SV_Position):SV_Target{return float4(colour.rgb,colour.a*0.5);}";
+    const auto make = [&](const char* vs_name, const char* ps_name, DXGI_FORMAT target, int blend, ComPtr<ID3D12PipelineState>& out) {  // blend: 0 off, 1 alpha, 2 added
+      ComPtr<ID3DBlob> vs, ps, errors;
+      if (FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, vs_name, "vs_5_1", 0, 0, &vs, &errors)) ||
+          FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, ps_name, "ps_5_1", 0, 0, &ps, &errors)) ||
+          (!hdr_root && FAILED(device->CreateRootSignature(0, vs->GetBufferPointer(), vs->GetBufferSize(), IID_PPV_ARGS(&hdr_root))))) {
+        Line("HDR HUD shaders not made: %s", errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+        return false;
+      }
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
+      p.pRootSignature = hdr_root.Get();
+      p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+      p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+      D3D12_RENDER_TARGET_BLEND_DESC& b = p.BlendState.RenderTarget[0];
+      b.BlendEnable = blend != 0;
+      b.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+      b.DestBlend = blend == 2 ? D3D12_BLEND_ONE : D3D12_BLEND_INV_SRC_ALPHA;
+      b.SrcBlendAlpha = D3D12_BLEND_ONE;
+      b.DestBlendAlpha = D3D12_BLEND_ZERO;
+      b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+      b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+      p.SampleMask = UINT_MAX;
+      p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+      p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+      p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+      p.NumRenderTargets = 1;
+      p.RTVFormats[0] = target;
+      p.SampleDesc.Count = 1;
+      return SUCCEEDED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&out)));
+    };
+    if (!make("full", "in_", OWN, 0, hdr_in) || !make("full", "out_", format, 0, hdr_out) || !make("quad", "plain", OWN, 1, hdr_alpha) || !make("quad", "smoke", OWN, 1, hdr_smoke) ||
+        !make("quad", "plain", OWN, 2, hdr_added)) return 3;
+  }
+
   Frame frames[BUFFERS];
   for (Frame& f : frames)
     if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocator)))) return 3;
@@ -1042,6 +1102,57 @@ int wmain(int argc, wchar_t** argv) {
       const D3D12_VIEWPORT viewport_hud{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
       const D3D12_RECT all{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
       const D3D12_CPU_DESCRIPTOR_HANDLE target = rtv(o.layer_hud ? BUFFERS + 3 : i);
+      if (o.hdr_hud) {
+        D3D12_CPU_DESCRIPTOR_HANDLE srv = hdr_heap->GetCPUDescriptorHandleForHeapStart();
+        if (count == 0) {
+          device->CreateShaderResourceView(final_picture, nullptr, srv);
+          srv.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+          device->CreateShaderResourceView(hdr.Get(), nullptr, srv);
+        }
+        const D3D12_RESOURCE_BARRIER to_own = Transition(hdr.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &to_own);
+        const D3D12_CPU_DESCRIPTOR_HANDLE own = rtv(BUFFERS + 2);
+        ID3D12DescriptorHeap* heaps[] = {hdr_heap.Get()};
+        list->OMSetRenderTargets(1, &own, FALSE, nullptr);
+        list->RSSetViewports(1, &viewport_hud);
+        list->RSSetScissorRects(1, &all);
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetGraphicsRootSignature(hdr_root.Get());
+        list->SetGraphicsRootDescriptorTable(1, hdr_heap->GetGPUDescriptorHandleForHeapStart());
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->SetPipelineState(hdr_in.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        const auto piece = [&](ID3D12PipelineState* how, float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+          const float c[8] = {x0, y0, x1, y1, r, g, b, a};
+          list->SetPipelineState(how);
+          list->SetGraphicsRoot32BitConstants(0, 8, c, 0);
+          list->DrawInstanced(6, 1, 0, 0);
+        };
+        // Smoke far away in the scenery, every 20 degrees around: it moves over the screen as the camera turns.
+        for (int k = 0; k < 18; ++k) {
+          const float a = std::remainder(static_cast<float>(k) * 0.34906585f - yaw, 6.2831853f);
+          if (std::fabs(a) > 1.2f) continue;
+          const float at = std::tan(a) / (std::tan(vfov * 0.5f) * static_cast<float>(width) / static_cast<float>(height));
+          piece(hdr_smoke.Get(), at - 0.06f, 0.1f, at + 0.06f, 0.5f, 1.5f, 1.5f, 1.6f, 0.7f);
+        }
+        piece(hdr_alpha.Get(), constants[0], constants[1], constants[2], constants[3], 6.0f, 6.0f, 0.2f, 1.0f);
+        if (o.hdr_mixed) {
+          for (int k = 0; k < 18; ++k) {
+            const float a = std::remainder(static_cast<float>(k) * 0.34906585f + 0.17f - yaw, 6.2831853f);
+            if (std::fabs(a) > 1.2f) continue;
+            const float at = std::tan(a) / (std::tan(vfov * 0.5f) * static_cast<float>(width) / static_cast<float>(height));
+            piece(hdr_alpha.Get(), at - 0.02f, -0.35f, at + 0.02f, -0.28f, 5.0f, 0.1f, 5.0f, 1.0f);
+          }
+          if (std::fmod(t, 4.0) > 3.0) piece(hdr_smoke.Get(), -1.0f, -1.0f, 1.0f, 1.0f, 0.4f, 0.0f, 0.0f, 0.5f);
+        }
+        piece(hdr_added.Get(), 0.6f, -0.9f, 0.9f, -0.8f, 0.2f, 3.0f, 0.2f, 0.8f);
+        piece(hdr_alpha.Get(), -0.9f, -0.9f, -0.5f, -0.75f, 0.1f, 0.1f, 4.0f, 0.9f);
+        const D3D12_RESOURCE_BARRIER own_done = Transition(hdr.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
+        list->ResourceBarrier(1, &own_done);
+        list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        list->SetPipelineState(hdr_out.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+      } else {
       list->OMSetRenderTargets(1, &target, FALSE, nullptr);
       list->RSSetViewports(1, &viewport_hud);
       list->RSSetScissorRects(1, &all);
@@ -1050,6 +1161,7 @@ int wmain(int argc, wchar_t** argv) {
       list->SetGraphicsRoot32BitConstants(0, 8, constants, 0);
       list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
       list->DrawInstanced(6, 1, 0, 0);
+      }
       if (o.merge_hud) {
         const auto decoys = [&] {
           const D3D12_RESOURCE_BARRIER in[] = {Transition(decoy_picture.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET), Transition(decoy_layer.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET)};

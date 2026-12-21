@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #ifndef VK_W
 #include <winuser.h>
@@ -181,18 +182,33 @@ struct History {
     }
 };
 History g_mouse, g_stick;
+History g_lead;                   // Draw ahead's loan (record_lead)
+std::atomic<bool> g_lead_any{false};
 History g_stick_shaped[kStickCurves][kStickRamps];  // stick_at
 double g_shaped_x[kStickCurves][kStickRamps] = {}, g_shaped_y[kStickCurves][kStickRamps] = {};
 double g_ramp_x[kStickCurves][kStickRamps] = {}, g_ramp_y[kStickCurves][kStickRamps] = {};  // the push followed with each ramp
 std::atomic<int64_t> g_input_delay{0};  // the newest frame's FrameCam::input_delay, for mouse_flick
 
 // How the camera answers each input (turn_model.h): the mouse and the stick, to the side and up.
+// The stick is learned through several shapes at once: as it is, and through the response curves and some of the ramps of stick_at. A game that raises the push to a
+// power answers a half push with a quarter of the speed, which no single gain on the plain stick explains (Shadows, 2026-12-20: "no match"). Each shape is judged on
+// every new camera (TurnModel::judge), and each axis goes by the one that has guessed best. The ramps between are close to the carry of the turn model.
+constexpr int kStickShapeRamps[] = {0, 2, 4};  // of kStickRampMs
+constexpr int kShapes = 1 + kStickCurves * int(std::size(kStickShapeRamps));
+constexpr double kShapeBetter = 0.03;  // another shape has to be trusted this much more to take over, so that equal ones do not take turns
 struct Answer {
-    History* input = nullptr;
     double least = 0.0;      // how far the input has to move in a millisecond to count (as in still_moving)
-    TurnModel axis[2];
+    int shapes = 1;          // the mouse has only one: its counts
+    TurnModel axis[kShapes][2];
+    int best[2] = {};        // the shape each axis goes by
     int64_t moved = 0;       // the newest camera time at which it moved
-} g_answer[2] = {{&g_mouse, 0.02}, {&g_stick, 100.0}};
+} g_answer[2] = {{0.02, 1}, {100.0, kShapes}};
+History& shape_input(int input, int shape) {
+    if (input == 0) return g_mouse;
+    if (shape == 0) return g_stick;
+    constexpr int ramps = int(std::size(kStickShapeRamps));
+    return g_stick_shaped[(shape - 1) / ramps][kStickShapeRamps[(shape - 1) % ramps]];
+}
 bool g_last_turn_ok = false;
 double g_last_turn[2] = {}, g_turn_before[2] = {};  // turn rates of the newest two steps, radians per second
 int64_t g_turn_start[2] = {};                       // when the step before the newest one began, and the newest
@@ -384,6 +400,7 @@ void on_constants(const FrameCam& c) {
     int64_t x = 0, y = 0, marker_qpc = 0;
     const bool marker = c.has_index && g_settings.use_markers && hooks::frame_ref(c.index, x, y, marker_qpc);
     if (!marker) g_input.read(x, y);
+    x += lead_at(marker ? marker_qpc : c.qpc);  // what the game counted
     std::lock_guard<std::mutex> lock(g_mutex);
     // Don't extrapolate the previous shot through a direct camera's cut or projection change.
     // Filtering the new sample out of motion_at would still leave the old velocity available.
@@ -399,7 +416,8 @@ void on_constants(const FrameCam& c) {
         g_follow = -1;
         reset_pivot();
         for (Answer& a : g_answer)
-            for (TurnModel& m : a.axis) m.clear();
+            for (auto& shape : a.axis)
+                for (TurnModel& m : shape) m.clear();
         g_last_turn_ok = false;
     }
     g_last_qpc = c.qpc;
@@ -418,6 +436,14 @@ void on_constants(const FrameCam& c) {
     g_frames[slot].valid = true;
     g_frames[slot].input_qpc = marker ? marker_qpc : c.qpc;
     g_input_delay.store(c.input_delay, std::memory_order_relaxed);
+    if (g_lead_any.load(std::memory_order_relaxed) && !c.ngx) {
+        // The loan the picture was drawn with: as old as the mouse it shows.
+        const TurnLaw& law = g_answer[0].axis[0][0].law();
+        const int64_t late = c.input_delay ? c.input_delay : law.ok ? int64_t(TurnModel::lag_ms(law.lag) * double(qpc_freq()) / 1000.0) : 0;
+        float yaw = 0.0f, pitch = 0.0f;
+        sensitivity(yaw, pitch);
+        g_frames[slot].lead_yaw = float(double(lead_at(g_frames[slot].input_qpc - late)) * std::fabs(double(yaw)) / kDegrees);
+    }
 
     if (!c.orientation_ok) return;
     const bool same_frame = g_prev.valid && (c.has_index && g_prev.has_index ? c.index == g_prev.index : qpc_ms(c.qpc - g_prev.qpc) < 1.0);
@@ -511,6 +537,7 @@ struct Sample {
     float pitch;
     bool pos_ok;
     float pos[3];
+    float lead = 0.0f;  // FrameCam::lead_yaw
 };
 
 // A frame camera's turn and movement from `base`: the yaw on the horizontal plane against the base camera's
@@ -575,7 +602,9 @@ void learn(const FrameCam& a, const FrameCam& b) {
     Sample s;
     std::memcpy(s.fwd, b.fwd, sizeof(s.fwd));
     s.pitch = b.pitch;
-    const Rel r = relative(pose_of(a), s, 1.0f, false, 0.0f);
+    Rel r = relative(pose_of(a), s, 1.0f, false, 0.0f);
+    // The turn the mouse made, without what Draw ahead added.
+    r.yaw -= (b.lead_yaw - a.lead_yaw) * (g_sens_yaw_n.load() >= 5 && g_sens_yaw.load() < 0.0f ? -1.0f : 1.0f);
     if (std::fabs(r.yaw) > kCut || std::fabs(r.pitch) > kCut) {
         g_last_turn_ok = false;
         return;
@@ -587,7 +616,10 @@ void learn(const FrameCam& a, const FrameCam& b) {
         // The plain guess, as in motion_at().
         double hold = still_turning(float(g_turn_before[0]), float(g_turn_before[1]), float(g_last_turn[0]), float(g_last_turn[1]));
         hold = std::min({hold, double(still_moving(g_mouse, g_turn_start[1], a.input_qpc, sent, 0.4)), double(still_moving(g_stick, g_turn_start[1], a.input_qpc, sent, 4000.0))});
-        for (Answer& input : g_answer) {
+        for (int which = 0; which < 2; ++which) {
+          Answer& input = g_answer[which];
+          for (int shape = 0; shape < input.shapes; ++shape) {
+            History& history = shape_input(which, shape);
             double x[TurnModel::kLags], y[TurnModel::kLags];
             bool known[TurnModel::kLags];
             double most = 0.0;
@@ -595,23 +627,31 @@ void learn(const FrameCam& a, const FrameCam& b) {
                 const int64_t lag = int64_t(TurnModel::lag_ms(i) * double(f) / 1000.0);
                 int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
                 bool s0 = false, s1 = false;
-                known[i] = input.input->at(a.input_qpc - lag, x0, y0, &s0) && input.input->at(b.input_qpc - lag, x1, y1, &s1) && s0 && s1;
+                known[i] = history.at(a.input_qpc - lag, x0, y0, &s0) && history.at(b.input_qpc - lag, x1, y1, &s1) && s0 && s1;
                 x[i] = known[i] ? double(x1 - x0) * per : 0.0;
                 y[i] = known[i] ? double(y1 - y0) * per : 0.0;
                 most = std::max({most, std::fabs(x[i]), std::fabs(y[i])});
             }
-            if (most > input.least * 1000.0) input.moved = b.input_qpc;
-            if (!input.moved || b.input_qpc - input.moved > f / 5) continue;  // not in use: what it learned stays
+            if (shape == 0 && most > input.least * 1000.0) input.moved = b.input_qpc;
+            if (!input.moved || b.input_qpc - input.moved > f / 5) break;  // not in use: what it learned stays
             for (int k = 0; k < 2; ++k) {
-                TurnModel& m = input.axis[k];
+                TurnModel& m = input.axis[shape][k];
                 const double* rates = k ? y : x;
                 const bool any = std::any_of(rates, rates + TurnModel::kLags, [](double v) { return v != 0.0; });
                 if (!any && std::fabs(turn[k]) < 0.002 && std::fabs(g_last_turn[k]) < 0.002) continue;  // nothing to learn from a rest
                 bool ok = false;
-                const double said = input_turn(*input.input, m.law(), k != 0, a.input_qpc, span, sent, g_last_turn[k], ok);
+                const double said = input_turn(history, m.law(), k != 0, a.input_qpc, span, sent, g_last_turn[k], ok);
                 if (ok) m.judge(said, g_last_turn[k] * hold, turn[k]);
                 m.add(turn[k], g_last_turn[k], rates, known);
             }
+          }
+          for (int k = 0; k < 2 && input.shapes > 1; ++k) {
+            const auto trust = [&](int shape) { const TurnLaw& l = input.axis[shape][k].law(); return l.ok ? l.share : -1.0; };
+            int best = input.best[k];
+            for (int shape = 0; shape < input.shapes; ++shape)
+                if (trust(shape) > trust(best) + (best == input.best[k] ? kShapeBetter : 0.0)) best = shape;
+            input.best[k] = best;
+          }
         }
     }
     for (int k = 0; k < 2; ++k) {
@@ -631,12 +671,16 @@ Answered answered() {
     const Answer& in = g_answer[g_answer[1].moved > g_answer[0].moved];
     r.stick = &in == &g_answer[1];
     for (int k = 0; k < 2; ++k) {
-        const TurnLaw& l = in.axis[k].law();
+        const int shape = in.best[k];
+        const TurnLaw& l = in.axis[shape][k].law();
         r.ok[k] = l.ok;
         r.lag_ms[k] = float(TurnModel::lag_ms(l.lag));
         r.carry[k] = float(l.carry);
         r.share[k] = float(l.share);
-        r.gain[k] = float(l.gain * kDegrees);
+        // A full push for a second: 32767 x 1000 on the plain stick, 1000 x 1000 through a curve (stick_at).
+        r.gain[k] = float(l.gain * kDegrees * (r.stick ? (shape ? 1e6 : 32767e3) : 1.0));
+        r.curve[k] = shape ? (shape - 1) / int(std::size(kStickShapeRamps)) + 1 : 0;
+        r.ramp_ms[k] = shape ? kStickRampMs[kStickShapeRamps[(shape - 1) % int(std::size(kStickShapeRamps))]] : 0;
     }
     return r;
 }
@@ -755,11 +799,16 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
     Sample s[kFrames];
     int n = 0;
     TurnLaw laws[2][2];
+    History* inputs[2][2] = {};
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (options.careful && !base.ngx)
             for (int i = 0; i < 2; ++i)
-                for (int k = 0; k < 2 && g_answer[i].moved && g_last_qpc.load() - g_answer[i].moved < qpc_freq() / 5; ++k) laws[i][k] = g_answer[i].axis[k].law();
+                for (int k = 0; k < 2 && g_answer[i].moved && g_last_qpc.load() - g_answer[i].moved < qpc_freq() / 5; ++k) {
+                    const int shape = g_answer[i].best[k];
+                    laws[i][k] = g_answer[i].axis[shape][k].law();
+                    inputs[i][k] = &shape_input(i, shape);
+                }
         for (const FrameCam& f : g_frames) {
             if (!f.valid || !f.orientation_ok || !f.input_qpc || f.ngx != base.ngx || f.up_axis != base.axis) continue;
             Sample& e = s[n++];
@@ -769,6 +818,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             e.pitch = f.pitch;
             e.pos_ok = f.position_ok;
             std::memcpy(e.pos, f.pos, sizeof(e.pos));
+            e.lead = f.lead_yaw;
         }
     }
     if (!n) return false;
@@ -807,7 +857,10 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
     }
     const float jump = std::max(50.0f * base.scale, base.ngx ? 0.25f * orbit : 0.0f);
     Rel r[kFrames];
-    for (int i = 0; i < n; ++i) r[i] = relative(base, s[i], flip, moves, orbit);
+    for (int i = 0; i < n; ++i) {
+        r[i] = relative(base, s[i], flip, moves, orbit);
+        r[i].yaw -= s[i].lead;  // where the mouse alone would have turned it: that is the view to show. `base` stays the camera the picture was drawn with.
+    }
     const auto cut = [&](int i) {
         if (base.ngx && s[i].present != s[i - 1].present + base.present_step) return true;
         const Rel& a = r[i - 1];
@@ -931,7 +984,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
                         double turn = 0.0, share = 0.0;
                         for (int i = 0; i < 2; ++i) {
                             bool ok = false;
-                            const double t = input_turn(i ? g_stick : g_mouse, laws[i][side], side != 0, s[n - 1].t, span, now, rate, ok);
+                            if (!inputs[i][side]) continue;
+                            const double t = input_turn(*inputs[i][side], laws[i][side], side != 0, s[n - 1].t, span, now, rate, ok);
                             if (ok && laws[i][side].share > share) turn = t, share = laws[i][side].share;
                         }
                         float& predicted = side ? out.predicted_pitch : out.predicted_yaw;
@@ -972,6 +1026,15 @@ bool take_sensitivity_update() {
 }
 
 void record_mouse(int64_t qpc, int64_t x, int64_t y) { g_mouse.add(qpc, x, y); }
+void record_lead(int64_t qpc, int64_t before, int64_t after) {
+    g_lead.add(qpc - 1, before, 0);  // a step, not a slope from the change before
+    g_lead.add(qpc, after, 0);
+    g_lead_any = true;
+}
+int64_t lead_at(int64_t qpc) {
+    int64_t x = 0, y = 0;
+    return g_lead_any.load(std::memory_order_relaxed) && g_lead.at(qpc, x, y, nullptr) ? x : 0;
+}
 
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) { return g_mouse.at(qpc, x, y, sampled); }
 

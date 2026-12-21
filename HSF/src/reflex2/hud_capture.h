@@ -17,6 +17,9 @@
 //
 // Where nothing is found, what one frame does with screen-sized textures goes to HSF.log, so it can be read from a player's log.
 #include <cstdint>
+#include <mutex>
+
+#include "hud_start.h"
 
 namespace hsf::reflex2::hud {
 
@@ -24,5 +27,9 @@ void RegisterEvents();  // with ReShade's events, from the start of the run: pip
 
 // Present thread, before the warp. hud_missing: pictures are being warped with no HUD-less picture. After a few seconds of that, two frames go to HSF.log, once a run.
 void AtPresent(bool hud_missing);
+
+// Where the game starts to draw its HUD onto a picture in its own colours (hud_start.h). The game's recording threads tell it the draws, the warp tells it the scores.
+extern HudStart g_start;
+extern std::mutex g_start_mutex;
 
 }  // namespace hsf::reflex2::hud

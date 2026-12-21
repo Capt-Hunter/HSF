@@ -73,18 +73,57 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // HUD coverage: where the finished frame differs from the HUD-less picture (dilated by `radius` pixels),
 // written as a premultiplied UI layer: rgb = frame * a, a = 0 or 1. Counts the covered pixels.
+// HUD pieces drawn before a screen effect that is itself blended over the whole picture (2026-12-20, BLACKTAIL: half the crosshair and a text box, then the
+// effect, then the rest). The copy before the HUD can only come after that effect, or it would differ everywhere, so those pieces are in it and moved with the
+// warp. Two more copies show them: t0 before the first piece, t1 right before the effect. Where the two differ there is a piece: it is taken out of the HUD-less
+// picture (t2, after the effect), with what the effect changed there kept. Too many such pixels: the pieces were not HUD, and t2 is used as it is.
+constexpr const char* kPieces = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; };
+Texture2D<float4> before : register(t0);
+Texture2D<float4> with : register(t1);
+Texture2D<float4> later : register(t2);
+RWTexture2D<float4> dst : register(u0);
+RWByteAddressBuffer count : register(u1);
+bool piece(int3 p) { const float3 d = abs(before.Load(p).rgb - with.Load(p).rgb); return max(d.r, max(d.g, d.b)) > 0.002; }
+
+groupshared uint g_pieces;
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void count_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) g_pieces = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < size) && piece(int3(id.xy, 0))) InterlockedAdd(g_pieces, 1);
+    GroupMemoryBarrierWithGroupSync();
+    uint unused;
+    if (gi == 0 && g_pieces) count.InterlockedAdd(0, g_pieces, unused);
+}
+
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void build_main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= size)) return;
+    const int3 p = int3(id.xy, 0);
+    float4 c = later.Load(p);
+    if (piece(p) && float(count.Load(0)) <= 0.4 * float(size.x) * float(size.y)) c.rgb = max(before.Load(p).rgb + (c.rgb - with.Load(p).rgb), 0.0);
+    dst[id.xy] = c;
+}
+)hlsl";
+
 // The HUD drawn onto a picture in the game's own colours, before its last pass to the screen changes them (2026-12-20, RE Village: an
 // R11G11B10 picture, the HUD blended onto it, then one full-screen pass to the back buffer). HSF copies that picture right before the HUD
 // draws (t0) and right before the last pass (t1): where the two are equal there is no HUD. The finished frame (t2) gives the scene's shown
-// colour there; behind the HUD, the shown colour of the scene is looked up from what the last pass made of the same colour elsewhere
+// colour there; behind the HUD, the shown colour of the scene is looked up from what the last pass made of the same colour anywhere
 // (one table per channel, 256 steps of x / (1 + x)). u0 the HUD-less picture in the frame's colours, u1 the tables (sum, count).
 constexpr const char* kForeign = R2W_CS_RS R"hlsl(
-cbuffer Params : register(b0) { uint2 size; };
+cbuffer Params : register(b0) { uint2 size; uint filter; };  // filter: only what stays on the screen is HUD (u2, kHudSteady)
 Texture2D<float4> before : register(t0);
 Texture2D<float4> after : register(t1);
 Texture2D<float4> shown : register(t2);
 RWTexture2D<float4> dst : register(u0);
 RWByteAddressBuffer bins : register(u1);
+RWByteAddressBuffer steady : register(u2);
 static const uint kBins = 256;
 static const float kScale = 1024.0;
 uint bin_of(float x) { x = max(x, 0.0); return min(kBins - 1, uint(x / (1.0 + x) * kBins)); }
@@ -99,7 +138,8 @@ void clear_main(uint3 id : SV_DispatchThreadID)
 
 groupshared uint g_sum[3 * kBins];
 groupshared uint g_count[3 * kBins];
-// Every second pixel each way is enough for the tables.
+// What the last pass read (t1) against what it showed, HUD and all: it holds for every pixel, also when something is drawn over the whole screen after the copy (a veil),
+// where a table from the pixels without a HUD would stay empty. Every second pixel each way is enough.
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void gather_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
@@ -109,14 +149,12 @@ void gather_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     const uint2 xy = id.xy * 2;
     if (xy.x < size.x && xy.y < size.y) {
         const int3 p = int3(xy, 0);
-        if (!hud_at(p)) {
-            const float3 c = before.Load(p).rgb;
-            const float3 o = saturate(shown.Load(p).rgb);
-            [unroll] for (uint ch = 0; ch < 3; ++ch) {
-                const uint b = ch * kBins + bin_of(c[ch]);
-                InterlockedAdd(g_sum[b], uint(o[ch] * kScale + 0.5));
-                InterlockedAdd(g_count[b], 1);
-            }
+        const float3 c = after.Load(p).rgb;
+        const float3 o = saturate(shown.Load(p).rgb);
+        [unroll] for (uint ch = 0; ch < 3; ++ch) {
+            const uint b = ch * kBins + bin_of(c[ch]);
+            InterlockedAdd(g_sum[b], uint(o[ch] * kScale + 0.5));
+            InterlockedAdd(g_count[b], 1);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -128,18 +166,31 @@ void gather_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         }
 }
 
-// The shown colour for step b of a channel, from the nearest filled step (-1: none within 32).
+// The shown colour for step b of a channel, from the nearest filled step (-1: the table is empty). However far: a wrong shade behind the HUD is better than a HUD pixel
+// taken for the scene, which then moves with the warp.
 float lookup(uint ch, int b)
 {
-    [loop] for (int r = 0; r <= 32; ++r) {
-        [unroll] for (int s = -1; s <= 1; s += 2) {
-            const int at = b + r * s;
-            if (at < 0 || at >= int(kBins)) continue;
-            const uint2 v = bins.Load2((ch * kBins + uint(at)) * 8);
-            if (v.y) return float(v.x) / (float(v.y) * kScale);
-        }
+    // One way out only: with a return inside the loops the compiler (fxc) made a shader that never found anything, so the HUD stayed in the rebuilt picture and its
+    // mask empty (2026-12-22, RE Village; tests/reflex2_shaders_test.cpp).
+    uint2 found = 0;
+    [loop] for (int r = 0; r < int(kBins) && found.y == 0; ++r) {
+        const int below = b - r, above = b + r;
+        if (below >= 0) found = bins.Load2((ch * kBins + uint(below)) * 8);
+        if (found.y == 0 && above < int(kBins)) found = bins.Load2((ch * kBins + uint(above)) * 8);
     }
-    return -1.0;
+    return found.y ? float(found.x) / (float(found.y) * kScale) : -1.0;
+}
+
+// This cell of 4 x 4 pixels or one beside it holds something that stays on the screen while the camera turns.
+bool stays(uint2 at)
+{
+    const int2 cells = int2(size + 3) / 4, c = int2(at / 4);
+    bool r = false;
+    [unroll] for (int k = 0; k < 9; ++k) {
+        const int2 q = clamp(c + int2(k % 3, k / 3) - 1, int2(0, 0), cells - 1);
+        if (asfloat(steady.Load(uint(q.y * cells.x + q.x) * 4)) >= 0.5) r = true;
+    }
+    return r;
 }
 
 [RootSignature(RS)]
@@ -149,7 +200,8 @@ void build_main(uint3 id : SV_DispatchThreadID)
     if (id.x >= size.x || id.y >= size.y) return;
     const int3 p = int3(id.xy, 0);
     const float4 o = shown.Load(p);
-    if (!hud_at(p)) { dst[id.xy] = o; return; }
+    // What goes with the scenery is left in: no difference to the shown frame there, so it is not in the HUD mask either.
+    if (!hud_at(p) || (filter && !stays(id.xy))) { dst[id.xy] = o; return; }
     const float3 c = before.Load(p).rgb;
     float3 r = o.rgb;
     [unroll] for (uint ch = 0; ch < 3; ++ch) {
@@ -163,10 +215,309 @@ void build_main(uint3 id : SV_DispatchThreadID)
 }
 )hlsl";
 
+// Which of the things drawn after the picture was copied stay on the screen while the camera turns: those are the HUD, all else (smoke, sparks, a marker over a thing
+// in the world, drawn with the HUD's own shaders) goes with the scenery (2026-12-22, RE Village: with everything that differs held still, a quarter of the picture stood
+// still in a turn, which looks like tilting one's head). In cells of 4 x 4 pixels. u0 this frame's cells: 1 where the two pictures differ by something one can see.
+// u1 those of an earlier frame, the camera turned by `yaw` and `pitch` since. u2 kHudSteadyParts numbers for each cell, one part after the other: first what is held
+// still (kForeign holds it from 0.5 on), the others are named below. u3: 4 counts (cells with something, those held), then 4 sums for each block of 8 x 8 cells.
+// What touches is one piece, and a piece is held or let go as a whole: with each cell on its own, a marker over a thing in the world (its distance in digits, a pillar of
+// light) was torn into blocks, some held and some not (2026-12-22, RE Village). A piece over more than a twentieth of the screen (smoke, a veil) is still judged cell by
+// cell, and so is one in which cells known to stay touch cells known to go (a marker that passes behind the HUD).
+// mark_main: t0 the picture before, t1 with what was drawn after: u0. block_main: the blocks' sums. label_main, link_main, tally_main: the pieces and what speaks for each.
+// settle_main: how sure each cell is. hold_main: what is held.
+constexpr unsigned kHudSteadyParts = 13;
+constexpr const char* kHudSteady = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; uint2 cells; float2 half_fov; float yaw; float pitch; uint compare; float rest; uint2 unused; };
+Texture2D<float4> before : register(t0);
+Texture2D<float4> after : register(t1);
+RWByteAddressBuffer now : register(u0);
+RWByteAddressBuffer earlier : register(u1);
+globallycoherent RWByteAddressBuffer steady : register(u2);
+RWByteAddressBuffer sums : register(u3);
+static const uint HELD = 0, HOME = 1, SURE = 2, WORLD = 3;  // held still; a place of the HUD; how sure it is that it stays; known to go with the scenery
+static const uint LABEL = 4;                                // the piece: the number of one of its cells. The parts after it are the piece's sums, at that cell:
+static const uint N = 5, STAY = 6, GO = 7, NEITHER = 8, WORLDLY = 9, SUM = 10, HIGH = 11, LOW = 12;
+static const uint NONE = 0xFFFFFFFFu;
+// Over a sixth of the screen (a veil, a flash) there are no pieces: joining that many cells takes too long, and what is there says little.
+bool whole() { return sums.Load(0) * 6 <= cells.x * cells.y; }
+uint part(uint which, uint cell) { return (which * cells.x * cells.y + cell) * 4; }
+float3 seen(float3 c) { c = max(c, 0.0); return c / (1.0 + c); }
+groupshared uint g_n[4];
+groupshared float g_side;
+groupshared bool g_known, g_much, g_clear;
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void mark_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) g_n[0] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < cells)) {
+        uint there = 0;
+        [unroll] for (uint k = 0; k < 16; ++k) {
+            const uint2 q = min(id.xy * 4 + uint2(k & 3, k >> 2), size - 1);
+            const float3 d = abs(seen(before.Load(int3(q, 0)).rgb) - seen(after.Load(int3(q, 0)).rgb));
+            if (max(d.r, max(d.g, d.b)) > 0.01) there = 1;
+        }
+        now.Store((id.y * cells.x + id.x) * 4, there);
+        if (there) InterlockedAdd(g_n[0], 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint old;
+    if (gi == 0 && g_n[0]) sums.InterlockedAdd(0, g_n[0], old);
+}
+
+// Something in the earlier frame at this cell or right beside it.
+uint had(int2 c)
+{
+    uint r = 0;
+    [unroll] for (int k = 0; k < 9; ++k) {
+        const int2 q = clamp(c + int2(k % 3, k / 3) - 1, int2(0, 0), int2(cells) - 1);
+        r |= earlier.Load((uint(q.y) * cells.x + uint(q.x)) * 4);
+    }
+    return r;
+}
+// The cell the scenery here was at in the earlier frame: this camera is turned right by yaw and up by pitch from that one. False: it was outside the screen.
+bool came_from(uint2 at, out int2 c)
+{
+    const float2 ndc = float2((at.x + 0.5) / cells.x * 2.0 - 1.0, 1.0 - (at.y + 0.5) / cells.y * 2.0);
+    float3 d = float3(ndc * half_fov, 1.0);
+    d = float3(d.x, d.y * cos(pitch) + d.z * sin(pitch), d.z * cos(pitch) - d.y * sin(pitch));
+    d = float3(d.x * cos(yaw) + d.z * sin(yaw), d.y, d.z * cos(yaw) - d.x * sin(yaw));
+    const float2 from = d.xy / max(d.z, 1e-3) / half_fov;
+    c = int2(floor(float2(from.x * 0.5 + 0.5, 0.5 - from.y * 0.5) * float2(cells)));
+    return d.z > 0.0 && all(c >= 0) && all(c < int2(cells));
+}
+
+// For each block of cells: how many hold something that was at the same spot of the screen before, and how many something that was where the scenery came from. And how many hold something at all, and
+// something known to stay.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void block_main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    if (gi < 4) g_n[gi] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < cells) && now.Load((id.y * cells.x + id.x) * 4)) {
+        int2 c;
+        InterlockedAdd(g_n[2], 1);
+        if (asfloat(steady.Load((id.y * cells.x + id.x) * 4)) >= 0.5) InterlockedAdd(g_n[3], 1);
+        if (came_from(id.xy, c)) {
+            if (had(int2(id.xy))) InterlockedAdd(g_n[0], 1);
+            if (had(c)) InterlockedAdd(g_n[1], 1);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) sums.Store4(16 + (group.y * ((cells.x + 7) / 8) + group.x) * 16, uint4(g_n[0], g_n[1], g_n[2], g_n[3]));
+}
+
+// -1 to 1: does what is around this block go with the scenery or stay? Inside a big thing both seem to be so, its edges tell: a wider look when the near one says nothing.
+// `known`: much of what is right around it is known to stay. `clear`: what is right around it stays, with hardly a doubt.
+float side_of(int2 block, out bool known, out bool clear)
+{
+    known = false;
+    clear = false;
+    const int2 blocks = int2(cells + 7) / 8;
+    float r = 0.0;
+    [loop] for (int reach = 1; reach <= 4 && r == 0.0; reach += 3) {
+        uint4 n = 0;
+        [loop] for (int y = -reach; y <= reach; ++y)
+            [loop] for (int x = -reach; x <= reach; ++x) {
+                const int2 b = block + int2(x, y);
+                if (all(b >= 0) && all(b < blocks)) n += sums.Load4(16 + uint(b.y * blocks.x + b.x) * 16);
+            }
+        known = n.w * 4 >= n.z && n.w > 0;
+        if (reach == 1) clear = n.x >= 8 && n.y * 4 <= n.x;
+        const float w = (float(n.x) - float(n.y)) / max(float(max(n.x, n.y)), 1.0);
+        if (abs(w) >= 0.04) r = clamp(w * 8.0, -1.0, 1.0);
+    }
+    return r;
+}
+
+// Every cell with something is a piece of its own at first.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void label_main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= cells)) return;
+    const uint cell = id.y * cells.x + id.x;
+    steady.Store(part(LABEL, cell), now.Load(cell * 4) ? cell : NONE);
+    for (uint k = N; k <= LOW; ++k) steady.Store(part(k, cell), 0);
+}
+
+uint root_of(uint cell)
+{
+    uint at = cell;
+    [loop] for (int i = 0; i < 4096; ++i) {
+        const uint up = steady.Load(part(LABEL, at));
+        if (up == at || up == NONE) break;
+        at = up;
+    }
+    return at;
+}
+// Then the pieces of cells that touch, or have one empty cell between them (the digits of a number), become one: the lower root is the root of both.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void link_main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= cells)) return;
+    const uint cell = id.y * cells.x + id.x;
+    if (!now.Load(cell * 4) || !whole()) return;
+    [loop] for (int k = 3; k < 15; ++k) {  // half of the 5 x 5 cells around: the other half links to this one
+        const int2 step = int2(k % 5 - 2, k / 5), q = int2(id.xy) + step;
+        if (q.x < 0 || any(q >= int2(cells))) continue;
+        const uint other = uint(q.y) * cells.x + uint(q.x);
+        if (!now.Load(other * 4)) continue;
+        if (max(abs(step.x), step.y) == 2) {  // the cell between them joins them already
+            const int2 mid = int2(id.xy) + step / 2;
+            if (now.Load((uint(mid.y) * cells.x + uint(mid.x)) * 4)) continue;
+        }
+        uint a = cell, b = other;
+        [loop] for (int i = 0; i < 4096; ++i) {
+            a = root_of(a);
+            b = root_of(b);
+            if (a == b) break;
+            const uint high = max(a, b), low = min(a, b);
+            uint old;
+            steady.InterlockedMin(part(LABEL, high), low, old);
+            if (old == high) break;
+            a = old;  // someone else linked it first: go on from there
+            b = low;
+        }
+    }
+}
+
+// What speaks for each piece: cells that only fit a thing on the screen, only one in the world, or neither.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void tally_main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= cells)) return;
+    const uint cell = id.y * cells.x + id.x;
+    if (!now.Load(cell * 4)) return;
+    const uint root = root_of(cell);
+    steady.Store(part(LABEL, cell), root);
+    uint old;
+    steady.InterlockedAdd(part(N, root), 1, old);
+    if (asfloat(steady.Load(part(WORLD, cell))) >= 0.5) steady.InterlockedAdd(part(WORLDLY, root), 1, old);
+    int2 c;
+    if (compare && came_from(id.xy, c)) {
+        const bool stays = had(int2(id.xy)) != 0, goes = had(c) != 0;
+        if (stays && !goes) steady.InterlockedAdd(part(STAY, root), 1, old);
+        else if (goes && !stays) steady.InterlockedAdd(part(GO, root), 1, old);
+        else if (!goes) steady.InterlockedAdd(part(NEITHER, root), 1, old);
+    }
+}
+
+// A HUD piece comes and goes (RE Village fades its own in and out), and it comes back to the same place. So a cell that has clearly held HUD in several turns is remembered
+// for the rest of the run, also while nothing is there: what shows up in it is held still at once, not only after the next two turns. Something that goes with the scenery
+// is let go again at the first turn that shows it, and a place where that happens again and again is forgotten.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void settle_main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) {
+        g_side = 0.0;
+        g_known = false;
+        g_clear = false;
+        g_much = sums.Load(0) * 10 > cells.x * cells.y;  // something over much of the screen is not taken for HUD by the look of it
+        if (compare) {
+            bool known, clear;
+            g_side = side_of(int2(group.xy), known, clear);
+            g_known = known;
+            g_clear = clear && !g_much;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(id.xy >= cells)) return;
+    const uint cell = id.y * cells.x + id.x;
+    const bool there = now.Load(cell * 4) != 0;
+    float s = asfloat(steady.Load(part(SURE, cell))), home = asfloat(steady.Load(part(HOME, cell))), world = asfloat(steady.Load(part(WORLD, cell)));
+    const float s_before = s;
+    uint root = cell, n = 0;
+    if (there) {
+        root = steady.Load(part(LABEL, cell));
+        n = steady.Load(part(N, root));
+    }
+    const bool piece = there && whole() && n * 20 <= cells.x * cells.y;
+    // Part of this piece was seen to go with the scenery: so does what it moved onto since.
+    if (piece) world = steady.Load(part(WORLDLY, root)) * 4 >= n ? 1.0 : 0.0;
+    if (compare && there) {
+        const uint stay = piece ? steady.Load(part(STAY, root)) : 0, go = piece ? steady.Load(part(GO, root)) : 0;
+        const bool enough = max(stay, go) >= max(3, n / 50);
+        int2 c;
+        const bool inside = came_from(id.xy, c);
+        const bool stays = had(int2(id.xy)) != 0, goes = inside && had(c) != 0;
+        if (enough && stay >= 3 * go) {
+            s += 0.6;
+            world = 0.0;
+        } else if (enough && go >= 3 * stay) {
+            s -= 0.6;
+            home -= 0.2;
+            world = 1.0;
+        } else if (piece && steady.Load(part(NEITHER, root)) * 5 >= n * 4) {
+            if (home < 0.5) s -= 0.2;  // new here, or it moves on its own
+        }
+        else if (!inside) s += stays && !g_much ? 0.2 : 0.0;  // the scenery here was outside the screen: only half an answer
+        else if (stays && !goes) s += g_clear ? 0.6 : 0.45;
+        else if (goes && !stays) { s -= 0.45; home -= 0.3; }
+        else if (stays && goes) {
+            if (g_side != 0.0) s += 0.45 * g_side;
+            else if (g_known && !g_much) s += 0.5;  // the middle of a long bar whose ends are known
+            else if (s < 0.51) s -= 0.2;  // all over the screen (a vignette): nothing new is taken for HUD in it, what was known stays known
+        }
+        if (s > s_before && s >= 0.95 && !g_much) home += 0.2;
+    } else if (compare) {
+        s *= 0.9;
+    } else if (there && s < 0.505 && !g_much && world < 0.5) {
+        s = min(0.505, s + rest);  // the camera rests: a guess, which the first turn confirms or drops
+    }
+    home = saturate(home);
+    if (!there) {
+        world = 0.0;
+        if (home >= 0.5) s = max(s, 0.55);
+    }
+    s = saturate(s);
+    steady.Store(part(SURE, cell), asuint(s));
+    steady.Store(part(HOME, cell), asuint(home));
+    steady.Store(part(WORLD, cell), asuint(world));
+    if (there) {
+        uint old;
+        steady.InterlockedAdd(part(SUM, root), uint(s * 64.0 + 0.5), old);
+        if (s >= 0.9) steady.InterlockedAdd(part(HIGH, root), 1, old);
+        if (s <= 0.1) steady.InterlockedAdd(part(LOW, root), 1, old);
+    }
+}
+
+// A piece is held when its cells are, on average.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) g_n[0] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < cells)) {
+        const uint cell = id.y * cells.x + id.x;
+        const bool there = now.Load(cell * 4) != 0;
+        bool held = asfloat(steady.Load(part(SURE, cell))) >= 0.5;
+        if (there) {
+            const uint root = steady.Load(part(LABEL, cell)), n = steady.Load(part(N, root));
+            const bool mixed = steady.Load(part(HIGH, root)) * 4 >= n && steady.Load(part(LOW, root)) * 4 >= n;
+            if (whole() && n * 20 <= cells.x * cells.y && !mixed) held = steady.Load(part(SUM, root)) >= n * 32;
+            if (held) InterlockedAdd(g_n[0], 1);
+        }
+        steady.Store(part(HELD, cell), asuint(held ? 1.0 : 0.0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint old;
+    if (gi == 0 && g_n[0]) sums.InterlockedAdd(4, g_n[0], old);
+}
+)hlsl";
+
 constexpr const char* kCoverage = R2W_CS_RS R"hlsl(
 // mode 0: regular UI layer, 1: FG difference mask, 2: UI colour/alpha, 3: UI alpha, 4: FG difference as a see-through layer (SDR only).
 // strict (FG difference modes): only a difference that stands out is HUD (stands_out); 0 when `frame` is the copy right after the HUD draw.
-cbuffer Params : register(b0) { uint2 size; float threshold; uint radius; uint mode; uint strict; uint2 unused; };
+// known: the HUD-less picture only differs where the HUD was found by what stays on the screen (kHudSteady): its soft panels, shadows and glows are HUD too.
+cbuffer Params : register(b0) { uint2 size; float threshold; uint radius; uint mode; uint strict; uint known; uint unused; };
 Texture2D<float4> frame : register(t0);
 Texture2D<float4> hudless : register(t1);
 Texture2D<float4> tagged_ui : register(t2);
@@ -227,7 +578,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         if (mode == 1 || mode == 4) {
             const float d = diff_at(int2(id.xy));
             // Counted even with strict off: the see-through HUD and the safety net read it (warp.cpp kWideShare).
-            if (d > threshold && !stands_out(int2(id.xy), d, hi)) InterlockedAdd(g_wide, 1);
+            if (!known && d > threshold && !stands_out(int2(id.xy), d, hi)) InterlockedAdd(g_wide, 1);
         }
         [loop] for (int y = -r; y <= r && a == 0; ++y)
         {
@@ -527,6 +878,121 @@ void main(uint3 id : SV_DispatchThreadID)
 // tinting the HUD coverage (magenta) or the no-warp mask (green). `convert` turns the game's encoding into
 // the overlay's when the overlay could not use the game's colour space: 1 = HDR10 (PQ, BT.2020) to scRGB,
 // 2 = sRGB to scRGB.
+// HSF's own warp, which bends instead of cutting (Reflex2Bend). Every pixel of the shown view gets the place in the drawn picture it comes from. The scenery turns with
+// the camera and what stands still (the character, the hands: t3) does not, and where the two meet NVIDIA's warp tears the picture open and fills the hole. Here
+// neighbouring pixels may only pull apart by `stretch` pixels per pixel, so the scenery next to a still thing stretches a little and nothing opens. The same at the
+// screen's edges: the turn fades out towards an edge it would uncover. (The idea of a warp with no cuts is also in xPoiler's FrameWarp; the method here is HSF's own.)
+// (The steps of stage 1 are kBendSteps: long ones first, then short ones again, which even out what a single round leaves uneven at corners.)
+// Worked out in cells of 4 x 4 pixels: five floats each, the lowest and highest move allowed (x, y) and the distance to the nearest still cell.
+//  stage 0: each cell's own move, from the cameras and the depth. Stage 1, once for each step of kBendSteps: what the cells around allow. Stage 2: the move that is used.
+//  stage 3: the picture, with the HUD's layer over it. Its alpha is -1: the blit has no uncovered edges to fill.
+constexpr unsigned kBendSteps[] = {32, 16, 8, 4, 2, 1, 2, 1, 1};
+constexpr const char* kBend = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; uint2 cells; uint stage; uint step_cells; float stretch; uint has_ui; };
+Texture2D<float4> colour : register(t0);
+Texture2D<float4> ui : register(t1);
+Texture2D<float> depth : register(t2);
+Texture2D<float> still : register(t3);
+RWTexture2D<float4> picture : register(u0);
+RWByteAddressBuffer from_grid : register(u1);
+RWByteAddressBuffer to_grid : register(u2);
+RWByteAddressBuffer cameras : register(u3);  // Latewarp's matrices, copied once: shown view to drawn picture, and back
+float4x4 camera(uint at) { return float4x4(asfloat(cameras.Load4(at)), asfloat(cameras.Load4(at + 16)), asfloat(cameras.Load4(at + 32)), asfloat(cameras.Load4(at + 48))); }
+float2 turned(float2 at, float d, float4x4 m)
+{
+    const float4 c = mul(float4(at / size * float2(2, -2) + float2(-1, 1), d, 1), m);
+    return c.w > 1e-6 ? (c.xy / c.w * float2(0.5, -0.5) + 0.5) * size : at;
+}
+uint at_cell(int2 c) { return (uint(c.y) * cells.x + uint(c.x)) * 20; }
+float2 move_of(int2 c) { return asfloat(from_grid.Load2(at_cell(clamp(c, 0, int2(cells) - 1)))); }
+float4 weights(float t) { return float4(((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0, ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t); }
+// Catmull-Rom, kept within the four pixels around so that hard edges get no halo.
+float3 sharp(float2 at)
+{
+    const float2 f0 = at - 0.5;
+    const int2 i = int2(floor(f0)), hi = int2(size) - 1;
+    const float2 f = f0 - i;
+    const float4 wx = weights(f.x), wy = weights(f.y);
+    float3 sum = 0, lo = 1e9, up = -1e9;
+    [unroll] for (int y = 0; y < 4; ++y)
+        [unroll] for (int x = 0; x < 4; ++x) {
+            const float3 c = colour.Load(int3(clamp(i + int2(x, y) - 1, 0, hi), 0)).rgb;
+            sum += c * (wx[x] * wy[y]);
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) { lo = min(lo, c); up = max(up, c); }
+        }
+    return clamp(sum, lo, up);
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    [branch] if (stage == 3) {
+        if (any(id.xy >= size)) return;
+        const float2 p = float2(id.xy) + 0.5, g = p / 4.0 - 0.5;
+        const int2 c = int2(floor(g));
+        const float2 f = g - c;
+        const float2 move = lerp(lerp(move_of(c), move_of(c + int2(1, 0)), f.x), lerp(move_of(c + int2(0, 1)), move_of(c + int2(1, 1)), f.x), f.y);
+        float3 o = all(abs(move) < 0.004) ? colour.Load(int3(id.xy, 0)).rgb : sharp(clamp(p + move, 0.5, float2(size) - 0.5));
+        if (has_ui) {
+            const float4 layer = ui.Load(int3(id.xy, 0));
+            o = lerp(o, layer.rgb, saturate(layer.a));
+        }
+        picture[id.xy] = float4(o, -1.0);
+        return;
+    }
+    if (any(id.xy >= cells)) return;
+    const int2 cell = int2(id.xy);
+    const float2 p = min((float2(cell) + 0.5) * 4.0, float2(size) - 0.5);
+    [branch] if (stage == 0) {
+        // A cell beside a still one counts as still too: every pixel of a still thing then lies between cells that do not move.
+        bool holds = false;
+        [loop] for (int k = 0; k < 36 && !holds; ++k) {
+            const int2 q = cell * 4 + int2(k % 6, k / 6) * 2 - 4 + int2(1, 1);
+            holds = still.Load(int3(clamp(q, 0, int2(size) - 1), 0)) > 0.5;
+        }
+        const float4x4 to_drawn = camera(0), from_drawn = camera(64);
+        const float2 distant = turned(p, 0.99999, to_drawn);
+        float2 q = distant;
+        // The place in the drawn picture that lands here with its own depth.
+        [loop] for (int n = 0; n < 4; ++n) {
+            const int3 at = int3(clamp(int2(q), 0, int2(size) - 1), 0);
+            if (still.Load(at) > 0.5) { q = distant; break; }
+            q += p - turned(q, min(depth.Load(at), 0.99999), from_drawn);
+        }
+        if (!all(abs(q - distant) < 0.1 * size.x)) q = distant;
+        const float2 move = q - p;
+        to_grid.Store4(at_cell(cell), asuint(move.xyxy));
+        to_grid.Store(at_cell(cell) + 16, asuint(holds ? 0.0 : 1e5));
+        return;
+    }
+    float4 bounds = asfloat(from_grid.Load4(at_cell(cell)));
+    float away = asfloat(from_grid.Load(at_cell(cell) + 16));
+    [branch] if (stage == 1) {
+        static const int2 ways[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1)};
+        [loop] for (int k = 0; k < 8; ++k) {
+            const int2 c = cell + ways[k] * int(step_cells);
+            if (any(c < 0) || any(c >= int2(cells))) continue;
+            const float far_px = float(step_cells) * 4.0 * (k < 4 ? 1.0 : 1.41421), slack = far_px * stretch;
+            const float4 b = asfloat(from_grid.Load4(at_cell(c)));
+            bounds.xy = min(bounds.xy, b.xy + slack);
+            bounds.zw = max(bounds.zw, b.zw - slack);
+            away = min(away, asfloat(from_grid.Load(at_cell(c) + 16)) + far_px);
+        }
+        to_grid.Store4(at_cell(cell), asuint(bounds));
+        to_grid.Store(at_cell(cell) + 16, asuint(away));
+        return;
+    }
+    // Stage 2.
+    float2 move = 0.5 * (bounds.xy + bounds.zw);
+    const float most = stretch * away, length_now = length(move);
+    if (length_now > most) move *= most / max(length_now, 1e-6);
+    const float2 before_edge = p * stretch, after_edge = (float2(size) - p) * stretch;
+    move = clamp(move, -before_edge, after_edge);
+    to_grid.Store2(at_cell(cell), asuint(move));
+}
+)hlsl";
+
 constexpr const char* kBlit = R"hlsl(
 #define RS "RootConstants(num32BitConstants=8, b0), CBV(b1, flags = DATA_VOLATILE), DescriptorTable(SRV(t0, numDescriptors=5), visibility=SHADER_VISIBILITY_PIXEL)"
 cbuffer Params : register(b0) { uint debug_view; uint convert; float2 size; float strength; uint max_hud_pixels; uint mask_slot; uint mask_flags; };
