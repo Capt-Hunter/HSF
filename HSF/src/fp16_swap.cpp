@@ -57,6 +57,7 @@ std::atomic<void*> g_native{nullptr};
 // with RenoDX showed HSF's HDR10 frames as SDR although the set at the start returned S_OK: nothing in the game sets a colour space later, so
 // that one set had to hold through every layer. Setting it again at Present, also straight on DXGI's swap chain, does not depend on that.
 std::atomic<bool> g_space_due{false};
+std::atomic<bool> g_tag_pending{false};
 constexpr UINT64 SPACE_EVERY = 300;
 UINT64 g_presents = 0;
 HRESULT g_space_logged[2] = {S_FALSE, S_FALSE};  // what the last logged push got from Streamline's swap chain and DXGI's
@@ -168,12 +169,27 @@ struct OutputTag {
   DXGI_COLOR_SPACE_TYPE written;
 };
 
-HRESULT PublishSpace(IDXGISwapChain3* swap, DXGI_COLOR_SPACE_TYPE space) {
-  HRESULT hr = swap->SetColorSpace1(space);
-  if (FAILED(hr)) return hr;
+// Private data survives ResizeBuffers. Only undo our own tag, and keep the backup if the restore fails.
+void RestoreTag(IDXGISwapChain3* swap, DXGI_COLOR_SPACE_TYPE keep = DXGI_COLOR_SPACE_CUSTOM) {
+  if (!swap) return;
+  OutputTag saved{};
+  UINT bytes = sizeof(saved);
+  if (FAILED(swap->GetPrivateData(SAVED_OUTPUT_TAG, &bytes, &saved)) || bytes != sizeof(saved) || saved.original_size > sizeof(saved.original)) return;
+  if (saved.written == keep) return;
   DXGI_COLOR_SPACE_TYPE current{};
   UINT size = sizeof(current);
-  hr = swap->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &size, &current);
+  const HRESULT hr = swap->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &size, &current);
+  if (FAILED(hr) && hr != DXGI_ERROR_NOT_FOUND) return;
+  if (SUCCEEDED(hr) && size == sizeof(current) && current == saved.written) {
+    if (FAILED(swap->SetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, saved.original_size, saved.original_size ? &saved.original : nullptr))) return;
+  }
+  swap->SetPrivateData(SAVED_OUTPUT_TAG, 0, nullptr);
+}
+
+HRESULT WriteTag(IDXGISwapChain3* swap, DXGI_COLOR_SPACE_TYPE space) {
+  DXGI_COLOR_SPACE_TYPE current{};
+  UINT size = sizeof(current);
+  HRESULT hr = swap->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &size, &current);
   if (hr == DXGI_ERROR_NOT_FOUND) size = 0;
   else if (FAILED(hr)) return hr;
   else if (size != sizeof(current)) return E_UNEXPECTED;
@@ -181,29 +197,24 @@ HRESULT PublishSpace(IDXGISwapChain3* swap, DXGI_COLOR_SPACE_TYPE space) {
 
   OutputTag previous{};
   UINT bytes = sizeof(previous);
-  const bool ours = size != 0 && SUCCEEDED(swap->GetPrivateData(SAVED_OUTPUT_TAG, &bytes, &previous)) &&
-                    bytes == sizeof(previous) && previous.written == current;
+  hr = swap->GetPrivateData(SAVED_OUTPUT_TAG, &bytes, &previous);
+  if (FAILED(hr) && hr != DXGI_ERROR_NOT_FOUND) return hr;
+  const bool ours = size != 0 && SUCCEEDED(hr) && bytes == sizeof(previous) && previous.written == current;
   const OutputTag saved{ours ? previous.original : current, ours ? previous.original_size : size, space};
   hr = swap->SetPrivateData(SAVED_OUTPUT_TAG, sizeof(saved), &saved);
-  if (FAILED(hr)) return hr;
-  hr = swap->SetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, sizeof(space), &space);
-  if (FAILED(hr)) swap->SetPrivateData(SAVED_OUTPUT_TAG, ours ? bytes : 0, ours ? &previous : nullptr);
+  if (SUCCEEDED(hr)) {
+    hr = swap->SetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, sizeof(space), &space);
+    if (FAILED(hr)) swap->SetPrivateData(SAVED_OUTPUT_TAG, ours ? bytes : 0, ours ? &previous : nullptr);
+  }
   return hr;
 }
 
-// Private data survives ResizeBuffers. Only undo HSF's own tag if the game takes the chain back.
-void RestoreTag() {
-  ComPtr<IDXGISwapChain3> swap = Made();
-  if (!swap) return;
-  OutputTag saved{};
-  UINT bytes = sizeof(saved);
-  if (FAILED(swap->GetPrivateData(SAVED_OUTPUT_TAG, &bytes, &saved)) || bytes != sizeof(saved) || saved.original_size > sizeof(saved.original)) return;
-  DXGI_COLOR_SPACE_TYPE current{};
-  UINT size = sizeof(current);
-  if (SUCCEEDED(swap->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &size, &current)) && size == sizeof(current) && current == saved.written) {
-    swap->SetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, saved.original_size, saved.original_size ? &saved.original : nullptr);
-  }
-  swap->SetPrivateData(SAVED_OUTPUT_TAG, 0, nullptr);
+HRESULT PublishSpace(IDXGISwapChain3* swap, DXGI_COLOR_SPACE_TYPE space) {
+  HRESULT hr = swap->SetColorSpace1(space);
+  if (SUCCEEDED(hr)) hr = WriteTag(swap, space);
+  // ReShade may read the old tag before the next Present. Drop a stale override, but keep a matching one.
+  if (FAILED(hr)) RestoreTag(swap, space);
+  return hr;
 }
 
 void ApplySpace() {
@@ -212,10 +223,9 @@ void ApplySpace() {
   g_space = DisplaySpace(native.Get());
   g_pq = g_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
   void* const game = g_game.load();
-  if (game != g_made.load()) {
-    const HRESULT tag = PublishSpace(native.Get(), g_space);
-    if (FAILED(tag)) Line("FP16: could not publish the converted colour space for add-ons: 0x%08lx", tag);
-  }
+  const HRESULT tag = game != g_made.load() ? PublishSpace(native.Get(), g_space) : S_OK;
+  g_tag_pending = FAILED(tag);
+  if (FAILED(tag)) Line("FP16: could not publish the converted colour space for add-ons: 0x%08lx", tag);
   const Table* const t = game != nullptr ? For(game) : nullptr;
   HRESULT hr = E_FAIL;
   if (t != nullptr && t->set_space != nullptr) hr = t->set_space(static_cast<IDXGISwapChain3*>(game), g_space);
@@ -228,7 +238,11 @@ void ApplySpace() {
 // or a resize, and whenever a result changes.
 void PushSpace(bool due) {
   HRESULT made_hr = E_NOINTERFACE, native_hr = E_NOINTERFACE;
-  if (ComPtr<IDXGISwapChain3> made = Made()) made_hr = made->SetColorSpace1(g_space);
+  if (ComPtr<IDXGISwapChain3> made = Made()) {
+    made_hr = made->SetColorSpace1(g_space);
+    // Retry only failed updates, on the existing first Present after resize and periodic reassertions.
+    if (SUCCEEDED(made_hr) && g_tag_pending.load()) g_tag_pending = FAILED(WriteTag(made.Get(), g_space));
+  }
   ComPtr<IDXGISwapChain3> native;
   IUnknown* const raw = static_cast<IUnknown*>(g_native.load());
   if (raw != nullptr && raw != g_made.load() && SUCCEEDED(raw->QueryInterface(IID_PPV_ARGS(&native)))) native_hr = native->SetColorSpace1(g_space);
@@ -345,7 +359,7 @@ void AfterResize(HRESULT hr, DXGI_FORMAT asked, bool fp16_after) {
     if (!was) Line("the game's swap chain is now FP16 (scRGB): HSF converts it for DLSS-G");
     ApplySpace();
   } else if (was) {
-    RestoreTag();
+    RestoreTag(Made().Get());
     Line("the game's swap chain is now format %u: no FP16 conversion", static_cast<unsigned>(asked));
   }
 }
@@ -504,7 +518,7 @@ void Start(IUnknown* game, IUnknown* made, IUnknown* queue, IUnknown* real_queue
   HookTable(made);
   g_active = g_want.load() && g_game_device && g_device;
   if (g_want.load() && !g_active.load()) {
-    RestoreTag();
+    RestoreTag(Made().Get());
     Line("FP16 (scRGB) swap chain: no device to convert it on");
   }
   if (g_active.load()) {
