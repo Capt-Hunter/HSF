@@ -714,6 +714,7 @@ void AfterSwapChain(HRESULT hr, IUnknown* swap_chain, UINT game_flags) {
   if (SUCCEEDED(hr) && swap_chain != nullptr) {
     g_made_table = *reinterpret_cast<void***>(swap_chain);
     g_made_swap_chain = swap_chain;
+    if (t_game_queue != nullptr) hsf::fp16swap::PrepareOutput(swap_chain, &Line);
     g_present_owner.clear();
     CheckPresentOwner();
   }
@@ -916,8 +917,6 @@ void SetOptions(bool on, uint32_t frames, uint32_t width, uint32_t height, uint3
 // passes it on itself; this only says in the log whether the two agree, once each time that changes. The colour space on the swap chain under
 // Streamline is read from the private data RenoDX's ChangeColorSpace (src/utils/swapchain.hpp) writes next to SetColorSpace1, which Special K and
 // ReShade read too.
-constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE = {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
-
 void CheckColourSpace() {
   IUnknown* const native = g_native_swap_chain.load();
   const uint32_t want = g_game_space.load();
@@ -926,7 +925,7 @@ void CheckColourSpace() {
   if (FAILED(native->QueryInterface(IID_PPV_ARGS(&swap)))) return;
   DXGI_COLOR_SPACE_TYPE had = DXGI_COLOR_SPACE_CUSTOM;
   UINT size = sizeof(had);
-  const uint32_t has = SUCCEEDED(swap->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &size, &had)) && size == sizeof(had) ? static_cast<uint32_t>(had) : UINT32_MAX;
+  const uint32_t has = SUCCEEDED(swap->GetPrivateData(hsf::fp16swap::SKID_SWAP_CHAIN_COLOR_SPACE, &size, &had)) && size == sizeof(had) ? static_cast<uint32_t>(had) : UINT32_MAX;
   if (native == g_space_on && want == g_space_set && has == g_space_has) return;
   g_space_on = native;
   g_space_set = want;
