@@ -8410,7 +8410,8 @@ bool DrawReflex2() {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
   constexpr const char* WHAT = "NVIDIA Reflex 2 (Frame Warp): each picture is turned to your newest mouse or controller input right before it is shown, so the game answers faster.\n"
-                               "With it on, every generated picture is warped too. HSF adds it, not the game.";
+                               "With it on, every generated picture is warped too. HSF adds it, not the game.\n"
+                               "Beta: ReLimiter is not supported with it yet.";
   bool changed = false;
   ImGui::SameLine(0.f, ImGui::GetFontSize() * 0.9f);
 #ifdef HSF_SL_GAME
@@ -8425,10 +8426,15 @@ bool DrawReflex2() {
   }
   const bool hovered = ImGui::IsItemHovered();
   if (g_reflex2_beta_note && ui::AlertBox("##reflex2beta", "REFLEX 2 IS A WORK-IN-PROGRESS BETA FEATURE",
-                                          "EXPECT ROUGH EDGES: IN SOME GAMES THE HUD MOVES WITH THE PICTURE", "OK", c::AMBER)) {
+                                          "ROUGH EDGES: THE HUD CAN MOVE WITH THE PICTURE // RELIMITER NOT SUPPORTED YET", "OK", c::AMBER)) {
     g_reflex2_beta_note = false;
     Log("menu: the player pressed OK on the Reflex 2 beta note");
   }
+  // ReLimiter next to Reflex 2: not supported yet. In AC Shadows (2026-12-21) its cap with 4x frame generation and Reflex 2 sank the game's own frames
+  // to about 6 a second; without ReLimiter it ran fine. Said under the row while both are on, as the beta note shows only once.
+  static const bool relimiter = GetModuleHandleW(L"relimiter.addon64") != nullptr || GetModuleHandleW(L"relimiter.addon") != nullptr ||
+                                GetModuleHandleW(L"relimiter.addon32") != nullptr;
+  if (relimiter && g_reflex2) ui::SmallWrapped("RELIMITER IS NOT SUPPORTED WITH REFLEX 2 YET // EXPECT LOW FPS", c::AMBER);
   if (warp.state == State::NOT_HERE && g_sl_warp_off != hsf::safetry::ON) {
     const bool crash = g_sl_warp_off == hsf::safetry::OFF_AFTER_CRASH;
     if (hovered) ImGui::SetTooltip("%s\n\nOff in this game: %s.\nTo try it again: ADVANCED, CRASH PROTECTION, REFLEX 2 on, then restart the game.", WHAT,
