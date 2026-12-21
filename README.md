@@ -1,7 +1,7 @@
 <h1 align="center">HSF — Hunter's Sloppy Frames</h1>
 
 <p align="center"><b>NVIDIA DLSS Frame Generation for games that never had it.</b><br>
-A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR and HDR.</p>
+A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-bit. SDR and HDR.</p>
 
 <p align="center">
   <a href="https://github.com/Capt-Hunter/HSF/releases"><b>Download</b></a> ·
@@ -11,12 +11,12 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12 and Vulkan. 32-bit and 64-bit. SDR
 </p>
 
 <p align="center">
-  <a href="docs/images/hsf-main-0.12.png"><img src="docs/images/hsf-main-0.12.png" width="40%" alt="HSF 0.12 at a glance: hardware, built-in MFG unlock, FG engine, HSF Monitor, install steps, known issues, bug report"></a>
-  <a href="docs/images/hsf-patch-0.12.png"><img src="docs/images/hsf-patch-0.12.png" width="40%" alt="HSF 0.12 patch notes: MFG on RTX 20 and 30, XeMFG 3x to 6x on tensor cores, HSF Monitor and session recording, and fixes"></a>
+  <a href="docs/images/hsf-main-0.13.png"><img src="docs/images/hsf-main-0.13.png" width="40%" alt="HSF 0.13 at a glance: hardware, built-in MFG unlock, Reflex 2 beta, FG engine, OpenGL, install steps, known issues, bug report"></a>
+  <a href="docs/images/hsf-patch-0.13.png"><img src="docs/images/hsf-patch-0.13.png" width="40%" alt="HSF 0.13 patch notes: Reflex 2 Frame Warp beta, OpenGL, ALL SWITCHES, file details, and fixes"></a>
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
-> **Status:** preview (0.13). HSF runs in a wide range of games across DX9, DX11, DX12 and Vulkan, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+> **Status:** preview (0.13). HSF runs in a wide range of games across DX9, DX11, DX12, Vulkan and OpenGL (experimental), from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
 
 ## New in 0.13
 
@@ -59,12 +59,13 @@ Thanks to nefh, ImDreamt and dashdogy, whose open-source work the unlocks and Xe
 ## What you get
 
 - **Frame generation in games without it.** HSF feeds DLSS-G, at 2x up to 6x, depending on your card.
-- **Every common API.** DirectX 9, 11 and 12 and Vulkan, old 32-bit games included, and PS3 and PS5 emulators.
+- **Every common API.** DirectX 9, 11 and 12, Vulkan and OpenGL (experimental), old 32-bit games included, and PS3 and PS5 emulators.
 - **HDR stays HDR.** HDR10 goes to DLSS-G as HDR10, and FP16 (scRGB) is turned into HDR10. No setting needed.
 - **The best motion it can find.** When a game runs DLSS, HSF uses the game's own motion vectors and depth. In DirectX 11 games that a [Luma](https://github.com/Filoppi/Luma-Framework) mod adds DLSS to, it reads what Luma hands to DLSS. Every other game gets optical flow from a ReShade effect, which HSF combines with the game's depth and cleans up.
 - **Its own menu.** A tab in ReShade for the multiplier, FPS cap, Reflex, motion source, HUD protection and three overlays.
 - **HSF Monitor.** A pop-out window for a second monitor, full screen if you like: the game's numbers, your PC's load and temperatures, and HSF's controls.
 - **A second engine, EXPERIMENTAL.** XeMFG runs Intel's XeSS frame generation inside DLSS-G, on every route. Intel's files come with the zip; see the [user guide](docs/user-guide.md).
+- **Reflex 2 Frame Warp, BETA.** In DirectX 12 games HSF turns each picture, generated ones included, to your newest mouse or controller input right before it is shown. Bring your own `nvngx_latewarp.dll`; see the [user guide](docs/user-guide.md).
 
 ## What you need
 
