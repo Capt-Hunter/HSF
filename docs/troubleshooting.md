@@ -44,6 +44,11 @@ Start with the menu's status box. It names the route and gives the reason under 
 | HDR game looks washed out or SDR with frame generation on | An old HSF build (before HDR10 support on the helper) | Update HSF: install every file from the new zip together. |
 | Helper does not start after an update ("of another version" in `HSF.log`) | The add-on and `hsf-dlssg-helper64.exe` come from different releases | Copy the whole zip again, `HSF_streamline` included. |
 | D3D12 game with its own Streamline crashes once, on its first launch with HSF (0.9.9 and newer) | A hook step crashed against another tool's hook. CRASH PROTECTION turns it off for this game by itself | Start the game again: it works. ADVANCED > CRASH PROTECTION shows what was turned off. |
+| REFLEX 2 stays amber: the DLL is not found | HSF does not ship NVIDIA's `nvngx_latewarp.dll` | Put your own copy in `HSF_streamline`, or in the folder the button's tooltip names. Then restart the game. |
+| REFLEX 2 stays amber right after HSF copied the DLL (games with their own Streamline) | NVIDIA reads its folders only when the game starts | Restart the game once. |
+| Very low FPS with REFLEX 2 on | ReLimiter is not supported with Reflex 2 yet | Turn REFLEX 2 off while you use ReLimiter. |
+| With REFLEX 2 on, the picture slides and its edges smear | How Frame Warp works: it moves the whole picture to your newest input | Expected. Turn REFLEX 2 off if you don't like it. |
+| With REFLEX 2 on, parts of the HUD move with the picture | HSF could not find all of the game's HUD | Known issue in some games. Turn on the game's own frame generation too, where it has one. |
 | Frame generation hitches with Windows display scaling above 100% | Known issue | Resize the game window once, or set display scaling to 100%. |
 | Steam overlay (Shift+Tab) does not show | Known issue while frame generation is on | Turn FRAME GEN off to use the overlay. |
 | A switch in CRASH PROTECTION reads OFF AFTER A CRASH | A launch ended (most likely a crash) while HSF tried that step | Leave it off, or switch it back ON and restart. If the game crashes again, HSF turns it off again. |

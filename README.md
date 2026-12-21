@@ -20,7 +20,7 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-
 
 ## New in 0.13
 
-- **Reflex 2 Frame Warp (BETA), DirectX 12 games.** Right before each picture is shown, real and generated, HSF turns it to your newest mouse or controller input. Off by default: turn on **REFLEX 2 BETA** in the HSF menu. HSF does not ship NVIDIA's `nvngx_latewarp.dll`: bring your own, put it in `HSF_streamline`, and restart the game once. ReLimiter is not supported with it yet. In some games parts of the HUD still move with the picture.
+- **Reflex 2 Frame Warp (BETA), DirectX 12 games.** Right before each picture is shown, real and generated, HSF turns it to your newest mouse or controller input. Off by default: turn on **REFLEX 2 BETA** in the HSF menu. HSF does not ship NVIDIA's `nvngx_latewarp.dll`: bring your own, put it in `HSF_streamline`, and restart the game once. ReLimiter is not supported with it yet. Warp moves the whole picture with your input, so the picture slides and its edges can smear: try it and leave it off if you don't like it. In some games parts of the HUD still move with the picture.
 - **OpenGL games (EXPERIMENTAL)**, through the helper route. Thanks to [RankFTW](https://github.com/RankFTW).
 - **ALL SWITCHES button** in ADVANCED shows every crash protection and switch, the ones your game doesn't use included.
 - **File details** on HSF's files, so Windows and ReShade show HSF's real name and version.

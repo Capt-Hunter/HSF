@@ -1,8 +1,8 @@
 # HSF documentation
 
-HSF (Hunter's Sloppy Frames) by Capt-Hunter is a ReShade add-on that brings NVIDIA DLSS Frame Generation (DLSS-G), up to 6x, to almost any game. It works with games that have no frame generation of their own: DirectX 9, 11 and 12 and Vulkan, 32-bit and 64-bit, SDR and HDR. It feeds DLSS-G with the motion that the game gives through its own DLSS (or through a Luma mod's DLSS). When the game has no such motion, HSF uses optical flow from a ReShade effect (iMMERSE LaunchPad or LumeniteFX) together with the game's depth.
+HSF (Hunter's Sloppy Frames) by Capt-Hunter is a ReShade add-on that brings NVIDIA DLSS Frame Generation (DLSS-G), up to 6x, to almost any game. It works with games that have no frame generation of their own: DirectX 9, 11 and 12, Vulkan and OpenGL (experimental), 32-bit and 64-bit, SDR and HDR. It feeds DLSS-G with the motion that the game gives through its own DLSS (or through a Luma mod's DLSS). When the game has no such motion, HSF uses optical flow from a ReShade effect (iMMERSE LaunchPad or LumeniteFX) together with the game's depth.
 
-Preview (0.12): HSF runs in a wide range of DX9, DX11, DX12 and Vulkan games, and in PS3 and PS5 emulators. HSF is in [RHI (ReShade HDR Installer)](https://github.com/RankFTW/RHI), which installs it for you.
+Preview (0.13): HSF runs in a wide range of DX9, DX11, DX12, Vulkan and OpenGL games, and in PS3 and PS5 emulators. HSF is in [RHI (ReShade HDR Installer)](https://github.com/RankFTW/RHI), which installs it for you. New in 0.13: Reflex 2 Frame Warp as a BETA in DirectX 12 games (bring your own `nvngx_latewarp.dll`, see the [user guide](user-guide.md)).
 
 ## Documents
 

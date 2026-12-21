@@ -65,6 +65,17 @@ HSF brings 3x to 6x to RTX 40 cards, and DLSS-G with up to 6x to RTX 30 and 20 c
 - **64-bit games**: next to the game's exe, as its own guide says. The helper finds it there by its product name, whatever the file is called.
 - **32-bit games**: in `HSF_streamline\mods`, never next to the 32-bit exe. The helper loads every DLL in that folder.
 
+### Reflex 2 (Frame Warp, BETA)
+
+HSF's REFLEX 2 needs NVIDIA's `nvngx_latewarp.dll`. HSF never ships it: the player brings it, or an installer that chooses to offer it fetches it itself.
+
+- **Which games**: DirectX 12 games with DLSS only. In every other game the button is crossed out and the file does nothing.
+- **Where it goes**: put it in `HSF_streamline\`. On the next launch HSF copies it to the folder NVIDIA reads it from, once, and never over a copy that is already there. That folder is the folder of the game's Streamline (`sl.interposer.dll`) when it also holds the game's DLSS files; otherwise the folder of the game's `nvngx_dlss.dll`; otherwise the folder of the game's exe. `HSF.log` names it: "nvngx_latewarp.dll copied from HSF_streamline to where NGX looks for it".
+- **One restart**: in games with their own Streamline, NVIDIA reads its folders only when the game starts, so the launch that makes the copy cannot use it yet. The REFLEX 2 button stays amber, and the next launch works. An installer that puts the file straight into that folder saves the player this restart.
+- **Off by default**: leave `Reflex2=0` in `HSF.ini`. The player turns on REFLEX 2 BETA in the HSF menu.
+- **ReLimiter**: not supported with Reflex 2 yet. With both on, FPS can drop very low, and HSF shows a warning under the button. An installer that also installs ReLimiter should say so.
+- **What players see**: warp moves the whole picture to the newest input, so the picture slides and its edges can smear. In some games parts of the HUD move too.
+
 ## 5. Updates
 
 - Replace every file from the zip at once. The add-on and `hsf-dlssg-helper64.exe` talk over a shared block with a version number, and a helper from another release refuses to run.
@@ -81,6 +92,7 @@ Delete these and nothing else:
 - the `HSF_profiles` folder (D3D11 games: the camera matrix HSF found, for the next run)
 - the `HSF_streamline` folder, with its logs and any `mods` folder in it
 - `reshade-shaders\Shaders\HSF.fx`
+- `nvngx_latewarp.dll`, only where HSF copied it for Reflex 2 (`HSF.log` names the folder) and only if the game did not ship its own
 - HSF's logs next to `HSF.ini`: `HSF.log`, `HSF.previous.log`
 
 HSF changes nothing else in the game folder. HSF Monitor keeps a few files of its own outside the game folder, shared by every game: see 8. It may have changed LaunchPad's settings in ReShade's preset (AUTO), and the LAUNCHPAD row's UNDO puts them back.
