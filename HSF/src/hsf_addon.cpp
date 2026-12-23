@@ -1379,8 +1379,10 @@ bool StopHelperWhileOff() {
 constexpr uint8_t kPendingOutputRuntime[16] = {0x0d, 0x65, 0x58, 0xe7, 0xcb, 0x12, 0x46, 0x68, 0x90, 0xc0, 0x45, 0xb9, 0x68, 0x4e, 0x67, 0x96};
 
 void OnBringRuntimeInit(effect_runtime* runtime) {
-  if (runtime->get_device()->get_api() == device_api::d3d12)
+  if (runtime->get_device()->get_api() == device_api::d3d12) {
+    hsf::slbring::CheckBridgeBuffers(reinterpret_cast<void*>(runtime->get_native()));
     runtime->set_private_data(kPendingOutputRuntime, reinterpret_cast<uintptr_t>(runtime));
+  }
 }
 
 void SyncOutputRuntime(command_queue*, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
