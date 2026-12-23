@@ -2,11 +2,13 @@
 #include "sl_bring.h"
 #include "hsf_log.h"
 #include "version.h"
+#include "xmx.h"
 
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <psapi.h>
+#include <intrin.h>
 
 #include <sl.h>
 #include <sl_consts.h>
@@ -87,6 +89,8 @@ std::atomic<ID3D12Device*> g_device{nullptr};
 ID3D12Device* g_device_set = nullptr;  // the one Streamline was told about
 SRWLOCK g_create_lock = SRWLOCK_INIT;
 IDXGIFactory2* g_sl_factory = nullptr;
+constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE = {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
+constexpr GUID SL_OBJECT = {0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
 
 // Two places to catch swap chain creation, when a wrapper such as ReShade's sits over DXGI. The order the game ends up with is ReShade, then Streamline, then DXGI. So ReShade presents once per
 // real frame and its effects run before Streamline takes the frame, which is what lets this frame's optical flow reach DLSS-G; with Streamline on top, ReShade would see generated frames as
@@ -639,9 +643,8 @@ IDXGIFactory2* FactoryForDevice(ID3D12CommandQueue* queue) {
     if (FAILED(hr)) g_sl_factory = nullptr;
     if (g_sl_factory != nullptr && g_start_options.manual_hooking) {
       // With manual hooking the factory may come back plain. Streamline's own objects answer this interface; anything else is upgraded.
-      static const GUID sl_object = {0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
       IUnknown* base = nullptr;
-      if (SUCCEEDED(g_sl_factory->QueryInterface(sl_object, reinterpret_cast<void**>(&base))) && base != nullptr) {
+      if (SUCCEEDED(g_sl_factory->QueryInterface(SL_OBJECT, reinterpret_cast<void**>(&base))) && base != nullptr) {
         base->Release();
         Line("Streamline's factory is already its own");
       } else {
@@ -709,13 +712,162 @@ void CheckPresentOwner() {
   Line("the swap chain's table %p (%s): %s", g_made_table, Owner(g_made_table).c_str(), now.c_str());
 }
 
-void AfterSwapChain(HRESULT hr, IUnknown* swap_chain, UINT game_flags) {
+// Control-RR enables its bridge once, at add-on load. It observes slUpgradeInterface and
+// only installs its factory callbacks if enabled. Check the live callback, not an INI
+// value that can change mid-session or outlive the add-on.
+namespace controlrr {
+constexpr int GET_PRIVATE_DATA = 5, GET_BUFFER = 9, RESIZE_BUFFERS = 13;
+using PrivateDataFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIObject*, REFGUID, UINT*, void*);
+PrivateDataFn original_data = nullptr;
+void** data_table = nullptr;
+std::atomic<IDXGIObject*> chain{nullptr};
+std::atomic<bool> unverified{false};
+MODULEINFO reshade{};
+
+HMODULE Module(const void* address) {
+  HMODULE module = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     static_cast<LPCWSTR>(address), &module);
+  return module;
+}
+
+bool HdrWindow(IDXGIFactory* factory, HWND window) {
+  const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+  if (!monitor) return false;
+  for (UINT i = 0;; ++i) {
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(factory->EnumAdapters(i, &adapter))) return false;
+    for (UINT j = 0;; ++j) {
+      ComPtr<IDXGIOutput> output;
+      if (FAILED(adapter->EnumOutputs(j, &output))) break;
+      ComPtr<IDXGIOutput6> output6;
+      DXGI_OUTPUT_DESC1 desc{};
+      if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor)
+        return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    }
+  }
+}
+
+HMODULE Offer(IDXGIFactory* native, IDXGIFactory2* factory, int slot, HWND window, DXGI_FORMAT format) {
+  if (format != DXGI_FORMAT_R16G16B16A16_FLOAT || !t_game_queue || !window) return nullptr;
+  const HMODULE rr = GetModuleHandleW(L"renodx-control-rr.addon64");
+  if (!rr || GetModuleHandleW(L"Control_DX12.exe") != GetModuleHandleW(nullptr)) return nullptr;
+  // Never give a second add-on a table already wrapped by HSF's FP16 GetBuffer.
+  if (g_swap_chains.load() != 0 && !chain.load() && !unverified.load()) return nullptr;
+  const HMODULE wrapper = Module(g_table);
+  if (!wrapper || !GetProcAddress(wrapper, "ReShadeRegisterAddon") || !HdrWindow(native, window)) {
+    Line("Control-RR: no matching HDR window and ReShade wrapper; keeping HSF conversion");
+    return nullptr;
+  }
+  void** const table = *reinterpret_cast<void***>(factory);
+  if (Module(table[slot]) != rr && !g_start_options.manual_hooking) {
+    // Streamline's default mode accepts an already-upgraded factory unchanged.
+    // This lets Control-RR see it, just as it sees a host's manual upgrade.
+    ComPtr<IUnknown> base;
+    if (SUCCEEDED(factory->QueryInterface(SL_OBJECT, reinterpret_cast<void**>(base.GetAddressOf()))) && base) {
+      void* proxy = factory;
+      if (g_sl_upgrade(&proxy) != sl::Result::eOk || proxy != factory) return nullptr;
+    }
+  }
+  if (Module(table[slot]) != rr) {
+    Line("Control-RR: HDR10 bridge off or not attached; keeping HSF conversion");
+    return nullptr;
+  }
+  if (!data_table && !GetModuleInformation(GetCurrentProcess(), wrapper, &reshade, sizeof(reshade))) return nullptr;
+  return rr;
+}
+
+// Control-RR gives ReShade a linear FP16 surface, but presents a PQ image to
+// Streamline. Private data written on that proxy reaches the physical chain too.
+// Keep the real tag intact and answer only ReShade's query on this one proxy.
+HRESULT STDMETHODCALLTYPE ReadData(IDXGIObject* object, REFGUID guid, UINT* size, void* data) {
+  if (object == chain.load() && IsEqualGUID(guid, SKID_SWAP_CHAIN_COLOR_SPACE) && size && !unverified.load()) {
+    const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    if (caller - reinterpret_cast<uintptr_t>(reshade.lpBaseOfDll) < reshade.SizeOfImage) {
+      const DXGI_COLOR_SPACE_TYPE linear = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+      const UINT capacity = data ? *size : 0;
+      *size = sizeof(linear);
+      if (!data) return S_OK;
+      if (capacity < sizeof(linear)) return DXGI_ERROR_MORE_DATA;
+      std::memcpy(data, &linear, sizeof(linear));
+      return S_OK;
+    }
+  }
+  return original_data(object, guid, size, data);
+}
+
+// Control-RR owns SetColorSpace1. Keep the underlying 10-bit output tagged as PQ
+// for add-ons that query it directly, including after a resize.
+void PublishOutput(IDXGISwapChain3* swap) {
+  // Control-RR appends these tags after slSetTagForFrame leaves HSF.
+  xmx::tagstates::SetExternalHud(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  constexpr auto pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  DXGI_COLOR_SPACE_TYPE current{};
+  UINT size = sizeof(current);
+  HRESULT hr = swap->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &size, &current);
+  if (SUCCEEDED(hr) && size != sizeof(current)) hr = E_UNEXPECTED;
+  if (hr == DXGI_ERROR_NOT_FOUND || (SUCCEEDED(hr) && current != pq))
+    hr = swap->SetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, sizeof(pq), &pq);
+  Line("Control-RR: HDR10 output metadata before ReShade init: 0x%08lx", hr);
+}
+
+bool MatchingBuffers(IDXGISwapChain3* swap) {
+  DXGI_SWAP_CHAIN_DESC1 desc{};
+  if (FAILED(swap->GetDesc1(&desc)) || desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM) return false;
+  // Only a live bridge gives non-Streamline callers an FP16 surrogate.
+  // Keep no reference across a resize.
+  ComPtr<ID3D12Resource> surface;
+  if (FAILED(swap->GetBuffer(0, IID_PPV_ARGS(&surface)))) return false;
+  const auto view = surface->GetDesc();
+  return view.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && view.Width == desc.Width && view.Height == desc.Height;
+}
+
+bool Verify(IUnknown* made, HMODULE rr) {
+  ComPtr<IDXGISwapChain3> swap;
+  if (FAILED(made->QueryInterface(IID_PPV_ARGS(&swap)))) return false;
+  void** const table = *reinterpret_cast<void***>(swap.Get());
+  for (int slot : {GET_BUFFER, SLOT_PRESENT, SLOT_PRESENT1, RESIZE_BUFFERS})
+    if (Module(table[slot]) != rr) return false;
+  if (!MatchingBuffers(swap.Get())) return false;
+  if (!data_table) {
+    original_data = reinterpret_cast<PrivateDataFn>(table[GET_PRIVATE_DATA]);
+    if (original_data && WriteSlot(table, GET_PRIVATE_DATA, reinterpret_cast<void*>(&ReadData))) data_table = table;
+  }
+  if (table[GET_PRIVATE_DATA] != reinterpret_cast<void*>(&ReadData)) {
+    // Publishing PQ without the separate ReShade view would label its linear input as PQ.
+    Line("Control-RR: could not expose the FP16 colour space to ReShade");
+    return false;
+  }
+  chain.store(swap.Get());
+  PublishOutput(swap.Get());
+  Line("Control-RR: HDR10 bridge active; game and ReShade FP16, Streamline RGB10A2, HSF conversion off");
+  return true;
+}
+
+void Stop() {
+  if (chain.exchange(nullptr)) xmx::tagstates::SetExternalHud();
+  unverified.store(false);
+  if (data_table && data_table[GET_PRIVATE_DATA] == reinterpret_cast<void*>(&ReadData))
+    WriteSlot(data_table, GET_PRIVATE_DATA, reinterpret_cast<void*>(original_data));
+  data_table = nullptr;
+}
+}  // namespace controlrr
+
+void AfterSwapChain(HRESULT hr, IUnknown* swap_chain, UINT game_flags, HMODULE rr) {
   Line("swap chain through Streamline: 0x%08lx, %p, game asked for flags 0x%x", hr, swap_chain, game_flags);
   if (SUCCEEDED(hr) && swap_chain != nullptr) {
     g_made_table = *reinterpret_cast<void***>(swap_chain);
     g_made_swap_chain = swap_chain;
     g_present_owner.clear();
     CheckPresentOwner();
+    if (controlrr::chain.exchange(nullptr)) xmx::tagstates::SetExternalHud();
+    controlrr::unverified.store(false);
+    if (rr && !controlrr::Verify(swap_chain, rr)) {
+      // The factory callback has already run. Taking over now risks two
+      // encoders writing to the same back buffer, particularly after a resize.
+      controlrr::unverified.store(true);
+      Line("Control-RR: bridge buffers could not be verified; FG paused, turn the bridge off and restart");
+    }
   }
   if (FAILED(hr)) {
     g_failed.fetch_add(1);
@@ -916,8 +1068,6 @@ void SetOptions(bool on, uint32_t frames, uint32_t width, uint32_t height, uint3
 // passes it on itself; this only says in the log whether the two agree, once each time that changes. The colour space on the swap chain under
 // Streamline is read from the private data RenoDX's ChangeColorSpace (src/utils/swapchain.hpp) writes next to SetColorSpace1, which Special K and
 // ReShade read too.
-constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE = {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
-
 void CheckColourSpace() {
   IUnknown* const native = g_native_swap_chain.load();
   const uint32_t want = g_game_space.load();
@@ -1018,7 +1168,10 @@ void CatchPresent(IUnknown* swap_chain) {
   if (swap_chain == nullptr) return;
   void** const table = *reinterpret_cast<void***>(swap_chain);
   g_game_swap_chain = swap_chain;
-  if (g_made_queue != nullptr) hsf::fp16swap::Start(swap_chain, g_made_swap_chain, g_made_queue, RealQueue(g_made_queue), &Line, g_made_table);
+  // Wrapping Control-RR's GetBuffer would hide the caller it uses to distinguish
+  // Streamline from the game. Its resize callback also owns the FP16 surfaces.
+  if (g_made_queue != nullptr && !controlrr::chain.load() && !controlrr::unverified.load())
+    hsf::fp16swap::Start(swap_chain, g_made_swap_chain, g_made_queue, RealQueue(g_made_queue), &Line, g_made_table);
   if (g_present_table == table) return;
   if (g_present_table != nullptr) {
     Line("a second kind of swap chain: its frames are not followed");
@@ -1208,7 +1361,8 @@ void LiftReframework() {
 
 // Makes the swap chain through Streamline's factory. `factory` is what reached this layer, which is what DXGI itself must get in the end.
 template <typename MakeThrough, typename MakeDirect>
-HRESULT ThroughStreamline(IUnknown* factory, IUnknown* queue, UINT game_flags, IUnknown** made, MakeThrough&& through, MakeDirect&& direct) {
+HRESULT ThroughStreamline(IDXGIFactory* factory, IUnknown* queue, UINT game_flags, IUnknown** made,
+                          int slot, HWND window, DXGI_FORMAT format, MakeThrough&& through, MakeDirect&& direct) {
   IUnknown* const game_queue = t_game_queue != nullptr ? t_game_queue : queue;
   ID3D12CommandQueue* d3d12_queue = nullptr;
   if (game_queue == nullptr || FAILED(game_queue->QueryInterface(IID_PPV_ARGS(&d3d12_queue)))) {
@@ -1224,10 +1378,11 @@ HRESULT ThroughStreamline(IUnknown* factory, IUnknown* queue, UINT game_flags, I
     t_native_factory = factory;
     g_made_queue = game_queue;
     LiftReframework();
-    hr = through(sl_factory, game_queue);
+    const HMODULE rr = controlrr::Offer(factory, sl_factory, slot, window, format);
+    hr = through(sl_factory, game_queue, rr != nullptr);
     t_inside = false;
     t_native_factory = nullptr;
-    AfterSwapChain(hr, made != nullptr ? *made : nullptr, game_flags);
+    AfterSwapChain(hr, made != nullptr ? *made : nullptr, game_flags, rr);
   }
   ReleaseSRWLockExclusive(&g_create_lock);
   return sl_factory != nullptr ? hr : direct();
@@ -1235,33 +1390,26 @@ HRESULT ThroughStreamline(IUnknown* factory, IUnknown* queue, UINT game_flags, I
 
 // The swap chain made through Streamline's factory: an FP16 one is made R10G10B10A2, which DLSS-G takes (fp16_swap.h). Streamline hands the game back
 // buffers of its own in that format, and HSF hands the game FP16 ones in their place.
-const DXGI_SWAP_CHAIN_DESC1* ForDlssg(const DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_DESC1& copy) {
-  if (desc == nullptr) return desc;
-  copy = *desc;
-  return hsf::fp16swap::Rewrite(copy.Format) ? &copy : desc;
-}
-
-DXGI_SWAP_CHAIN_DESC* ForDlssg(DXGI_SWAP_CHAIN_DESC* desc, DXGI_SWAP_CHAIN_DESC& copy) {
-  if (desc == nullptr) return desc;
-  copy = *desc;
-  return hsf::fp16swap::Rewrite(copy.BufferDesc.Format) ? &copy : desc;
-}
-
 HRESULT NativeForHwnd(IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** swap_chain, CreateForHwndFn real) {
   return ThroughStreamline(factory, queue, desc->Flags, reinterpret_cast<IUnknown**>(swap_chain),
-                           [&](IDXGIFactory2* sl_factory, IUnknown* game_queue) {
+                           SLOT_CREATE_FOR_HWND, hwnd, desc->Format,
+                           [&](IDXGIFactory2* sl_factory, IUnknown* game_queue, bool bridge) {
                              // The game's own flags. Adding the frame latency waitable for a game that never waits on it turns off the queue limit that holds it back (Red Dead Redemption 2).
-                             DXGI_SWAP_CHAIN_DESC1 copy{};
-                             return sl_factory->CreateSwapChainForHwnd(game_queue, hwnd, ForDlssg(desc, copy), fullscreen, output, swap_chain);
+                             DXGI_SWAP_CHAIN_DESC1 copy = *desc;
+                             const bool local = bridge || fp16swap::Rewrite(copy.Format);
+                             return sl_factory->CreateSwapChainForHwnd(game_queue, hwnd, local ? &copy : desc, fullscreen, output, swap_chain);
                            },
                            [&] { return real(factory, queue, hwnd, desc, fullscreen, output, swap_chain); });
 }
 
 HRESULT NativeCreate(IDXGIFactory* factory, IUnknown* queue, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap_chain, CreateSwapChainFn real) {
   return ThroughStreamline(factory, queue, desc->Flags, reinterpret_cast<IUnknown**>(swap_chain),
-                           [&](IDXGIFactory2* sl_factory, IUnknown* game_queue) {
-                             DXGI_SWAP_CHAIN_DESC copy{};
-                             return sl_factory->CreateSwapChain(game_queue, ForDlssg(desc, copy), swap_chain);
+                           SLOT_CREATE_SWAP_CHAIN, desc->OutputWindow, desc->BufferDesc.Format,
+                           [&](IDXGIFactory2* sl_factory, IUnknown* game_queue, bool bridge) {
+                             // Control-RR rewrites a legacy descriptor in place. Keep ReShade's original intact.
+                             DXGI_SWAP_CHAIN_DESC copy = *desc;
+                             const bool local = bridge || fp16swap::Rewrite(copy.BufferDesc.Format);
+                             return sl_factory->CreateSwapChain(game_queue, local ? &copy : desc, swap_chain);
                            },
                            [&] { return real(factory, queue, desc, swap_chain); });
 }
@@ -1668,6 +1816,16 @@ void Start(const wchar_t* log_path, const wchar_t* folder, const StartOptions& o
   }
 }
 
+void CheckBridgeBuffers(void* native) {
+  if (!native || native != controlrr::chain.load()) return;
+  auto* swap = static_cast<IDXGISwapChain3*>(native);
+  const bool mismatch = !controlrr::MatchingBuffers(swap);
+  if (mismatch) xmx::tagstates::SetExternalHud();
+  else controlrr::PublishOutput(swap);
+  if (controlrr::unverified.exchange(mismatch) != mismatch)
+    Line(mismatch ? "Control-RR: buffer mismatch after resize; FG paused" : "Control-RR: bridge buffers recovered");
+}
+
 void NoteDevice(void* device) {
   g_device = static_cast<ID3D12Device*>(device);
   Line("D3D12 device %p", device);
@@ -1759,11 +1917,17 @@ bool FeedFrame(const FrameFeed& in) {
   if ((in.motion == nullptr && !nvof_alone) || in.depth == nullptr || in.back_buffer == nullptr) return false;
   if (in.tag == nullptr && (g_sl_tag == nullptr || g_sl_constants == nullptr || g_sl_dlssg_options == nullptr || g_token == nullptr)) return false;
   const D3D12_RESOURCE_DESC back = in.back_buffer->GetDesc();
-  if (in.colour_space != UINT32_MAX) g_game_space = in.colour_space;
+  if (!in.tag && controlrr::unverified.load()) return false;
+  const bool delegated = !in.tag && controlrr::chain.load() != nullptr;
+  if (delegated) g_game_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  else if (in.colour_space != UINT32_MAX) g_game_space = in.colour_space;
   // DLSS-G takes SDR or HDR10 frames, not FP16 (NVIDIA's DLSS-G guide, section 11.0): it accepts the options and shows only the real frames. The helper converts
   // FP16 to HDR10 for its own swap chain, but here DLSS-G presents on the game's, so the game (or RenoDX's swap chain setting) has to output HDR10.
   // When HSF converts the game's FP16 frames itself (fp16_swap.h), DLSS-G sees R10G10B10A2 and this is no problem.
-  const bool fp16 = (back.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || back.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) && !hsf::fp16swap::Active();
+  // With Control-RR, our shader inputs are still FP16. Only the DLSS-G options
+  // describe the 10-bit image the bridge produces just before Streamline presents.
+  const DXGI_FORMAT output_format = delegated ? DXGI_FORMAT_R10G10B10A2_UNORM : back.Format;
+  const bool fp16 = (output_format == DXGI_FORMAT_R16G16B16A16_FLOAT || output_format == DXGI_FORMAT_R16G16B16A16_TYPELESS) && !hsf::fp16swap::Active();
   if (fp16 && !g_fp16.exchange(true)) Line("the swap chain is FP16 (scRGB): DLSS-G generates nothing from it; set the game or RenoDX to HDR10");
   if (!fp16) g_fp16 = false;
   D3D12_RESOURCE_DESC depth_desc = in.depth->GetDesc();
@@ -1966,7 +2130,7 @@ bool FeedFrame(const FrameFeed& in) {
   if (in.tag != nullptr) return true;
 
   SetConstants(in, composing || in.dilated, reset, f->width, f->height);
-  SetOptions(in.on, in.frames, f->width, f->height, f->input_width, f->input_height, ReadableFormat(back.Format), motion_desc.Format, partial, extent.width, extent.height);
+  SetOptions(in.on, in.frames, f->width, f->height, f->input_width, f->input_height, ReadableFormat(output_format), motion_desc.Format, partial, extent.width, extent.height);
   if (!g_marked_submit_end) {
     Mark(sl::PCLMarker::eRenderSubmitEnd);
     Mark(sl::PCLMarker::ePresentStart);
@@ -1981,6 +2145,7 @@ bool FeedFrame(const FrameFeed& in) {
 
 void Stop(bool process_exiting) {
   if (!process_exiting && g_table != nullptr) {
+    controlrr::Stop();
     WriteSlot(g_table, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(g_real_create));
     WriteSlot(g_table, SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(g_real_for_hwnd));
     g_table = nullptr;
