@@ -845,8 +845,11 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     state.lastCaptureMs = now;
     state.current ^= 1;
     auto& next = state.frames[state.current];
+    auto* hudless = Resource(params, "DLSSG.HUDLess");
+    const uint32_t hint = hudless ? tagstates::GetExternalHud().hudless_state : UINT32_MAX;
+    const auto hudless_state = hint == UINT32_MAX ? kInputState : static_cast<D3D12_RESOURCE_STATES>(hint);
     if (!Capture(device, list, next.backbuffer, backbuffer, kBackbufferState) || !Capture(device, list, next.depth, depth, kInputState) ||
-        !Capture(device, list, next.motion, motion, kInputState) || !Capture(device, list, next.hudless, Resource(params, "DLSSG.HUDLess"), kInputState)) {
+        !Capture(device, list, next.motion, motion, kInputState) || !Capture(device, list, next.hudless, hudless, hudless_state)) {
       Fail("input copies");
       state.failed = true;
       return false;

@@ -93,6 +93,27 @@ inline uint32_t StateOf(const void* resource, uint32_t fallback) {
   ReleaseSRWLockShared(&g_lock);
   return state;
 }
+
+// A bridge may attach HUD resources after HSF has submitted its own tags. Only
+// a verified producer can supply their states. Retain no D3D objects here.
+struct ExternalHud {
+  uint64_t generation = 0;
+  uint32_t hudless_state = UINT32_MAX, ui_state = UINT32_MAX;
+};
+inline ExternalHud g_external_hud{};
+inline void SetExternalHud(uint32_t hudless = UINT32_MAX, uint32_t ui = UINT32_MAX) {
+  AcquireSRWLockExclusive(&g_lock);
+  ++g_external_hud.generation;
+  g_external_hud.hudless_state = hudless;
+  g_external_hud.ui_state = ui;
+  ReleaseSRWLockExclusive(&g_lock);
+}
+inline ExternalHud GetExternalHud() {
+  AcquireSRWLockShared(&g_lock);
+  const auto result = g_external_hud;
+  ReleaseSRWLockShared(&g_lock);
+  return result;
+}
 }  // namespace tagstates
 
 }  // namespace hsf::xmx
