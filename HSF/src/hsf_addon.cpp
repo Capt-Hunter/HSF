@@ -5449,7 +5449,10 @@ void ReleaseDx9ForReset() {
 void OnDestroySwapchain(swapchain* swap) {
   if (swap->get_device()->get_api() == device_api::d3d9) ReleaseDx9ForReset();
 #ifdef HSF_SL_GAME
-  if (swap->get_device()->get_api() == device_api::d3d12) hsf::reflex2::OnDestroySwapchain(swap);
+  if (swap->get_device()->get_api() == device_api::d3d12) {
+    hsf::reflex2::OnDestroySwapchain(swap);
+    hsf::slbring::OnDestroySwapchain(reinterpret_cast<void*>(static_cast<uintptr_t>(swap->get_native())));
+  }
 #endif
 }
 

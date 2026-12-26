@@ -103,10 +103,18 @@ struct OldCopies {
   uint64_t serial;
 };
 std::vector<OldCopies> g_old;  // still used by frames on the GPU when replaced
+std::atomic<int> g_in_flight{0};
 call::Created g_created;  // from the last CreateFeature for DLSS
 call::MainCall g_main;
 uint32_t g_refused_format = 0;
+uint32_t g_refused_format11 = 0;
 bool g_convert_all = false;  // ConvertAllDepth
+
+struct InFlightGuard {
+  std::atomic<int>& counter;
+  explicit InFlightGuard(std::atomic<int>& c) : counter(c) { counter.fetch_add(1, std::memory_order_acq_rel); }
+  ~InFlightGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+};
 
 struct Lock {
   Lock() { AcquireSRWLockExclusive(&g_lock); }
@@ -263,6 +271,7 @@ bool IsUpscaler(const void* handle, const Parameter* parameters) {
 }
 
 int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Parameter* parameters, void** handle) {
+  InFlightGuard in_flight(g_in_flight);
   if (t_own_calls > 0) {
     std::lock_guard<std::recursive_mutex> alone(g_call_mutex);
     const int result = g_real_create(list, feature, parameters, handle);
@@ -316,9 +325,11 @@ int Evaluate(EvaluateFn real, ID3D12GraphicsCommandList* list, const void* handl
   return result;
 }
 int __cdecl HookEvaluate(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
+  InFlightGuard in_flight(g_in_flight);
   return Evaluate(g_real_evaluate, list, handle, parameters, callback);
 }
 int __cdecl HookEvaluateC(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* parameters, void* callback) {
+  InFlightGuard in_flight(g_in_flight);
   return Evaluate(g_real_evaluate_c, list, handle, parameters, callback);
 }
 
@@ -371,7 +382,7 @@ bool Record(ID3D12GraphicsCommandList* list, const Parameter* parameters, Frame&
     if (g_copies.motion != nullptr) g_old.push_back({std::move(g_copies), g_serial});
     g_copies = std::move(made);
   }
-  while (!g_old.empty() && g_serial - g_old.front().serial > 16) g_old.erase(g_old.begin());
+  while (!g_old.empty() && g_serial >= g_old.front().serial && g_serial - g_old.front().serial > 64) g_old.erase(g_old.begin());
 
   CopyOn(list, motion, g_copies.motion.Get());
   // The game's depth is in NGX's state, which a compute shader reads. The pass sets HSF's descriptor heap and compute state on the game's list; that is
@@ -512,6 +523,8 @@ struct Copies11 {
   D3D11_TEXTURE2D_DESC motion_desc{}, depth_desc{};
 };
 Copies11 g_copies11;
+std::vector<Copies11> g_old11;  // keeps recently replaced D3D11 copies alive while callers or the GPU may read them
+std::atomic<int> g_in_flight11{0};
 Frame11 g_frame11;
 bool g_have_frame11 = false;
 
@@ -555,13 +568,13 @@ bool DepthFormats(DXGI_FORMAT format, DXGI_FORMAT& copy, DXGI_FORMAT& view) {
   }
 }
 
-ID3D11Texture2D* Texture11(const Parameter* parameters, const char* name, D3D11_TEXTURE2D_DESC& desc) {
+ComPtr<ID3D11Texture2D> Texture11(const Parameter* parameters, const char* name, D3D11_TEXTURE2D_DESC& desc) {
   ID3D11Resource* resource = nullptr;
   if (parameters->Get(name, &resource) != NGX_SUCCESS || resource == nullptr) return nullptr;
   ComPtr<ID3D11Texture2D> texture;
   if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) return nullptr;
   texture->GetDesc(&desc);
-  return texture.Get();  // NGX's parameters keep it alive for the call
+  return texture;
 }
 
 bool MakeCopies11(ID3D11DeviceContext* context, const D3D11_TEXTURE2D_DESC& motion, const D3D11_TEXTURE2D_DESC& depth) {
@@ -596,6 +609,8 @@ bool MakeCopies11(ID3D11DeviceContext* context, const D3D11_TEXTURE2D_DESC& moti
   }
   made.motion_desc = motion;
   made.depth_desc = depth;
+  if (g_copies11.motion != nullptr) g_old11.push_back(std::move(g_copies11));
+  while (g_old11.size() > 8) g_old11.erase(g_old11.begin());
   g_copies11 = std::move(made);
   return true;
 }
@@ -614,9 +629,9 @@ bool Copy11(ID3D11DeviceContext* context, const Parameter* parameters, Call11& c
   c.call = InterlockedIncrement(&g_calls11);
   if (parameters == nullptr || context == nullptr) return false;
   D3D11_TEXTURE2D_DESC motion_desc{}, depth_desc{}, color_desc{};
-  ID3D11Texture2D* const motion = Texture11(parameters, "MotionVectors", motion_desc);
-  ID3D11Texture2D* const depth = Texture11(parameters, "Depth", depth_desc);
-  Texture11(parameters, "Color", color_desc);
+  ComPtr<ID3D11Texture2D> motion = Texture11(parameters, "MotionVectors", motion_desc);
+  ComPtr<ID3D11Texture2D> depth = Texture11(parameters, "Depth", depth_desc);
+  (void)Texture11(parameters, "Color", color_desc);
   snprintf(c.shape, sizeof(c.shape), "vectors %ux%u fmt %u, depth %ux%u fmt %u, color %ux%u fmt %u", motion_desc.Width, motion_desc.Height,
            static_cast<unsigned>(motion_desc.Format), depth_desc.Width, depth_desc.Height, static_cast<unsigned>(depth_desc.Format), color_desc.Width,
            color_desc.Height, static_cast<unsigned>(color_desc.Format));
@@ -626,14 +641,14 @@ bool Copy11(ID3D11DeviceContext* context, const Parameter* parameters, Call11& c
   if (!g_main11.Take(c.read.Area(), static_cast<uint64_t>(c.call))) return false;
   if (g_copies11.motion == nullptr || !SameTexture(g_copies11.motion_desc, motion_desc) || !SameTexture(g_copies11.depth_desc, depth_desc)) {
     if (!MakeCopies11(context, motion_desc, depth_desc)) {
-      if (g_refused_format != static_cast<uint32_t>(depth_desc.Format)) Line11("D3D11 DLSS: depth format %u is not read, so this game stays on flow", static_cast<unsigned>(depth_desc.Format));
-      g_refused_format = static_cast<uint32_t>(depth_desc.Format);
+      if (g_refused_format11 != static_cast<uint32_t>(depth_desc.Format)) Line11("D3D11 DLSS: depth format %u is not read, so this game stays on flow", static_cast<unsigned>(depth_desc.Format));
+      g_refused_format11 = static_cast<uint32_t>(depth_desc.Format);
       return false;
     }
     Line11("D3D11 DLSS: copying vectors %ux%u and depth %ux%u before each call goes on", motion_desc.Width, motion_desc.Height, depth_desc.Width, depth_desc.Height);
   }
-  context->CopyResource(g_copies11.motion.Get(), motion);
-  context->CopyResource(g_copies11.depth.Get(), depth);
+  context->CopyResource(g_copies11.motion.Get(), motion.Get());
+  context->CopyResource(g_copies11.depth.Get(), depth.Get());
   Frame11 f;
   f.motion = g_copies11.motion_srv.Get();
   f.depth = g_copies11.depth_srv.Get();
@@ -653,20 +668,27 @@ bool Copy11(ID3D11DeviceContext* context, const Parameter* parameters, Call11& c
 
 // After the call: logs the first calls, every change of the textures handed over and every 1000th call, and hands the copy over if the call worked.
 void After11(const Call11& c, int result, bool taken, Frame11& f) {
-  if (c.shape[0] != 0 && (strcmp(c.shape, g_last_shape11) != 0 || c.call <= 3 || c.call % 1000 == 0)) {
-    strncpy_s(g_last_shape11, c.shape, _TRUNCATE);
+  bool log_shape = false;
+  {
+    Lock lock;
+    if (c.shape[0] != 0 && (strcmp(c.shape, g_last_shape11) != 0 || c.call <= 3 || c.call % 1000 == 0)) {
+      strncpy_s(g_last_shape11, c.shape, _TRUNCATE);
+      log_shape = true;
+    }
+    if (taken && result == NGX_SUCCESS) {
+      f.serial = g_frame11.serial + 1;
+      g_frame11 = f;
+      g_have_frame11 = true;
+    }
+  }
+  if (log_shape)
     Line11("D3D11 DLSS: call %ld on thread %lu, result %d: %s; in use %ux%u at %u,%u, MV scale %.3f %.3f, jitter %.3f %.3f, flags %d, reset %d", c.call,
            GetCurrentThreadId(), result, c.shape, c.read.width, c.read.height, c.read.x, c.read.y, c.read.to_pixels[0], c.read.to_pixels[1], c.read.jitter[0],
            c.read.jitter[1], c.read.flags, c.read.reset ? 1 : 0);
-  }
-  if (!taken || result != NGX_SUCCESS) return;
-  Lock lock;
-  f.serial = g_frame11.serial + 1;
-  g_frame11 = f;
-  g_have_frame11 = true;
 }
 
 int __cdecl HookCreate11(ID3D11DeviceContext* context, int feature, const Parameter* parameters, void** handle) {
+  InFlightGuard in_flight(g_in_flight11);
   const int result = g_real_create11(context, feature, parameters, handle);
   if (result == NGX_SUCCESS) NoteMade(feature, MADE_D3D11, _ReturnAddress());
   if (parameters != nullptr) {
@@ -682,6 +704,7 @@ int __cdecl HookCreate11(ID3D11DeviceContext* context, int feature, const Parame
   return result;
 }
 int __cdecl HookEvaluate11(ID3D11DeviceContext* context, const void* handle, const Parameter* parameters, void* callback) {
+  InFlightGuard in_flight(g_in_flight11);
   Call11 c;
   Frame11 f;
   const bool taken = Copy11(context, parameters, c, f);
@@ -690,6 +713,7 @@ int __cdecl HookEvaluate11(ID3D11DeviceContext* context, const void* handle, con
   return result;
 }
 int __cdecl HookEvaluate11C(ID3D11DeviceContext* context, const void* handle, const Parameter* parameters, void* callback) {
+  InFlightGuard in_flight(g_in_flight11);
   Call11 c;
   Frame11 f;
   const bool taken = Copy11(context, parameters, c, f);
@@ -733,15 +757,19 @@ bool Latest11(Frame11* out) {
 void Stop11(bool process_exiting) {
   if (process_exiting || !g_tried11) return;
   g_hooks11.RemoveAll(nullptr);
+  for (int i = 0; i < 200 && g_in_flight11.load(std::memory_order_acquire) > 0; ++i) Sleep(1);
   Lock lock;
   g_have_frame11 = false;
   g_frame11 = {};
   g_copies11 = {};
+  g_old11.clear();
+  g_last_shape11[0] = '\0';
 }
 
 void Stop(bool process_exiting) {
   if (process_exiting) return;
   g_hooks.RemoveAll(nullptr);
+  for (int i = 0; i < 200 && g_in_flight.load(std::memory_order_acquire) > 0; ++i) Sleep(1);
   Lock lock;
   g_have_frame = false;
   g_frame = {};
