@@ -289,45 +289,78 @@ struct Copies {
 // waited for. A failure to make it only leaves the time out of the log.
 class GpuTimer {
  public:
-  void Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list) {
-    if (device != device_ || list->GetType() != type_) Make(device, list->GetType());
-    if (times_ == nullptr) return;
-    if (used_ >= kSlots) {
-      const uint64_t begin = times_[slot_ * 2], end = times_[slot_ * 2 + 1];
+  void Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, uint64_t pair) {
+    const D3D12_COMMAND_LIST_TYPE type = list->GetType();
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
+    retired_.Collect(pair);
+    Channel& ch = channels_[type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : 0];
+    if (device != ch.device) Make(ch, device, type, pair);
+    if (ch.times == nullptr) return;
+    if (ch.used >= kSlots) {
+      const uint64_t begin = ch.times[ch.slot * 2], end = ch.times[ch.slot * 2 + 1];
       if (end > begin) {
-        const uint64_t ns = static_cast<uint64_t>(static_cast<double>(end - begin) * 1e9 / static_cast<double>(frequency_));
+        const uint64_t ns = static_cast<uint64_t>(static_cast<double>(end - begin) * 1e9 / static_cast<double>(ch.frequency));
         g_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
         g_gpu_count.fetch_add(1, std::memory_order_relaxed);
-        tensor::NoteTime(tags_[slot_], ns);
+        tensor::NoteTime(ch.tags[ch.slot], ns);
       }
     }
-    list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2);
+    list->EndQuery(ch.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ch.slot * 2);
   }
   void End(ID3D12GraphicsCommandList* list, uint32_t tag) {
-    if (times_ == nullptr) return;
-    tags_[slot_] = tag;
-    list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2 + 1);
-    list->ResolveQueryData(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2, 2, readback_.Get(), slot_ * 16);
-    slot_ = (slot_ + 1) % kSlots;
-    ++used_;
+    const D3D12_COMMAND_LIST_TYPE type = list->GetType();
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
+    Channel& ch = channels_[type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : 0];
+    if (ch.times == nullptr) return;
+    ch.tags[ch.slot] = tag;
+    list->EndQuery(ch.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ch.slot * 2 + 1);
+    list->ResolveQueryData(ch.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ch.slot * 2, 2, ch.readback.Get(), ch.slot * 16);
+    ch.slot = (ch.slot + 1) % kSlots;
+    ++ch.used;
   }
 
  private:
   static constexpr uint32_t kSlots = 64;
-  void Make(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type) {
-    // The old ones may still be in use by the GPU: kept, not freed. A game changes its device a few times at most.
-    if (queries_ != nullptr) queries_.Detach();
-    if (readback_ != nullptr) readback_.Detach();
-    device_ = device;
-    type_ = type;
-    times_ = nullptr;
-    slot_ = 0;
-    used_ = 0;
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
+  struct RetiredTimer {
+    ComPtr<ID3D12QueryHeap> queries;
+    ComPtr<ID3D12Resource> readback;
+    bool mapped = false;
+    RetiredTimer() = default;
+    RetiredTimer(ComPtr<ID3D12QueryHeap> q, ComPtr<ID3D12Resource> r, bool m) : queries(std::move(q)), readback(std::move(r)), mapped(m) {}
+    RetiredTimer(RetiredTimer&& o) noexcept : queries(std::move(o.queries)), readback(std::move(o.readback)), mapped(std::exchange(o.mapped, false)) {}
+    RetiredTimer& operator=(RetiredTimer&& o) noexcept {
+      if (this != &o) {
+        if (readback && mapped) readback->Unmap(0, nullptr);
+        queries = std::move(o.queries);
+        readback = std::move(o.readback);
+        mapped = std::exchange(o.mapped, false);
+      }
+      return *this;
+    }
+    ~RetiredTimer() {
+      if (readback && mapped) readback->Unmap(0, nullptr);
+    }
+  };
+  struct Channel {
+    ID3D12Device* device = nullptr;
+    ComPtr<ID3D12QueryHeap> queries;
+    ComPtr<ID3D12Resource> readback;
+    const volatile uint64_t* times = nullptr;  // two per slot, mapped until retired
+    uint64_t frequency = 0, used = 0;
+    uint32_t slot = 0;
+    uint32_t tags[kSlots]{};  // tensor::ExecuteScope::TimeTag of the frame in each slot
+  };
+  void Make(Channel& ch, ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, uint64_t pair) {
+    if (ch.queries || ch.readback) retired_.Push(RetiredTimer(std::move(ch.queries), std::move(ch.readback), ch.times != nullptr), pair);
+    ch.device = device;
+    ch.times = nullptr;
+    ch.frequency = 0;
+    ch.slot = 0;
+    ch.used = 0;
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
     queue_desc.Type = type;
     ComPtr<ID3D12CommandQueue> queue;
-    if (FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) || FAILED(queue->GetTimestampFrequency(&frequency_)) || frequency_ == 0) return;
+    if (FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) || FAILED(queue->GetTimestampFrequency(&ch.frequency)) || ch.frequency == 0) return;
     const D3D12_QUERY_HEAP_DESC heap{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kSlots * 2, 0};
     const D3D12_HEAP_PROPERTIES properties{D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC buffer{};
@@ -337,23 +370,21 @@ class GpuTimer {
     buffer.SampleDesc.Count = 1;
     buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     void* mapped = nullptr;
-    if (FAILED(device->CreateQueryHeap(&heap, IID_PPV_ARGS(&queries_))) ||
-        FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback_))) ||
-        FAILED(readback_->Map(0, nullptr, &mapped)))
+    if (FAILED(device->CreateQueryHeap(&heap, IID_PPV_ARGS(&ch.queries))) ||
+        FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&ch.readback))) ||
+        FAILED(ch.readback->Map(0, nullptr, &mapped))) {
+      ch.queries.Reset();
+      ch.readback.Reset();
       return;
-    times_ = static_cast<const volatile uint64_t*>(mapped);
+    }
+    ch.times = static_cast<const volatile uint64_t*>(mapped);
   }
-  ID3D12Device* device_ = nullptr;
-  D3D12_COMMAND_LIST_TYPE type_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
-  ComPtr<ID3D12QueryHeap> queries_;
-  ComPtr<ID3D12Resource> readback_;
-  const volatile uint64_t* times_ = nullptr;  // two per slot, mapped for good
-  uint64_t frequency_ = 0, used_ = 0;
-  uint32_t slot_ = 0;
-  uint32_t tags_[kSlots]{};  // tensor::ExecuteScope::TimeTag of the frame in each slot
+  Channel channels_[2];
+  policy::RetireQueue<RetiredTimer> retired_;
 };
 
 struct State {
+  std::mutex mutex;
   ComPtr<ID3D12Device> device;
   void* context{};  // the C functions' handle: { 'DX12', XefgContext* }
   HMODULE fg{};
@@ -379,6 +410,7 @@ struct State {
   // Contexts set aside when the shape changed, taken back when it changes back. PBZ flips its motion source between the game's DLSS data
   // and HSF's flow, the depth convention (an Init flag) flips with it, and a new Init on every flip stalled the game.
   struct Parked {
+    ComPtr<ID3D12Device> device;  // pin the device so a recycled address cannot match a parked context
     policy::ContextShape shape;
     void* context;
     uint32_t maxFrames;
@@ -706,8 +738,7 @@ void MatchDepthAndMotion(const Parameter* params, FrameData& data) {
 constexpr uint32_t kFlagDepthInverted = 1u << 0;
 constexpr uint32_t kFlagMotionJittered = 1u << 4;
 
-bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D12_RESOURCE_DESC& output) {
-  auto& state = Get();
+bool PrepareLocked(State& state, ID3D12GraphicsCommandList* list, const Parameter* params, const D3D12_RESOURCE_DESC& output) {
   uint32_t flags = 0;
   if (Value<int>(params, "DLSSG.DepthInverted", 0) != 0) flags |= kFlagDepthInverted;
   if (Value<int>(params, "DLSSG.MvecJittered", 0) != 0) flags |= kFlagMotionJittered;
@@ -732,7 +763,7 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
     }
     for (auto& texture : state.outputs) retire(texture);
     // Its commands may be in flight, so it stays alive; kept for a return to this shape.
-    state.parked.push_back({policy::ContextShape{state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags},
+    state.parked.push_back({state.device, policy::ContextShape{state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags},
                             state.context, state.maxFrames});
     state.context = nullptr;
     state.lastGenerated = false;
@@ -758,7 +789,6 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
     return false;
   }
   state.device = device;
-  ++state.contexts;
   if (!LoadContext(state.device.Get())) {
     state.failed = true;
     return false;
@@ -776,6 +806,16 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
   FollowAdapter(state.device.Get());
   uint64_t used_before = 0, used_after = 0, budget = 0;
   const bool measured = VideoMemory(used_before, budget);
+  if (measured && budget > 0 && used_before >= budget - budget / 10) {
+    char text[128];
+    std::snprintf(text, sizeof(text), "not enough free video memory to initialize XeFG (%.1f of %.1f GB in use)",
+                  static_cast<double>(used_before) / 1073741824.0, static_cast<double>(budget) / 1073741824.0);
+    Fail(text);
+    state.context = nullptr;
+    state.refused = true;
+    state.refusedShape = wanted;
+    return false;
+  }
   {
     tensor::InitScope programs(state.device.Get());
     result = Guarded(reinterpret_cast<unsigned char*>(state.fg) + kInitRva, state.context, &init, nullptr);
@@ -794,6 +834,7 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
     state.refusedShape = wanted;
     return false;
   }
+  ++state.contexts;
   if (state.refused) {
     state.refused = false;
     ClearFailure();
@@ -809,6 +850,7 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
 // True when this call produced what NGX expects.
 bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   auto& state = Get();
+  std::lock_guard guard(state.mutex);
   if (state.failed) return false;
   auto* backbuffer = Resource(params, "DLSSG.Backbuffer");
   auto* interpolated = Resource(params, "DLSSG.OutputInterpolated");
@@ -821,8 +863,8 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   }
   const auto requested = (std::max)(Value<unsigned int>(params, "DLSSG.MultiFrameCount", 1), 1u);
   const auto requestedIndex = std::clamp(Value<unsigned int>(params, "DLSSG.MultiFrameIndex", 1), 1u, requested);
-  // Prepare sets `failed` itself when retrying cannot help.
-  if (!Prepare(list, params, interpolated->GetDesc())) return false;
+  // PrepareLocked sets `failed` itself when retrying cannot help.
+  if (!PrepareLocked(state, list, params, interpolated->GetDesc())) return false;
   const auto plan = policy::PlanFrames(requested, requestedIndex, state.maxFrames);
   const auto frameCount = plan.count, frameIndex = plan.index;
   if (plan.limited && g_frames_limit.exchange(state.maxFrames) == 0)
@@ -900,7 +942,7 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     execute.uiComposition = 0;  // the back buffer alone; HSF's HUD handling is plan step 6
     execute.firstFrame = frameIndex - 1;
     execute.frameCount = 1;
-    state.timer.Begin(device, list);
+    state.timer.Begin(device, list, state.pairs);
     int result = 0;
     uint32_t tag = 0;
     {
@@ -1026,29 +1068,30 @@ struct BehindHotPatch {
   uint8_t first[2] = {};
   void* entry = nullptr;
   void** real = nullptr;
+  void* stubs = nullptr;
 };
 // count bytes of a PE file at an RVA, through its section table.
 bool ReadFileBytesAtRva(const wchar_t* path, uint32_t rva, uint8_t* out, uint32_t count) {
   const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
   if (file == INVALID_HANDLE_VALUE) return false;
-  const auto read_at = [file](uint32_t offset, void* to, uint32_t size) {
+  const auto read_at = [file](uint64_t offset, void* to, uint32_t size) {
     LARGE_INTEGER at;
-    at.QuadPart = offset;
+    at.QuadPart = static_cast<LONGLONG>(offset);
     DWORD got = 0;
     return SetFilePointerEx(file, at, nullptr, FILE_BEGIN) && ReadFile(file, to, size, &got, nullptr) && got == size;
   };
   bool ok = false;
   IMAGE_DOS_HEADER dos{};
   IMAGE_NT_HEADERS64 nt{};
-  if (read_at(0, &dos, sizeof(dos)) && dos.e_magic == IMAGE_DOS_SIGNATURE && read_at(static_cast<uint32_t>(dos.e_lfanew), &nt, sizeof(nt)) &&
-      nt.Signature == IMAGE_NT_SIGNATURE) {
-    const uint32_t sections = static_cast<uint32_t>(dos.e_lfanew) + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+  if (read_at(0, &dos, sizeof(dos)) && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew >= static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) &&
+      dos.e_lfanew < 0x10000000 && read_at(static_cast<uint64_t>(dos.e_lfanew), &nt, sizeof(nt)) && nt.Signature == IMAGE_NT_SIGNATURE &&
+      nt.FileHeader.SizeOfOptionalHeader >= offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory)) {
+    const uint64_t sections = static_cast<uint64_t>(dos.e_lfanew) + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
     for (WORD i = 0; i < nt.FileHeader.NumberOfSections && !ok; ++i) {
       IMAGE_SECTION_HEADER section{};
-      if (!read_at(sections + i * static_cast<uint32_t>(sizeof(section)), &section, sizeof(section))) break;
-      const uint32_t size = std::max<uint32_t>(section.Misc.VirtualSize, section.SizeOfRawData);
-      if (rva >= section.VirtualAddress && rva + count <= section.VirtualAddress + size)
-        ok = read_at(section.PointerToRawData + (rva - section.VirtualAddress), out, count);
+      if (!read_at(sections + static_cast<uint64_t>(i) * sizeof(section), &section, sizeof(section))) break;
+      if (rva >= section.VirtualAddress && static_cast<uint64_t>(rva - section.VirtualAddress) + count <= section.SizeOfRawData)
+        ok = read_at(static_cast<uint64_t>(section.PointerToRawData) + (rva - section.VirtualAddress), out, count);
     }
   }
   CloseHandle(file);
@@ -1057,11 +1100,17 @@ bool ReadFileBytesAtRva(const wchar_t* path, uint32_t rva, uint8_t* out, uint32_
 
 BehindHotPatch BehindHotPatchFor(HMODULE module, uint8_t* entry, int slot) {
   BehindHotPatch out;
+  auto* const mod_base = reinterpret_cast<uint8_t*>(module);
+  if (entry < mod_base + 5) return out;
+  MEMORY_BASIC_INFORMATION mbi{};
+  if (VirtualQuery(entry - 5, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+      reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize < reinterpret_cast<uintptr_t>(entry) + 2)
+    return out;
   if (entry[0] != 0xEB || entry[1] != 0xF9 || entry[-5] != 0xE9) return out;
   wchar_t path[MAX_PATH];
   if (GetModuleFileNameW(module, path, MAX_PATH) == 0) return out;
   // Straight from the file: LoadLibraryEx as a data file hands back the module already loaded, jump and all.
-  const uint32_t rva = static_cast<uint32_t>(entry - reinterpret_cast<uint8_t*>(module));
+  const uint32_t rva = static_cast<uint32_t>(entry - mod_base);
   if (!ReadFileBytesAtRva(path, rva, out.first, 2)) {
     Line("another tool's hot-patch hook is on the entry, but its first instruction could not be read from the file: XeMFG hooks in front of it");
     return out;
@@ -1078,9 +1127,8 @@ BehindHotPatch BehindHotPatchFor(HMODULE module, uint8_t* entry, int slot) {
          out.first[0], out.first[1]);
     return out;
   }
-  // Two stubs of 32 bytes, kept for the process: [undo][jmp [rip+0]][the hook's address] and [the instruction][jmp [rip+0]][the trampoline's address].
-  // The hook patcher writes the trampoline's address straight into the second stub (`real`) before it patches the function.
-  uint8_t* const stubs = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+  // Two stubs of 32 bytes, kept writable until g_hooks.Add fills `real`, then switched to PAGE_EXECUTE_READ in Attach.
+  uint8_t* const stubs = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   if (stubs == nullptr) return out;
   static const uint8_t JUMP[6] = {0xFF, 0x25, 0, 0, 0, 0};
   uint8_t* p = stubs;
@@ -1094,9 +1142,9 @@ BehindHotPatch BehindHotPatchFor(HMODULE module, uint8_t* entry, int slot) {
   std::memset(p + 8, 0, 8);
   // The slot's own `real` is where OnEvaluate looks for the way into DLSS-G: it becomes the second stub.
   *SlotReal(slot) = p;
-  FlushInstructionCache(GetCurrentProcess(), stubs, 64);
   out.entry = stubs;
   out.real = reinterpret_cast<void**>(p + 8);
+  out.stubs = stubs;
   out.ok = true;
   return out;
 }
@@ -1129,7 +1177,8 @@ void Attach(HMODULE module) {
   void* target = entry;
   void* hook_function = SlotHook(slot);
   void** real = SlotReal(slot);
-  if (const BehindHotPatch behind = BehindHotPatchFor(module, static_cast<uint8_t*>(entry), slot); behind.ok) {
+  const BehindHotPatch behind = BehindHotPatchFor(module, static_cast<uint8_t*>(entry), slot);
+  if (behind.ok) {
     target = static_cast<uint8_t*>(entry) + 2;
     hook_function = behind.entry;
     real = behind.real;
@@ -1137,6 +1186,16 @@ void Attach(HMODULE module) {
          where.c_str(), behind.first[0], behind.first[1]);
   }
   const bool hooked = g_hooks.Add("NVSDK_NGX_D3D12_EvaluateFeature", target, hook_function, real, &HookLog);
+  if (behind.ok) {
+    if (hooked) {
+      DWORD old = 0;
+      VirtualProtect(behind.stubs, 64, PAGE_EXECUTE_READ, &old);
+      FlushInstructionCache(GetCurrentProcess(), behind.stubs, 64);
+    } else {
+      *SlotReal(slot) = nullptr;
+      VirtualFree(behind.stubs, 0, MEM_RELEASE);
+    }
+  }
   (hooked ? g_hooks_installed : g_hooks_failed).fetch_add(1);
   Line("slot %d %s %s", slot, hooked ? "hooked" : "could not hook", where.c_str());
 }

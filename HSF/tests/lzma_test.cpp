@@ -68,6 +68,13 @@ int wmain(int argc, wchar_t** argv) {
   Check(!hsf::lzma::DecodeAlone(kPackedDefault, sizeof(kPackedDefault), out, 1000, why) && out.empty(), "limit refused");
   Check(!hsf::lzma::DecodeAlone(kPackedDefault, sizeof(kPackedDefault) / 2, out, 1 << 20, why), "truncated refused");
   Check(!hsf::lzma::DecodeAlone(expected.data(), expected.size(), out, 1 << 20, why), "plain data refused");
+  {
+    // Header claims 256 MB unpacked on a tiny truncated stream: reserve cap avoids OOM allocation.
+    uint8_t huge[20] = {0x5D, 0x00, 0x00, 0x40, 0x00};
+    const uint64_t claimed = 256ull << 20;
+    std::memcpy(huge + 5, &claimed, sizeof(claimed));
+    Check(!hsf::lzma::DecodeAlone(huge, sizeof(huge), out, 512ull << 20, why) && out.empty(), "huge claimed size on truncated stream refused");
+  }
 
   int wrong = 0;
   std::vector<uint8_t> broken(kPackedDefault, kPackedDefault + sizeof(kPackedDefault));

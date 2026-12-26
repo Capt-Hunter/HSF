@@ -15,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -145,9 +146,13 @@ std::vector<Bytes> DataResources(const Bytes& file) {
   };
   if (file.size() < 64 || file[0] != 'M' || file[1] != 'Z') throw std::runtime_error("not a DLL");
   const size_t nt = u32(60);
+  if (nt < 64 || nt > file.size() - 24) throw std::runtime_error("not a valid DLL");
   if (u32(nt) != 0x00004550 || u16(nt + 24) != 0x20B) throw std::runtime_error("not a 64-bit DLL");
-  const size_t sections = nt + 24 + u16(nt + 20);
+  const uint32_t opt_size = u16(nt + 20);
+  if (opt_size < 136 || nt + 24 + opt_size > file.size()) throw std::runtime_error("not a valid DLL");
+  const size_t sections = nt + 24 + opt_size;
   const uint32_t section_count = u16(nt + 6);
+  if (uint64_t{section_count} * 40 > file.size() - sections) throw std::runtime_error("not a valid DLL");
   const auto offset = [&](uint32_t rva, uint32_t size) -> size_t {
     for (uint32_t i = 0; i < section_count; ++i) {
       const size_t p = sections + i * 40;
@@ -160,14 +165,17 @@ std::vector<Bytes> DataResources(const Bytes& file) {
   if (root_rva == 0) return {};
   const size_t root = offset(root_rva, 16);
   const auto entries = [&](uint32_t relative) {
+    if (relative > file.size() - root || file.size() - root - relative < 16) throw std::runtime_error("resource directory outside the file");
     const size_t p = root + relative;
     const uint32_t count = u16(p + 12) + u16(p + 14);
-    if (count > 4096) throw std::runtime_error("resource directory too large");
+    if (count > 4096 || uint64_t{count} * 8 > file.size() - p - 16) throw std::runtime_error("resource directory too large");
     std::vector<std::pair<uint32_t, uint32_t>> out;
     for (uint32_t i = 0; i < count; ++i) out.emplace_back(u32(p + 16 + 8 * i), u32(p + 20 + 8 * i));
     return out;
   };
   std::vector<Bytes> out;
+  std::set<std::pair<uint32_t, uint32_t>> seen;
+  size_t total_bytes = 0, leaf_count = 0;
   for (const auto& [type, names] : entries(0)) {
     if (type != 10 || !(names & 0x80000000)) continue;  // RT_RCDATA
     for (const auto& [name, languages] : entries(names & 0x7FFFFFFF)) {
@@ -176,10 +184,14 @@ std::vector<Bytes> DataResources(const Bytes& file) {
       for (const auto& [language, leaf] : entries(languages & 0x7FFFFFFF)) {
         (void)language;
         if (leaf & 0x80000000) continue;
+        if (++leaf_count > 16384) return out;
+        if (leaf > file.size() - root || file.size() - root - leaf < 8) throw std::runtime_error("resource entry outside the file");
         const uint32_t rva = u32(root + leaf), size = u32(root + leaf + 4);
-        if (size == 0 || size > 16'000'000) continue;
+        if (size == 0 || size > 16'000'000 || !seen.emplace(rva, size).second) continue;
+        if (total_bytes + size > (128u << 20)) return out;
         const size_t at = offset(rva, size);
         out.emplace_back(file.begin() + at, file.begin() + at + size);
+        total_bytes += size;
       }
     }
   }
@@ -246,8 +258,11 @@ Programs ProgramsFrom(const Bytes& file, std::string& why) {
 }
 
 std::string Narrow(const std::wstring& text) {
-  char out[MAX_PATH * 2] = "";
-  WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, out, sizeof(out), nullptr, nullptr);
+  if (text.empty()) return {};
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<size_t>(needed), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), needed, nullptr, nullptr) != needed) return {};
   return out;
 }
 
