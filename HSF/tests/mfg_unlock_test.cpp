@@ -234,6 +234,14 @@ int wmain(int argc, wchar_t** argv) {
   using hsf::unlock::GateHit;
   Check(!hsf::unlock::GatesUsable({}) && !hsf::unlock::GatesUsable({{1, 5}}) && !hsf::unlock::GatesUsable({{1, 6}, {2, 6}}) &&
             !hsf::unlock::GatesUsable({{1, 5}, {2, 6}, {3, 6}, {4, 6}, {5, 6}}) && hsf::unlock::GatesUsable({{1, 6}, {2, 5}}), "only known sets of checks are used");
+  {
+    std::string why;
+    uint8_t tiny[4] = {};
+    const HMODULE bogus = reinterpret_cast<HMODULE>(tiny);
+    Check(hsf::unlock::FindGates(nullptr).empty() && hsf::unlock::FindGates(bogus).empty() && !hsf::unlock::OpenGates(nullptr, &why) &&
+              !hsf::unlock::FixMotion(bogus, true, &why),
+          "null and malformed images rejected safely");
+  }
 
   std::vector<fs::path> files;
   bool quick = false;

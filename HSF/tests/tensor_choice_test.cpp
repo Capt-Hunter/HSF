@@ -94,6 +94,11 @@ int main() {
     c.Restart();
     Check(old != 0 && !c.Add(old, 1) && c.Tag(true) == 0, "times from before a restart are dropped");
   }
+  {
+    Choice c;
+    c.NextFrame(1920, 1080, 0);
+    Check(!c.Decided() && c.Milliseconds(true) == 0 && c.Milliseconds(false) == 0, "zero frames handled without divide by zero");
+  }
   std::printf(g_failed == 0 ? "ALL OK\n" : "%d FAILED\n", g_failed);
   return g_failed == 0 ? 0 : 1;
 }
