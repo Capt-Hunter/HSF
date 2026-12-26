@@ -187,6 +187,14 @@ int wmain() {
   p = ReadBack(back.Get(), W, H);
   Check(at(p, 1, 1)[2] < 50, "part in use: left edge shows the far half", at(p, 1, 1));
 
+  // R8G8_TYPELESS motion texture and back buffer already in COPY_DEST (skips redundant barrier).
+  const auto m_r8g8 = Texture(IW, IH, DXGI_FORMAT_R8G8_TYPELESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  Barrier(back.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+  pass.Record(g_list.Get(), 1, hsf::debugview::Kind::motion, m_r8g8.Get(), z.Get(), 0, 0, 0, 0, true, scale, back.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+  Barrier(back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  Run();
+  Check(g_device->GetDeviceRemovedReason() == S_OK, "R8G8_TYPELESS and COPY_DEST back buffer ok", at(p, 0, 0));
+
   std::printf(g_failed == 0 ? "passed\n" : "%d FAILED\n", g_failed);
   return g_failed == 0 ? 0 : 1;
 }
