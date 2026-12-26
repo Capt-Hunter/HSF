@@ -25,4 +25,7 @@ void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* moti
 // Village title screen, cutscenes and pause menu). Measuring takes a second or two of turning the camera, once per game.
 bool Learning();
 
+// Drops device-owned GPU resources and resets transient frame matching state on device teardown or stop.
+void Reset();
+
 }  // namespace hsf::reflex2::flowcam

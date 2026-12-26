@@ -1,6 +1,7 @@
 #pragma once
 // HSF's own: the sticks of a controller that does not go through XInput, from its raw HID report. Xbox pads, Steam Input and DS4Windows all show up in XInput, which
 // camera.cpp asks by itself. A PlayStation pad that a game reads directly does not.
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -32,7 +33,7 @@ inline bool decode(Kind kind, const uint8_t* r, size_t size, Sticks& s) {
     }
     if (kind == Kind::switch_pro && size >= 12 && r[0] == 0x30) {
         // Two 12-bit values in three bytes for each stick. The middle differs a little from pad to pad, and the end is near 1400.
-        const auto axis = [](int v) { return (v - 2048) * 20; };
+        const auto axis = [](int v) { return std::clamp((v - 2048) * 20, -32768, 32767); };
         s = {axis(r[6] | (r[7] & 15) << 8), axis(r[7] >> 4 | r[8] << 4), axis(r[9] | (r[10] & 15) << 8), axis(r[10] >> 4 | r[11] << 4)};
         return true;
     }

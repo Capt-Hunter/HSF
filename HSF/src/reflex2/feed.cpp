@@ -61,31 +61,33 @@ std::atomic<uint32_t> g_render_w{0}, g_render_h{0};
 
 // Feature handles are opaque: which handle belongs to which feature.
 struct HandleSlot {
-    std::atomic<const void*> handle{nullptr};
-    std::atomic<int> feature{-1};
+    const void* handle = nullptr;
+    int feature = -1;
 };
+std::mutex g_handles_mutex;
 HandleSlot g_handles[64];
 
 void remember(const void* h, int feature) {
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
     for (auto& s : g_handles)
-        if (s.handle.load() == h) {
+        if (s.handle == h) {
             s.feature = feature;
             return;
         }
-    for (auto& s : g_handles) {
-        const void* expected = nullptr;
-        if (s.handle.compare_exchange_strong(expected, h)) {
+    for (auto& s : g_handles)
+        if (s.handle == nullptr) {
+            s.handle = h;
             s.feature = feature;
             return;
         }
-    }
     auto& s = g_handles[(reinterpret_cast<uintptr_t>(h) >> 4) % 64];
     s.handle = h;
     s.feature = feature;
 }
 int feature_of(const void* h) {
-    for (auto& s : g_handles)
-        if (s.handle.load() == h) return s.feature.load();
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
+    for (const auto& s : g_handles)
+        if (s.handle == h) return s.feature;
     return -1;
 }
 
@@ -646,9 +648,11 @@ using PfnSetAsyncMarker = int (*)(IUnknown*, NvAsyncMarkerParams*);
 PfnSetAsyncMarker g_async_orig = nullptr;
 
 struct FrameRef {
+    std::atomic<uint64_t> seq{0};
     std::atomic<uint64_t> frame{0};
     std::atomic<int64_t> x{0}, y{0}, qpc{0};
 };
+std::mutex g_refs_write_mutex;
 FrameRef g_refs[64];
 std::mutex g_present_mutex;
 uint64_t g_present_frame = 0;
@@ -661,7 +665,17 @@ thread_local int64_t t_present_qpc = 0;
 // the screen, at 6x for seconds at a time, and then every picture counts as the one after it.
 thread_local uint64_t t_shown_frame = 0;
 
-bool frame_started(uint64_t frame) { return g_refs[frame % 64].frame.load(std::memory_order_acquire) == frame; }
+bool frame_started(uint64_t frame) {
+    const FrameRef& r = g_refs[frame % 64];
+    for (int tries = 0; tries < 4; ++tries) {
+        const uint64_t s1 = r.seq.load(std::memory_order_acquire);
+        if (s1 & 1) continue;
+        const uint64_t f = r.frame.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (r.seq.load(std::memory_order_acquire) == s1) return f == frame;
+    }
+    return false;
+}
 
 // Streamline's markers carry its frame tokens, the numbers every camera and picture here is looked up by. A game that has NVIDIA Reflex of its own while HSF
 // brings Streamline in sends a second set, numbered its own way, into the same NvAPI calls; their entries in g_refs push out Streamline's (both rings of 64
@@ -702,12 +716,15 @@ void on_marker(uint32_t type, uint64_t frame, bool streamline) {
         g_input_markers = true;
         int64_t x, y;
         g_input.read(x, y);
+        std::lock_guard<std::mutex> lock(g_refs_write_mutex);
         FrameRef& r = g_refs[frame % 64];
-        r.frame.store(0, std::memory_order_relaxed);
+        const uint64_t seq = r.seq.load(std::memory_order_relaxed);
+        r.seq.store(seq + 1, std::memory_order_release);
+        r.frame.store(frame, std::memory_order_relaxed);
         r.x.store(x, std::memory_order_relaxed);
         r.y.store(y, std::memory_order_relaxed);
         r.qpc.store(qpc_now(), std::memory_order_relaxed);
-        r.frame.store(frame, std::memory_order_release);
+        r.seq.store(seq + 2, std::memory_order_release);
     } else if (type == kPresentStart) {
         // A present of no frame the game started is another swap chain's.
         if (g_input_markers.load() && !frame_started(frame)) {
@@ -855,14 +872,22 @@ int NgxApi::evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* ha
 
 bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc) {
     for (const FrameRef& r : g_refs) {
-        const uint64_t f = r.frame.load(std::memory_order_acquire);
-        if (!f || uint32_t(f) != index) continue;
-        const int64_t t = r.qpc.load(std::memory_order_relaxed);
-        if (ms_since(t) > 500.0) return false;
-        acc_x = r.x.load(std::memory_order_relaxed);
-        acc_y = r.y.load(std::memory_order_relaxed);
-        qpc = t;
-        return r.frame.load(std::memory_order_acquire) == f;  // not rewritten meanwhile
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint64_t s1 = r.seq.load(std::memory_order_acquire);
+            if (s1 & 1) continue;
+            const uint64_t f = r.frame.load(std::memory_order_relaxed);
+            const int64_t t = r.qpc.load(std::memory_order_relaxed);
+            const int64_t x = r.x.load(std::memory_order_relaxed);
+            const int64_t y = r.y.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (r.seq.load(std::memory_order_acquire) != s1) continue;
+            if (!f || uint32_t(f) != index) break;
+            if (ms_since(t) > 500.0) return false;
+            acc_x = x;
+            acc_y = y;
+            qpc = t;
+            return true;
+        }
     }
     return false;
 }

@@ -18,6 +18,10 @@ void Mouse::start(const wchar_t* folder) {
     auto* const s = mapping_ ? static_cast<MouseShared*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(MouseShared))) : nullptr;
     if (!s) {
         logf(Log::error, "the mouse reader's shared memory could not be made (%lu)", GetLastError());
+        if (mapping_) {
+            CloseHandle(mapping_);
+            mapping_ = nullptr;
+        }
         return;
     }
     if (!existed || s->magic != kMouseMagic || s->version != kMouseVersion) {
