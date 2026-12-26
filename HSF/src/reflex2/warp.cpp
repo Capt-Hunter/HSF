@@ -60,17 +60,18 @@ namespace {
 // ----------------------------------------------------------------------------------------------------
 
 constexpr int kSlots = 4;                 // game-queue frames the add-on can have in flight
-constexpr UINT kSlotDescriptors = 64;
+constexpr UINT kSlotDescriptors = 72;
 constexpr int kDepthEntries = 5;          // ring of DLSS depth copies: the game may be a few frames ahead of the screen
 constexpr UINT kDepthSets = 16;           // descriptor sets for the depth copies recorded into game lists
 constexpr UINT kDepthSetSize = 8;
 constexpr UINT kDepthBase = kSlots * kSlotDescriptors;
 constexpr UINT kOverlayBase = kDepthBase + kDepthSets * kDepthSetSize;
-// Two sets for the overlay layer (Warp::overlay_after), one per layer: 0..3 kOverlay's SRVs (t0 picture after the effects, t1 with the overlays), 4..7 its UAVs
+// Ring of sets for the overlay layer (Warp::overlay_after), one per layer: 0..3 kOverlay's SRVs (t0 picture after the effects, t1 with the overlays), 4..7 its UAVs
 // (u0 layer, u1 count), 8..12 the paste's graphics table (t0 layer, t3 count), 13..15 unused (SRVs).
+constexpr int kOverlayRing = 5;
 constexpr UINT kOverlaySetSize = 16;
 // One set per slot for kScrub: 0 t0 picture after the effects, 1 t1 overlay layer, 2 t2 picture being warped, 4 u0 the result.
-constexpr UINT kScrubBase = kOverlayBase + 2 * kOverlaySetSize;
+constexpr UINT kScrubBase = kOverlayBase + kOverlayRing * kOverlaySetSize;
 constexpr UINT kScrubSetSize = 8;
 constexpr UINT kHeapSize = kScrubBase + kSlots * kScrubSetSize;
 constexpr UINT kRtvs = 3 * kSlots;        // one per slot, then two more per slot: the pictures frame generation made (record_compose)
@@ -106,10 +107,13 @@ enum : UINT {
     kPatchSrv = 52,   // the kCarry pass after it: t0 depth, t1 HUD-less game frame, t2 no-warp mask, t3 matrix buffer
     kForeignSrv = 56, // kForeign: t0 picture before the HUD, t1 the same with the HUD, t2 finished frame
     kForeignUav = 60, // u0 HUD-less picture in the frame's colours, u1 colour tables
+    kCarryDepthSrv = 64, // kCarry stage 2 (separate tables so f.depth is never bound as SRV and UAV in the same slot)
+    kCarryDepthUav = 68, // u0 shown map, u1 drawn map, u2 the warp's depth, u3 the warped picture
 };
 bool slot_descriptor_is_uav(UINT local) {
     return (local >= kCovUav && local < kMaskSrv) || (local >= kMaskUav && local < kBlitSrv) || (local >= kFillUav && local < kConvSrv) ||
-           (local >= kConvUav && local < kComposeSrv) || (local >= kCarryUav && local < kPatchSrv) || local >= kForeignUav;
+           (local >= kConvUav && local < kComposeSrv) || (local >= kCarryUav && local < kPatchSrv) ||
+           (local >= kForeignUav && local < kCarryDepthSrv) || local >= kCarryDepthUav;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -2069,11 +2073,19 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     if (FAILED(hr = compute_pso(g_blobs.coverage.Get(), g_dev.pso_coverage))) return fail("CreateComputePipelineState (coverage)", hr);
     // The HUD in the game's own colours (kForeign): without it only that one kind of HUD is not held still.
     if (FAILED(compute_pso(g_blobs.foreign_clear.Get(), g_dev.pso_foreign_clear)) || FAILED(compute_pso(g_blobs.foreign_gather.Get(), g_dev.pso_foreign_gather)) ||
-        FAILED(compute_pso(g_blobs.foreign_build.Get(), g_dev.pso_foreign_build)))
+        FAILED(compute_pso(g_blobs.foreign_build.Get(), g_dev.pso_foreign_build))) {
         g_dev.pso_foreign_clear.Reset();
-    else
+        g_dev.pso_foreign_gather.Reset();
+        g_dev.pso_foreign_build.Reset();
+    } else {
         g_dev.foreign_bins = make_buffer(3 * 256 * 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                          L"HSF Reflex 2 HUD colour tables");
+        if (!g_dev.foreign_bins) {
+            g_dev.pso_foreign_clear.Reset();
+            g_dev.pso_foreign_gather.Reset();
+            g_dev.pso_foreign_build.Reset();
+        }
+    }
     if (FAILED(hr = compute_pso(g_blobs.mask.Get(), g_dev.pso_mask))) return fail("CreateComputePipelineState (mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.near_mask.Get(), g_dev.pso_near_mask))) return fail("CreateComputePipelineState (near mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.character_mask.Get(), g_dev.pso_character_mask)))
@@ -2209,11 +2221,14 @@ constexpr double kOverlayFreshMs = 100.0;   // a layer older than this belongs t
 // Made and filled on the game's present thread; read by the warp on the thread that presents DLSS-G's pictures. All under `mutex`.
 struct Overlay {
     std::mutex mutex;
-    ComPtr<ID3D12Resource> clean, shown, layer[2], count[2], readback;
+    ComPtr<ID3D12Resource> clean[kOverlayRing], shown, layer[kOverlayRing], count[kOverlayRing], readback;
+    uint64_t read_until[kOverlayRing] = {};  // g_dev.fence value that must complete before the game queue reuses this slot
     uint32_t w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     bool clean_ok = false;  // this frame's copy after the effects is recorded
+    int clean_slot = 0;
     int next = 0, ready = -1;
+    uint64_t ready_fence = 0;
     int64_t built_qpc = 0;
     const uint32_t* counts = nullptr;  // readback, mapped: each layer's last pixel count (4 values a layer)
     uint64_t builds = 0, pastes = 0, scrubs = 0;
@@ -2247,16 +2262,20 @@ bool make_overlay_lists() {
 ID3D12GraphicsCommandList* begin_overlay_list() {
     if (!make_overlay_lists()) return nullptr;
     const int k = g_ov.next_alloc;
-    wait_fence(g_ov.fence.Get(), g_ov.event, g_ov.alloc_value[k], 2000);
-    if (g_ov.fence->GetCompletedValue() < g_ov.alloc_value[k]) return nullptr;  // the GPU is far behind: skip this frame
-    g_ov.alloc[k]->Reset();
-    g_ov.list->Reset(g_ov.alloc[k].Get(), nullptr);
+    const UINT64 done = g_ov.fence->GetCompletedValue();
+    if (done == UINT64_MAX) return nullptr;
+    if (done < g_ov.alloc_value[k]) {
+        wait_fence(g_ov.fence.Get(), g_ov.event, g_ov.alloc_value[k], 2000);
+        const UINT64 after = g_ov.fence->GetCompletedValue();
+        if (after == UINT64_MAX || after < g_ov.alloc_value[k]) return nullptr;  // the GPU is far behind: skip this frame
+    }
+    if (FAILED(g_ov.alloc[k]->Reset()) || FAILED(g_ov.list->Reset(g_ov.alloc[k].Get(), nullptr))) return nullptr;
     return g_ov.list.Get();
 }
 
 void submit_overlay_list(ID3D12CommandQueue* queue) {
     const int k = g_ov.next_alloc;
-    g_ov.list->Close();
+    if (FAILED(g_ov.list->Close())) return;
     queue->ExecuteCommandLists(1, &g_ov.exec);
     queue->Signal(g_ov.fence.Get(), ++g_ov.value);
     g_ov.alloc_value[k] = g_ov.value;
@@ -2267,17 +2286,21 @@ void drop_overlay_locked() {
     wait_fence(g_ov.fence.Get(), g_ov.event, g_ov.value, 2000);
     if (g_ov.readback && g_ov.counts) g_ov.readback->Unmap(0, nullptr);
     g_ov.counts = nullptr;
-    bury(std::move(g_ov.clean));
     bury(std::move(g_ov.shown));
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kOverlayRing; ++i) {
+        bury(std::move(g_ov.clean[i]));
         bury(std::move(g_ov.layer[i]));
         bury(std::move(g_ov.count[i]));
+        g_ov.read_until[i] = 0;
     }
     bury(std::move(g_ov.readback));
     g_ov.w = g_ov.h = 0;
     g_ov.format = DXGI_FORMAT_UNKNOWN;
     g_ov.clean_ok = false;
+    g_ov.clean_slot = 0;
+    g_ov.next = 0;
     g_ov.ready = -1;
+    g_ov.ready_fence = 0;
 }
 
 void drop_overlay() {
@@ -2293,26 +2316,28 @@ void drop_overlay() {
 }
 
 bool ensure_overlay_locked(uint32_t w, uint32_t h, DXGI_FORMAT format) {
-    if (g_ov.clean && g_ov.w == w && g_ov.h == h && g_ov.format == format) return true;
+    if (g_ov.clean[0] && g_ov.w == w && g_ov.h == h && g_ov.format == format) return true;
     drop_overlay_locked();
     const DXGI_FORMAT typed = typed_format(format);
-    g_ov.clean = make_texture(w, h, typed, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"HSF Reflex 2 picture after the effects");
     g_ov.shown = make_texture(w, h, typed, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"HSF Reflex 2 picture with the overlays");
-    for (int i = 0; i < 2; ++i) {
+    bool ok = g_ov.shown != nullptr;
+    for (int i = 0; i < kOverlayRing; ++i) {
+        g_ov.clean[i] = make_texture(w, h, typed, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"HSF Reflex 2 picture after the effects");
         g_ov.layer[i] = make_texture(w, h, kWarpFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kAllSrv, L"HSF Reflex 2 overlay layer");
         g_ov.count[i] = make_buffer(16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kAllSrv, L"HSF Reflex 2 overlay size");
+        ok = ok && g_ov.clean[i] && g_ov.layer[i] && g_ov.count[i];
     }
-    g_ov.readback = make_buffer(32, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"HSF Reflex 2 overlay size readback");
-    if (!g_ov.clean || !g_ov.shown || !g_ov.layer[0] || !g_ov.layer[1] || !g_ov.count[0] || !g_ov.count[1] || !g_ov.readback) {
+    g_ov.readback = make_buffer(kOverlayRing * 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"HSF Reflex 2 overlay size readback");
+    if (!ok || !g_ov.readback) {
         drop_overlay_locked();
         return false;
     }
     void* mapped = nullptr;
-    const D3D12_RANGE all{0, 32};
+    const D3D12_RANGE all{0, kOverlayRing * 16};
     if (SUCCEEDED(g_ov.readback->Map(0, &all, &mapped))) g_ov.counts = static_cast<const uint32_t*>(mapped);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kOverlayRing; ++i) {
         const UINT base = kOverlayBase + UINT(i) * kOverlaySetSize;
-        write_srv(base + 0, g_ov.clean.Get(), typed);
+        write_srv(base + 0, g_ov.clean[i].Get(), typed);
         write_srv(base + 1, g_ov.shown.Get(), typed);
         write_uav(base + 4, g_ov.layer[i].Get(), kWarpFormat);
         write_uav_raw(base + 5, g_ov.count[i].Get(), 16);
@@ -2341,13 +2366,16 @@ bool ensure_paste_pso(DXGI_FORMAT format) {
 }
 
 // After the warped picture is drawn into the back buffer (render target, viewport and the blit's root signature set): the newest overlay layer on top.
-void paste_overlay(ID3D12GraphicsCommandList* L, Slot& s, uint32_t w, uint32_t h, DXGI_FORMAT format) {
+void paste_overlay(ID3D12GraphicsCommandList* L, Slot& s, uint32_t w, uint32_t h, DXGI_FORMAT format, int& used_slot, uint64_t& wait_fence_val) {
+    used_slot = -1;
     if (!g_dev.pso_paste || g_dev.paste_format != format) return;
     std::lock_guard<std::mutex> lock(g_ov.mutex);
     if (g_ov.ready < 0 || g_ov.w != w || g_ov.h != h || ms_since(g_ov.built_qpc) > kOverlayFreshMs) return;
     const int j = g_ov.ready;
     s.held[7] = g_ov.layer[j];
     s.held[8] = g_ov.count[j];
+    used_slot = j;
+    wait_fence_val = std::max(wait_fence_val, g_ov.ready_fence);
     struct {
         uint32_t view, convert;
         float w, h, strength;
@@ -2362,20 +2390,25 @@ void paste_overlay(ID3D12GraphicsCommandList* L, Slot& s, uint32_t w, uint32_t h
 
 // Before the warp: the picture it moves without the overlays ReShade drew into the real frame (kScrub). Returns the picture to warp: `picture` itself when
 // there is no fresh layer or no overlay showed lately. `state`: the picture's state, also its state afterwards.
-ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_index, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, uint32_t w, uint32_t h) {
+ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_index, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, uint32_t w, uint32_t h,
+                              int& used_slot, uint64_t& wait_fence_val) {
+    used_slot = -1;
     Frame& f = g_frame;
     if (!g_dev.pso_scrub || !f.scrub || !picture) return picture;
     std::lock_guard<std::mutex> lock(g_ov.mutex);
     if (g_ov.ready < 0 || g_ov.w != w || g_ov.h != h || ms_since(g_ov.built_qpc) > kOverlayFreshMs || !g_ov.counts) return picture;
-    // Both layers' last counts (the newest may still be on the GPU): no overlay in either, nothing to take out.
-    const uint32_t most = uint32_t(double(w) * double(h) * kOverlayMostShare);
-    const uint32_t a = g_ov.counts[0], b = g_ov.counts[4];
-    if ((a == 0 && b == 0) || a > most || b > most) return picture;
+    // Both the newest and the previous layer's counts (the newest may still be on the GPU): no overlay in either, nothing to take out.
     const int j = g_ov.ready;
+    const int prev = (j + kOverlayRing - 1) % kOverlayRing;
+    const uint32_t most = uint32_t(double(w) * double(h) * kOverlayMostShare);
+    const uint32_t a = g_ov.counts[j * 4], b = g_ov.counts[prev * 4];
+    if ((a == 0 && b == 0) || a > most || b > most) return picture;
     s.held[7] = g_ov.layer[j];
-    s.held[9] = g_ov.clean;
+    s.held[9] = g_ov.clean[j];
+    used_slot = j;
+    wait_fence_val = std::max(wait_fence_val, g_ov.ready_fence);
     const UINT base = kScrubBase + slot_index * kScrubSetSize;
-    write_srv(base + 0, g_ov.clean.Get(), typed_format(g_ov.format));
+    write_srv(base + 0, g_ov.clean[j].Get(), typed_format(g_ov.format));
     write_srv(base + 1, g_ov.layer[j].Get(), kWarpFormat);
     const D3D12_RESOURCE_DESC pd = picture->GetDesc();
     write_srv(base + 2, picture, typed_format(pd.Format));
@@ -2917,6 +2950,7 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0, HudSo
         if (e.has_index && e.index == t.index && ms_since(e.qpc) < kDifferenceLifetimeMs) {
             if (e.scene_tag == scene_tag) {
                 if (e.read_until) return true;
+                if (color && int(source) < int(e.source)) return false;
                 slot = &e;
                 break;
             }
@@ -3683,7 +3717,11 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
             const bool readable = (src_state & kNpsr) != 0;
             D3D12_RESOURCE_BARRIER b[2];
             UINT n = 0;
-            if (!readable) b[n++] = transition(src, src_state, kNpsr);
+            if (!readable) {
+                D3D12_RESOURCE_BARRIER tb = transition(src, src_state, kNpsr);
+                tb.Transition.Subresource = 0;
+                b[n++] = tb;
+            }
             b[n++] = transition(depth_target, kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             L->ResourceBarrier(n, b);
             L->SetPipelineState(g_dev.pso_depth_convert.Get());
@@ -3696,7 +3734,11 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
                 L->CopyBufferRegion(s.readback.Get(), 4, s.stats.Get(), 4, kStatsBytes - 4);
             }
             n = 0;
-            if (!readable) b[n++] = transition(src, kNpsr, src_state);
+            if (!readable) {
+                D3D12_RESOURCE_BARRIER tb = transition(src, kNpsr, src_state);
+                tb.Transition.Subresource = 0;
+                b[n++] = tb;
+            }
             b[n++] = transition(depth_target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
             L->ResourceBarrier(n, b);
             if (p.depth_source == DepthSource::streamline) {
@@ -4226,8 +4268,8 @@ void dispatch_carry(Prep& p, uint32_t stage, const float* m) {
     L->SetComputeRootSignature(g_dev.cs_rs.Get());
     L->SetPipelineState(g_dev.pso_carry.Get());
     L->SetComputeRoot32BitConstants(0, 20, &c, 0);
-    L->SetComputeRootDescriptorTable(1, gpu_at(p.base + (stage == 3 ? kPatchSrv : kCarrySrv)));
-    L->SetComputeRootDescriptorTable(2, gpu_at(p.base + kCarryUav));
+    L->SetComputeRootDescriptorTable(1, gpu_at(p.base + (stage == 3 ? kPatchSrv : stage == 2 ? kCarryDepthSrv : kCarrySrv)));
+    L->SetComputeRootDescriptorTable(2, gpu_at(p.base + (stage == 2 ? kCarryDepthUav : kCarryUav)));
     L->Dispatch((p.w + 15) / 16, (p.h + 15) / 16, 1);
     D3D12_RESOURCE_BARRIER all{};
     all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -4249,8 +4291,16 @@ bool record_carry(Prep& p, const float* m) {
     write_srv(p.base + kPatchSrv + 1, p.hudless, typed_format(f.format));
     write_uav(p.base + kCarryUav, f.shown_map.Get(), DXGI_FORMAT_R32_UINT);
     write_uav(p.base + kCarryUav + 1, f.drawn_map.Get(), DXGI_FORMAT_R32_UINT);
-    write_uav(p.base + kCarryUav + 2, f.depth.Get(), kWarpDepthFormat);
+    write_uav(p.base + kCarryUav + 2, nullptr, kWarpDepthFormat);
     write_uav(p.base + kCarryUav + 3, f.out.Get(), kWarpFormat);
+    write_srv(p.base + kCarryDepthSrv, nullptr, kWarpDepthFormat);
+    write_srv(p.base + kCarryDepthSrv + 1, nullptr, kWarpFormat);
+    write_srv(p.base + kCarryDepthSrv + 2, nullptr, kMaskFormat);
+    write_srv_raw(p.base + kCarryDepthSrv + 3, p.slot->matrix.Get(), 128);
+    write_uav(p.base + kCarryDepthUav, f.shown_map.Get(), DXGI_FORMAT_R32_UINT);
+    write_uav(p.base + kCarryDepthUav + 1, f.drawn_map.Get(), DXGI_FORMAT_R32_UINT);
+    write_uav(p.base + kCarryDepthUav + 2, f.depth.Get(), kWarpDepthFormat);
+    write_uav(p.base + kCarryDepthUav + 3, f.out.Get(), kWarpFormat);
     dispatch_carry(p, 0, m);
     dispatch_carry(p, 1, m);
     if (p.fg_t < 1.0f) {
@@ -4264,10 +4314,14 @@ bool record_carry(Prep& p, const float* m) {
 // Warp in the game's frames: the frame is warped once and written back into the game's back buffer.
 // `queue`: ReShade's queue, whose own commands go first; nullptr on DXGI's swap chain under Streamline, where ReShade has none. `native_queue`: the queue that presents.
 void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native_queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
+    std::shared_lock<std::shared_mutex> dev_lock(g_dev_lock, std::try_to_lock);
+    if (!dev_lock.owns_lock() || !g_dev.ready.load()) return;
     struct Own {
         Own() { t_own_commands = true; }
         ~Own() { t_own_commands = false; }
     } own_commands;
+    int ov_scrub_slot = -1, ov_paste_slot = -1;
+    uint64_t ov_wait_val = 0;
     const D3D12_RESOURCE_DESC bbd = bb->GetDesc();
     const uint32_t w = uint32_t(bbd.Width), h = bbd.Height;
     st.width = w;
@@ -4313,7 +4367,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
     in.out = f.out.Get();
     in.hudless = composed ? f.gen.Get() : p.hud_used ? p.hudless : f.bb_copy.Get();
     // HSF's and ReShade's menus are in the picture too (drawn into the real frame before frame generation): taken out here, laid over still after the warp.
-    if (g_fg.on && g_settings.debug_view == 0) in.hudless = scrub_overlay(L, s, UINT(p.slot_index), in.hudless, kNpsr, w, h);
+    if (g_fg.on && g_settings.debug_view == 0) in.hudless = scrub_overlay(L, s, UINT(p.slot_index), in.hudless, kNpsr, w, h, ov_scrub_slot, ov_wait_val);
     in.ui = p.hud_used ? f.ui.Get() : nullptr;
     in.depth = f.depth.Get();
     in.mask = p.masked ? f.mask.Get() : nullptr;
@@ -4381,7 +4435,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
         if ((view == 1 && !p.hud_used) || (view == 2 && !p.masked)) view = 0;
         set_blit_params(L, view, 0, w, h, s.matrix.Get(), gpu_at(p.base + kBlitSrv));
         L->DrawInstanced(3, 1, 0, 0);
-        if (view == 0) paste_overlay(L, s, w, h, bbd.Format);
+        if (view == 0) paste_overlay(L, s, w, h, bbd.Format, ov_paste_slot, ov_wait_val);
         barrier(L, f.out.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     if (t_bb_state != D3D12_RESOURCE_STATE_RENDER_TARGET) barrier(L, bb, D3D12_RESOURCE_STATE_RENDER_TARGET, t_bb_state);
@@ -4403,11 +4457,17 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
         write_matrix_view(s.matrix_ptr, cam, submitted);
     }
     if (queue) queue->flush_immediate_command_list();
+    if (ov_wait_val != 0 && g_ov.fence) native_queue->Wait(g_ov.fence.Get(), ov_wait_val);
     ID3D12CommandList* lists[] = {s.exec};
     native_queue->ExecuteCommandLists(1, lists);
     if (warped) g_lw.routes.submitted(in.route, frame, qpc_now());
     const uint64_t value = ++g_dev.fence_next;
     native_queue->Signal(g_dev.fence.Get(), value);
+    if (ov_scrub_slot >= 0 || ov_paste_slot >= 0) {
+        std::lock_guard<std::mutex> lock(g_ov.mutex);
+        if (ov_scrub_slot >= 0) g_ov.read_until[ov_scrub_slot] = std::max(g_ov.read_until[ov_scrub_slot], value);
+        if (ov_paste_slot >= 0) g_ov.read_until[ov_paste_slot] = std::max(g_ov.read_until[ov_paste_slot], value);
+    }
     {
         std::lock_guard<std::mutex> lock(s.cam_mutex);
         s.cam = cam;
@@ -4498,11 +4558,15 @@ WarpStatus Warp::status() const {
 
 void Warp::on_destroy_swapchain(reshade::api::swapchain*) {
     // Our lists that use the back buffers must finish before the game resizes or releases them.
+    std::shared_lock<std::shared_mutex> dev_lock(g_dev_lock);
     if (g_dev.ready.load()) wait_idle();
 }
 
 void Warp::on_destroy_device(reshade::api::device* device) {
-    if (g_dev.ready.load() && device && reinterpret_cast<ID3D12Device*>(device->get_native()) == g_dev.native) teardown();
+    if (g_dev.ready.load() && device && reinterpret_cast<ID3D12Device*>(device->get_native()) == g_dev.native) {
+        teardown();
+        flowcam::Reset();
+    }
     std::lock_guard<std::mutex> lock(g_ngx_dev_mutex);
     g_ngx_device.Reset();
 }
@@ -4583,37 +4647,51 @@ bool Warp::capture_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* text
 }
 
 void Warp::overlay_before(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer, uint32_t state) {
-    if (!g_dev.ready.load() || !g_dev.pso_overlay || !g_dev.pso_paste || !queue || !back_buffer) return;
+    std::shared_lock<std::shared_mutex> dev_lock(g_dev_lock, std::try_to_lock);
+    if (!dev_lock.owns_lock() || !g_dev.ready.load() || !g_dev.pso_overlay || !g_dev.pso_paste || !queue || !back_buffer) return;
     std::lock_guard<std::mutex> lock(g_ov.mutex);
     g_ov.clean_ok = false;
     const D3D12_RESOURCE_DESC d = back_buffer->GetDesc();
     if (!ensure_overlay_locked(uint32_t(d.Width), d.Height, d.Format)) return;
+    const int j = g_ov.next;
+    if (g_ov.read_until[j] != 0 && g_dev.fence) {
+        const UINT64 done = g_dev.fence->GetCompletedValue();
+        if (done == UINT64_MAX) return;
+        if (done < g_ov.read_until[j]) queue->Wait(g_dev.fence.Get(), g_ov.read_until[j]);
+    }
     t_own_commands = true;
     ID3D12GraphicsCommandList* const list = begin_overlay_list();
     if (list) {
-        record_copy(list, back_buffer, D3D12_RESOURCE_STATES(state), g_ov.clean.Get());
+        record_copy(list, back_buffer, D3D12_RESOURCE_STATES(state), g_ov.clean[j].Get());
         submit_overlay_list(queue);
+        g_ov.clean_slot = j;
     }
     t_own_commands = false;
     g_ov.clean_ok = list != nullptr;
 }
 
 void Warp::overlay_after(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer, uint32_t state) {
-    if (!g_dev.ready.load() || !queue || !back_buffer) return;
+    std::shared_lock<std::shared_mutex> dev_lock(g_dev_lock, std::try_to_lock);
+    if (!dev_lock.owns_lock() || !g_dev.ready.load() || !queue || !back_buffer) return;
     std::lock_guard<std::mutex> lock(g_ov.mutex);
     if (!g_ov.clean_ok) return;
     g_ov.clean_ok = false;
     const D3D12_RESOURCE_DESC d = back_buffer->GetDesc();
     if (uint32_t(d.Width) != g_ov.w || d.Height != g_ov.h || d.Format != g_ov.format) return;
+    const int j = g_ov.clean_slot;
+    if (g_ov.read_until[j] != 0 && g_dev.fence) {
+        const UINT64 done = g_dev.fence->GetCompletedValue();
+        if (done == UINT64_MAX) return;
+        if (done < g_ov.read_until[j]) queue->Wait(g_dev.fence.Get(), g_ov.read_until[j]);
+    }
     t_own_commands = true;
     ID3D12GraphicsCommandList* const list = begin_overlay_list();
     if (!list) {
         t_own_commands = false;
         return;
     }
+    g_ov.next = (j + 1) % kOverlayRing;
     record_copy(list, back_buffer, D3D12_RESOURCE_STATES(state), g_ov.shown.Get());
-    const int j = g_ov.next;
-    g_ov.next ^= 1;
     ID3D12Resource* const count = g_ov.count[j].Get();
     ID3D12Resource* const layer = g_ov.layer[j].Get();
     barrier(list, count, kAllSrv, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -4639,12 +4717,13 @@ void Warp::overlay_after(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer,
     submit_overlay_list(queue);
     t_own_commands = false;
     g_ov.ready = j;
+    g_ov.ready_fence = g_ov.value;
     g_ov.built_qpc = qpc_now();
     ++g_ov.builds;
     if (!g_ov.log_at) g_ov.log_at = qpc_now();
     if (ms_since(g_ov.log_at) >= 10000.0) {
-        // The other layer's count: finished on the GPU by now (a frame ago).
-        const uint32_t pixels = g_ov.counts ? g_ov.counts[(j ^ 1) * 4] : 0;
+        // The previous layer's count: finished on the GPU by now.
+        const uint32_t pixels = g_ov.counts ? g_ov.counts[((j + kOverlayRing - 1) % kOverlayRing) * 4] : 0;
         const double share = double(pixels) / (double(g_ov.w) * double(g_ov.h));
         logf(Log::info, "overlay layer (HSF's and ReShade's menus, laid over the warped pictures): %llu made, %llu taken out of the warp, %llu laid over in the last 10 s; the last %u pixels (%.1f%% of the picture)%s",
              (unsigned long long)g_ov.builds, (unsigned long long)g_ov.scrubs, (unsigned long long)g_ov.pastes, pixels, 100.0 * share,

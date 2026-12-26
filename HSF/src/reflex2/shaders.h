@@ -86,7 +86,7 @@ Texture2D<float4> shown : register(t2);
 RWTexture2D<float4> dst : register(u0);
 RWByteAddressBuffer bins : register(u1);
 static const uint kBins = 256;
-static const float kScale = 1024.0;
+static const float kScale = 256.0;
 uint bin_of(float x) { x = max(x, 0.0); return min(kBins - 1, uint(x / (1.0 + x) * kBins)); }
 bool hud_at(int3 p) { const float3 d = abs(before.Load(p).rgb - after.Load(p).rgb); return max(d.r, max(d.g, d.b)) > 0.0; }
 
@@ -158,6 +158,7 @@ void build_main(uint3 id : SV_DispatchThreadID)
         const float v0 = lookup(ch, b0), v1 = lookup(ch, b1);
         if (v0 >= 0 && v1 >= 0) r[ch] = lerp(v0, v1, saturate(f - b0));
         else if (v0 >= 0) r[ch] = v0;
+        else if (v1 >= 0) r[ch] = v1;
     }
     dst[id.xy] = float4(r, o.a);
 }
@@ -245,7 +246,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             }
         }
         if (mode == 0)
-            ui[id.xy] = float4(frame.Load(int3(id.xy, 0)).rgb * a, a);
+            ui[id.xy] = a > 0 ? float4(frame.Load(int3(id.xy, 0)).rgb * a, a) : 0;
         else if (mode == 4)
             coverage[id.xy] = a > 0 ? paired_ui(saturate(frame.Load(int3(id.xy, 0)).rgb), saturate(hudless.Load(int3(id.xy, 0)).rgb)) : 0;
         else
@@ -671,8 +672,8 @@ Composed ps_compose(V i)
         return o;
     }
     const float b = see_through ? (a > 0 ? 1.0 : 0.0) : a;
-    o.color = float4(lerp(m.rgb, under, b), 1.0);
-    o.ui = float4(m.rgb * b, b);
+    o.color = float4(b > 0 ? lerp(m.rgb, under, b) : m.rgb, 1.0);
+    o.ui = b > 0 ? float4(m.rgb * b, b) : 0;
     return o;
 }
 [RootSignature(RS)]

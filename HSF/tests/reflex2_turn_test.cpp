@@ -5,6 +5,7 @@
 #include "../src/reflex2/camera_input.h"
 #include "../src/reflex2/feed.h"
 #include "../src/reflex2/mouse.h"
+#include "../src/reflex2/pad_sticks.h"
 #include "../src/reflex2/settings.h"
 
 #include <algorithm>
@@ -223,6 +224,23 @@ int main() {
   Check(Near(std::atan2(middle.fwd[0], middle.fwd[2]) / RAD, 12, 0.05f), "a quarter of a 48 degree flick is 12 degrees", std::atan2(middle.fwd[0], middle.fwd[2]) / RAD);
   r = Guess(0, 8, 48, 15, Input::none, 0, 0);
   Check(Near(r.used, 15), "a flick of 40 degrees is carried on", r.used);
+
+  std::printf("Controller stick clamping\n");
+  {
+    uint8_t report[12] = {};
+    report[0] = 0x30;
+    // Left stick = (0, 4095), right stick = (4095, 0) in 12-bit packed Switch Pro layout.
+    report[6] = 0x00;
+    report[7] = 0xF0;
+    report[8] = 0xFF;
+    report[9] = 0xFF;
+    report[10] = 0x0F;
+    report[11] = 0x00;
+    pads::Sticks sticks;
+    const bool ok = pads::decode(pads::Kind::switch_pro, report, sizeof(report), sticks);
+    Check(ok && sticks.lx == -32768 && sticks.ly == 32767 && sticks.rx == 32767 && sticks.ry == -32768,
+          "Switch Pro extreme values clamp to [-32768, 32767]", sticks.ly);
+  }
 
   std::printf(g_failed ? "%d FAILED\n" : "passed\n", g_failed);
   return g_failed ? 1 : 0;

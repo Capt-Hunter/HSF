@@ -238,6 +238,7 @@ void Stop() {
     hooks::stop();
     g_input.stop();
     g_warp.stop();
+    flowcam::Reset();
 }
 
 namespace {

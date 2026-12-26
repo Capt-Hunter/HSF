@@ -47,6 +47,7 @@ struct Target {
     std::atomic<bool> before_pass{false};          // this frame's copy was made as a render pass began
 };
 Target g_targets[kTargets];
+std::mutex g_state_mutex;  // guards multi-field updates to g_targets, g_layers, and g_foreign_*
 std::atomic<uint32_t> g_bb_w{0}, g_bb_h{0}, g_bb_format{0};
 std::atomic<bool> g_active{false};
 
@@ -366,6 +367,7 @@ void note_clear(device* dev, uint64_t res, const float* color, uint64_t frame) {
     const resource_desc d = dev->get_resource_desc(resource{res});
     if (!screen_sized(d) || !has_alpha(d.texture.format)) return;
     int slot = 0;
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     for (int i = 0; i < kLayers; ++i) {
         if (g_layers[i].res.load() == res) {
             slot = i;
@@ -380,6 +382,7 @@ void note_clear(device* dev, uint64_t res, const float* color, uint64_t frame) {
 }
 
 bool is_layer(uint64_t res, uint64_t frame) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     for (const Layer& l : g_layers)
         if (l.res.load() == res) {
             const uint64_t f = l.frame.load();
@@ -442,6 +445,7 @@ void capture_layered(command_list* cmd, ListState& s, uint64_t frame) {
 
 // A back-buffer-sized texture received a full-screen picture: remember it (replacing the stalest).
 int add_composite(uint64_t res) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     int slot = -1;
     uint64_t oldest = kNever;
     for (int i = kCompositeBase; i < kTargets; ++i) {
@@ -462,6 +466,7 @@ int add_composite(uint64_t res) {
 
 // The game made a screen-sized texture ready to show, and it is none of the swap chain's: Streamline's stand-in for a back buffer.
 int add_stand_in(uint64_t res, uint64_t frame) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     const int known = find_target(res);
     if (known >= kFinalBase) reset_target(g_targets[known], 0);
     int slot = -1;
@@ -764,6 +769,7 @@ bool on_clear_render_target_view(command_list* cmd, resource_view rtv, const flo
 }
 
 void add_final(uint64_t res, uint64_t frame) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     int slot = -1;
     uint64_t oldest = kNever;
     for (int i = kFinalBase; i < kCompositeBase; ++i) {
@@ -793,21 +799,28 @@ void on_copy_to(command_list* cmd, uint64_t src, uint64_t dst) {
         describe(b, sizeof(b), cmd->get_device(), dst);
         trace_line(frame, "copy %s -> %s", a, b);
     }
-    const int ti = find_target(dst);
-    if (ti < 0) return;
-    Target& t = g_targets[ti];
-    t.scene_frame = frame;
-    t.scene_pipeline = 0;
-    if (ti >= kFinalBase || !src) return;
-    const int si = find_target(src);
-    if (si >= kFinalBase && si < kCompositeBase) {
-        g_targets[si].seen_frame = frame;
-        return;
+    bool want_add_final = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const int ti = find_target(dst);
+        if (ti < 0) return;
+        Target& t = g_targets[ti];
+        t.scene_frame = frame;
+        t.scene_pipeline = 0;
+        if (ti >= kFinalBase || !src) return;
+        const int si = find_target(src);
+        if (si >= kFinalBase && si < kCompositeBase) {
+            g_targets[si].seen_frame = frame;
+            return;
+        }
+        if (si >= 0 && si < kFinalBase) return;
+        if (si >= kCompositeBase) reset_target(g_targets[si], 0);  // it is a final texture
+        want_add_final = true;
     }
-    if (si >= 0 && si < kFinalBase) return;
-    if (si >= kCompositeBase) reset_target(g_targets[si], 0);  // it is a final texture
-    const resource_desc d = cmd->get_device()->get_resource_desc(resource{src});
-    if (screen_sized(d) && d.texture.samples == 1) add_final(src, frame);
+    if (want_add_final) {
+        const resource_desc d = cmd->get_device()->get_resource_desc(resource{src});
+        if (screen_sized(d) && d.texture.samples == 1) add_final(src, frame);
+    }
 }
 
 bool on_copy_resource(command_list* cmd, resource src, resource dst) {
@@ -826,6 +839,7 @@ bool on_copy_texture_region(command_list* cmd, resource src, uint32_t src_sub, c
 
 void on_destroy_resource(device*, resource res) {
     if (!res.handle) return;
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     for (int i = kRealBuffers; i < kTargets; ++i)
         if (g_targets[i].res.load() == res.handle) reset_target(g_targets[i], 0);
     for (Layer& l : g_layers)
@@ -833,27 +847,51 @@ void on_destroy_resource(device*, resource res) {
             l.frame = kNever;
             l.res = 0;
         }
+    if (g_foreign_tex.load() == res.handle) {
+        g_foreign_tex = 0;
+        g_foreign_before = kNever;
+    }
 }
 
 void on_init_swapchain(swapchain* sc) {
     device* dev = sc ? sc->get_device() : nullptr;
     if (!dev || dev->get_api() != device_api::d3d12) return;
     const uint32_t n = std::min<uint32_t>(sc->get_back_buffer_count(), kRealBuffers);
-    for (int i = 0; i < kTargets; ++i) reset_target(g_targets[i], 0);
-    for (uint32_t i = 0; i < n; ++i) g_targets[i].res = sc->get_back_buffer(i).handle;
-    if (n) {
-        const resource_desc d = dev->get_resource_desc(sc->get_back_buffer(0));
-        g_bb_w = d.texture.width;
-        g_bb_h = d.texture.height;
-        g_bb_format = uint32_t(d.texture.format);
+    uint64_t back_buffers[kRealBuffers] = {};
+    for (uint32_t i = 0; i < n; ++i) back_buffers[i] = sc->get_back_buffer(i).handle;
+    resource_desc d{};
+    if (n) d = dev->get_resource_desc(sc->get_back_buffer(0));
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        for (int i = 0; i < kTargets; ++i) reset_target(g_targets[i], 0);
+        for (Layer& l : g_layers) {
+            l.frame = kNever;
+            l.res = 0;
+        }
+        g_foreign_tex = 0;
+        g_foreign_before = kNever;
+        for (uint32_t i = 0; i < n; ++i) g_targets[i].res = back_buffers[i];
+        if (n) {
+            g_bb_w = d.texture.width;
+            g_bb_h = d.texture.height;
+            g_bb_format = uint32_t(d.texture.format);
+        }
+        g_active = n > 0;
     }
-    g_active = n > 0;
 }
 
 void on_destroy_swapchain(swapchain* sc) {
-    if (!sc || sc->get_device()->get_api() != device_api::d3d12) return;
+    device* dev = sc ? sc->get_device() : nullptr;
+    if (!dev || dev->get_api() != device_api::d3d12) return;
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     g_active = false;
     for (int i = 0; i < kTargets; ++i) reset_target(g_targets[i], 0);
+    for (Layer& l : g_layers) {
+        l.frame = kNever;
+        l.res = 0;
+    }
+    g_foreign_tex = 0;
+    g_foreign_before = kNever;
 }
 
 }  // namespace

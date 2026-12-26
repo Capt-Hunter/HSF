@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <hidsdi.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cwchar>
 #include <map>
@@ -25,7 +27,7 @@ struct Pad {
     bool usable = false, active = false;
     pads::Kind kind = pads::Kind::other;
     std::vector<BYTE> description;  // HID preparsed data, for a pad that is not known by name
-    struct Axis { bool ok = false; LONG low = 0, high = 0; } axes[4];
+    struct Axis { bool ok = false; USHORT bits = 0; LONG low = 0, high = 0; } axes[4];
     pads::PairGate left, right;
 };
 std::map<HANDLE, Pad> g_pads;
@@ -55,7 +57,7 @@ Pad OpenPad(HANDLE device) {
             if ((got != HIDP_STATUS_SUCCESS && got != HIDP_STATUS_BUFFER_TOO_SMALL) || !count || !caps.BitSize || caps.BitSize > 16) continue;
             LONG low = caps.LogicalMin, high = caps.LogicalMax;
             if (high <= low) low = 0, high = (1L << caps.BitSize) - 1;  // some pads give 65535 as -1
-            pad.axes[i] = {true, low, high};
+            pad.axes[i] = {true, caps.BitSize, low, high};
         }
     }
     pad.usable = pad.kind != pads::Kind::other || (pad.axes[0].ok && pad.axes[1].ok);
@@ -71,8 +73,9 @@ bool ReadDescribed(Pad& pad, const BYTE* report, UINT size, pads::Sticks& s) {
         if (!a.ok) continue;
         if (HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, kAxes[i], &raw, reinterpret_cast<PHIDP_PREPARSED_DATA>(pad.description.data()),
                                reinterpret_cast<PCHAR>(const_cast<BYTE*>(report)), size) != HIDP_STATUS_SUCCESS) return false;
-        const LONG value = a.low < 0 ? LONG(SHORT(raw)) : LONG(raw);
-        v[i] = int((double(value) - a.low) / double(a.high - a.low) * 65535.0) - 32768;
+        LONG value = LONG(raw);
+        if (a.low < 0 && a.bits > 0 && a.bits < 32 && (raw & (1UL << (a.bits - 1)))) value = LONG(raw | (~0UL << a.bits));
+        v[i] = std::clamp(int((double(value) - a.low) / double(a.high - a.low) * 65535.0) - 32768, -32768, 32767);
     }
     if (!pad.axes[2].ok || !pad.axes[3].ok) v[2] = v[3] = 0;
     pad.left.pass(v[0], v[1]);
@@ -111,15 +114,19 @@ void OnInput(HRAWINPUT handle) {
     UINT size = sizeof(buffer);
     if (GetRawInputData(handle, RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
     const RAWINPUT* ri = reinterpret_cast<const RAWINPUT*>(buffer);
-    if (ri->header.dwType == RIM_TYPEHID) {
-        OnPad(ri->header.hDevice, ri->data.hid);
+    if (ri->header.dwType == RIM_TYPEMOUSE) {
+        const RAWMOUSE& m = ri->data.mouse;
+        if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;  // pen tablets, remote desktop: not relative counts
+        if (m.lLastX) InterlockedExchangeAdd64(&g_shared->acc_x, m.lLastX);
+        if (m.lLastY) InterlockedExchangeAdd64(&g_shared->acc_y, m.lLastY);
         return;
     }
-    if (ri->header.dwType != RIM_TYPEMOUSE) return;
-    const RAWMOUSE& m = ri->data.mouse;
-    if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;  // pen tablets, remote desktop: not relative counts
-    if (m.lLastX) InterlockedExchangeAdd64(&g_shared->acc_x, m.lLastX);
-    if (m.lLastY) InterlockedExchangeAdd64(&g_shared->acc_y, m.lLastY);
+    if (ri->header.dwType != RIM_TYPEHID) return;
+    constexpr UINT kHidDataOffset = static_cast<UINT>(offsetof(RAWINPUT, data.hid.bRawData));
+    if (size < kHidDataOffset) return;
+    const RAWHID& hid = ri->data.hid;
+    if (uint64_t(hid.dwCount) * hid.dwSizeHid > size - kHidDataOffset) return;
+    OnPad(ri->header.hDevice, hid);
 }
 
 LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

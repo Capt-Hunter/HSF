@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <mutex>
 
 #include "../camera.h"
 #include "../frame_checks.h"
@@ -130,6 +131,7 @@ struct State {
     bool logged_areas = false;
 };
 State g;
+std::mutex g_mutex;
 
 float fx_of(float aspect) { return 1.0f / (std::tan(0.5f * kAssumedVfov) * aspect); }
 float fy_of() { return 1.0f / std::tan(0.5f * kAssumedVfov); }
@@ -271,9 +273,11 @@ void fit() {
     const int was = g.delay_ms;
     g.delay_ms = kDelayLeastMs + j * kDelayStepMs;
     g.delay = int64_t(g.delay_ms) * (qpc_freq() / 1000);
-    if (g.delay_ms != was)
+    if (g.delay_ms != was) {
+        g.have_last = false;
         logf(Log::info, "camera from HSF's flow: the game turns the picture %d ms after the mouse (%.0f%% of the turns unexplained with that, %.0f%% with none)",
              g.delay_ms, 100.0f * combined[j], 100.0f * none);
+    }
     g.sens_yaw = float(side[j].sens);
     if (up[j].clear >= kFitTurnsUp && up[j].error <= kFitGoodPitch)
         g.sens_pitch = float(up[j].sens);
@@ -553,8 +557,21 @@ void publish(uint32_t index, bool inverted, uint32_t width, uint32_t height) {
 
 bool Learning() { return !g_trusted.load() && g_frame_qpc.load() && ms_since(g_frame_qpc.load()) < 500.0; }
 
+void Reset() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g.samples.reset();
+    g.samples_ok = false;
+    g.samples_failed = false;
+    g.device = nullptr;
+    g.queue = nullptr;
+    g.have_last = false;
+    g.logged_areas = false;
+    g_frame_qpc = 0;
+}
+
 void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* motion, ID3D12Resource* depth, const float scale[2], bool depth_inverted,
            uint32_t index, uint32_t width, uint32_t height, const uint32_t area[4]) {
+    std::lock_guard<std::mutex> lock(g_mutex);
     g_frame_qpc = qpc_now();
     load_saved();
     // Last frame's grid first: it is for an earlier frame and only teaches the sensitivity and whether the picture follows the mouse.
@@ -571,7 +588,7 @@ void Frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* moti
         // game's smaller depth) are then read at the same spot of the picture.
         const bool has_area = area && area[2] && area[3];
         const auto pick = [&](const D3D12_RESOURCE_DESC& d, UINT out[4]) {
-            if (has_area && area[0] + area[2] <= d.Width && area[1] + area[3] <= d.Height) {
+            if (has_area && uint64_t(area[0]) + area[2] <= d.Width && uint64_t(area[1]) + area[3] <= d.Height) {
                 for (int i = 0; i < 4; ++i) out[i] = area[i];
             } else {
                 out[0] = out[1] = 0;
