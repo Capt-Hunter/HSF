@@ -89,7 +89,7 @@ const char* Install(HMODULE reshade_module) {
 
 void Uninstall() {
   if (g_table == nullptr) return;
-  if (g_table[SLOT_ENUM_ADAPTER_BY_LUID] == reinterpret_cast<void*>(&EnumAdapterByLuid)) WriteSlot(reinterpret_cast<void*>(g_reshade_enum));
+  if (SlotStillOurs()) WriteSlot(reinterpret_cast<void*>(g_reshade_enum));
   g_table = nullptr;
   g_done = false;
 }

@@ -136,6 +136,16 @@ int main() {
   hl::Write(hl::HSF, "lost line");
   Check(!Has(ReadAll(path), "lost line"), "no line after Close");
 
+  // WriteRawUnlocked before Open and after Close is a safe no-op, and writes raw bytes while open.
+  hl::WriteRawUnlocked("ignored\r\n", 9);
+  Check(!Has(ReadAll(path), "ignored"), "WriteRawUnlocked: no-op after Close");
+  MarkOtherProcess(path);
+  hl::Open(path.c_str());
+  hl::WriteRawUnlocked("00:00:00.000 [HSF] raw fault line\r\n", 35);
+  Check(std::wstring(hl::Path()) == path, "Path() returns the active log path");
+  hl::Close();
+  Check(Has(ReadAll(path), "raw fault line"), "WriteRawUnlocked: writes raw bytes while open");
+
   DeleteFileW(path.c_str());
   DeleteFileW(previous.c_str());
   RemoveDirectoryW(folder.c_str());

@@ -30,6 +30,8 @@ const wchar_t* PathFromEnvironment(bool this_process_only);
 const wchar_t* Path();
 void Write(const char* part, const char* text);
 void Writef(const char* part, _Printf_format_string_ const char* format, ...);
+// Writes pre-formatted bytes with no lock and no heap allocation, for vectored exception handlers.
+void WriteRawUnlocked(const char* text, size_t length);
 void Close();
 
 // For the tests and the menu.

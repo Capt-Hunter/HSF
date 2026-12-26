@@ -44,8 +44,14 @@ def probe(path):
                           "-of", "json", path], capture_output=True, text=True, check=True).stdout
     j = json.loads(out)
     s = j["streams"][0]
-    num, den = (s.get("avg_frame_rate") or s["r_frame_rate"]).split("/")
-    fps = float(num) / float(den)
+    num_s, den_s = (s.get("avg_frame_rate") or s["r_frame_rate"]).split("/")
+    num, den = float(num_s), float(den_s)
+    if den == 0:
+        num_s, den_s = s["r_frame_rate"].split("/")
+        num, den = float(num_s), float(den_s)
+    if den == 0:
+        raise ValueError(f"Invalid frame rate in {path}")
+    fps = num / den
     return dict(w=int(s["width"]), h=int(s["height"]), fps=fps, duration=float(j["format"]["duration"]))
 
 
@@ -76,6 +82,8 @@ def motion_onset(path, info, t0, t1, pre_vf="", drop=8):
     cw, ch = (info["crop"][2], info["crop"][3]) if info.get("crop") else (info["w"], info["h"])
     w, h = even(cw // drop), even(ch // drop)
     fr = read_frames(path, t0, t1 - t0, w, h, vf=f"{pre_vf}scale={w}:{h}")
+    if len(fr) < 3:
+        return t0
     g = np.stack([f.mean(axis=2) for f in fr]).astype(np.float32)
     d = np.abs(g[2:] - g[:-2]).mean(axis=(1, 2))
     base = d[: max(10, int(info["fps"] * 0.4))]
@@ -87,6 +95,8 @@ def motion_onset(path, info, t0, t1, pre_vf="", drop=8):
 def auto_crop(path, info, start, dur, drop=4, pad=0.35):
     w, h = even(info["w"] // drop), even(info["h"] // drop)
     fr = read_frames(path, start, dur, w, h, vf=f"scale={w}:{h}")
+    if not fr:
+        return 0, 0, even(info["w"]), even(info["h"])
     g = np.stack([f.mean(axis=2) for f in fr]).astype(np.float32)
     act = g.std(axis=0)
     mask = act > max(6.0, 0.35 * act.max())

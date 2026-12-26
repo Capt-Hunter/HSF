@@ -124,6 +124,13 @@ int main() {
   Check(st::Allowed("F"), "safe try off: F was never marked");
   Check(!st::Allowed("E"), "safe try back on: E's old mark now turns it off");
 
+  // Backwards clock must not underflow and clear a fresh mark.
+  st::InitForTest(file.c_str(), nullptr, GONE_PID, 5000);
+  st::Begin("K");
+  st::Tick(500);
+  st::InitForTest(file.c_str(), nullptr, GetCurrentProcessId(), 5000);
+  Check(!st::Allowed("K"), "backwards clock: mark stays in place and is not cleared by underflow");
+
   DeleteFileW(file.c_str());
   std::printf(g_failures == 0 ? "all passed\n" : "%d FAILED\n", g_failures);
   return g_failures == 0 ? 0 : 1;

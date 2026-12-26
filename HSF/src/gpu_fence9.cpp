@@ -321,6 +321,10 @@ void Stop() {
     if (Completed(g.game) < g.game.value) SignalFromCpu(g.game.object, g.game.value);
   }
   if (g.ready && g.bridge != nullptr && g.bridge->GetCompletedValue() < g.bridge_value) SignalFromCpu(g.bridge_on9, g.bridge_value);
+  if (g.ready) {
+    for (KmtFence& f : g.joined)
+      if (f.value != 0 && Completed(f) < f.value) SignalFromCpu(f.object, f.value);
+  }
   g.ready = false;
   if (g.destroy != nullptr) {
     DestroyKmt(g.bridge_on9);

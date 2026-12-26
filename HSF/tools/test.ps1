@@ -70,11 +70,12 @@ foreach ($arch in $arches) {
 if ($withHelper -and ($arches -contains 'x86')) {
   $log = "$logs\helper_exit.txt"
   $text = @(& powershell -NoProfile -File "$PSScriptRoot\helper_exit_test.ps1" 2>&1 | ForEach-Object { "$_" })
+  $helperExit = $LASTEXITCODE
   $text | Set-Content $log
   $cases = @($text | Where-Object { $_ -match 'game killed after' })
-  $slow = @($cases | Where-Object { $_ -match 'STILL ALIVE' -or ($_ -match 'gone (\d+) ms' -and [int]$Matches[1] -gt 5000) })
+  $slow = @($cases | Where-Object { $_ -match 'STILL ALIVE|FAILED' -or ($_ -match 'gone (\d+) ms' -and [int]$Matches[1] -gt 5000) })
   if ($cases.Count -eq 0) { Report 'helper_exit' $false "no results (log: $log)" }
-  elseif ($slow.Count -gt 0) { Report 'helper_exit' $false "$($slow.Count) of $($cases.Count) cases slow or alive (log: $log)" }
+  elseif ($helperExit -ne 0 -or $slow.Count -gt 0) { Report 'helper_exit' $false "$($slow.Count) of $($cases.Count) cases failed, slow or alive (exit $helperExit, log: $log)" }
   else { Report 'helper_exit' $true "$($cases.Count) cases, helper gone each time" }
 }
 
