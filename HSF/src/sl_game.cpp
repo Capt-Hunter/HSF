@@ -869,6 +869,8 @@ thread_local int t_dlss_evaluates = 0;  // InGameDlssEvaluate
 sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const sl::BaseStructure** inputs, uint32_t count, sl::CommandBuffer* cmd) {
   InFlight in_flight;
   g_last_frame.store(&frame, std::memory_order_relaxed);
+  const bool dlss = feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR;
+  bool saw_mv_or_depth_tag = false;
   {
     Lock lock;
     const uint32_t token = SafeToken(&frame);
@@ -909,6 +911,10 @@ sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const 
         vp = SafeViewport(static_cast<const sl::ViewportHandle*>(input));
         if (log_call) Line("  viewport %u", vp);
       } else if (base.structType == sl::ResourceTag::s_structType) {
+        sl::BufferType tag_type{};
+        if (SafeCopy(&tag_type, &static_cast<const sl::ResourceTag*>(input)->type, sizeof(tag_type)) &&
+            (tag_type == sl::kBufferTypeMotionVectors || tag_type == sl::kBufferTypeDepth))
+          saw_mv_or_depth_tag = true;
         SeeTag(KIND_EVALUATE, vp, static_cast<const sl::ResourceTag*>(input), cmd != nullptr);
       } else if (log_call) {
         LogGuid("  input", base.structType, base.structVersion);
@@ -916,7 +922,7 @@ sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const 
     }
     Summary();
   }
-  if (g_drive.load(std::memory_order_relaxed)) {
+  if (g_drive.load(std::memory_order_relaxed) && (dlss || saw_mv_or_depth_tag)) {
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG last = g_last_evaluate.exchange(now, std::memory_order_relaxed);
     if (now - last <= EVALUATE_GONE_MS) {
@@ -933,7 +939,6 @@ sl::Result HookEvaluate(sl::Feature feature, const sl::FrameToken& frame, const 
     g_evaluate_streak.fetch_add(1, std::memory_order_relaxed);
     TagForGeneration(frame, inputs, count, cmd);
   }
-  const bool dlss = feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR;
   if (dlss) ++t_dlss_evaluates;
   const sl::Result result = g_real_evaluate(feature, frame, inputs, count, cmd);
   if (dlss) --t_dlss_evaluates;
@@ -1429,23 +1434,29 @@ void* HandOutOptions(void* real) {
     Line("Streamline asked DLSS-G's plugin for slDLSSGSetOptions (%p): no memory for HSF's stub, DLSS-G's own handed out", real);
     return real;
   }
-  g_real_dlssg_options = reinterpret_cast<SetDlssgOptionsFn>(real);  // ready before any call can arrive
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-  if (g_options_relay == nullptr) {
-    WriteAbsoluteJump(relay, reinterpret_cast<const void*>(&HookDlssgOptions));
-    FlushInstructionCache(GetCurrentProcess(), relay, 16);
-  } else {
-    PointRelay(relay, reinterpret_cast<const void*>(&HookDlssgOptions));
+  {
+    OptionsLock options_lock;
+    g_real_dlssg_options = reinterpret_cast<SetDlssgOptionsFn>(real);  // ready before any call can arrive
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_options_relay == nullptr) {
+      WriteAbsoluteJump(relay, reinterpret_cast<const void*>(&HookDlssgOptions));
+      FlushInstructionCache(GetCurrentProcess(), relay, 16);
+    } else {
+      PointRelay(relay, reinterpret_cast<const void*>(&HookDlssgOptions));
+    }
+    g_options_relay = relay;
   }
-  g_options_relay = relay;
   uint8_t* stub = ModuleCave(real, 14);
   if (stub != nullptr && !WriteStub(stub, relay)) stub = nullptr;
   if (stub == nullptr) {
     stub = relay;
     Line("DLSS-G's module has no free bytes for HSF's stub: HSF's relay handed out, in no module (tools that look up the function's module, as ReLimiter does, do not see HSF's options)");
   }
-  g_options_stub = stub;
-  g_plugin_route.store(true);
+  {
+    OptionsLock options_lock;
+    g_options_stub = stub;
+    g_plugin_route.store(true);
+  }
   wchar_t value[64];
   std::swprintf(value, 64, L"%p %p %p", static_cast<void*>(stub), real, static_cast<void*>(relay));
   SetEnvironmentVariableW(STUB_VARIABLE, value);
@@ -1473,12 +1484,15 @@ void AdoptOptionsStub() {
   if (fields == 2) relay = stub;  // a build of HSF that handed out the relay itself
   if (fields < 2 || !CodeStillThere(stub) || !CodeStillThere(real) || !CodeStillThere(relay) || !SafeCopy(head, relay, sizeof(head))) return;
   if (head[0] != 0xFF || head[1] != 0x25 || head[2] != 0 || head[3] != 0 || head[4] != 0 || head[5] != 0) return;
-  g_real_dlssg_options = reinterpret_cast<SetDlssgOptionsFn>(real);
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-  g_options_stub = static_cast<uint8_t*>(stub);
-  g_options_relay = static_cast<uint8_t*>(relay);
-  PointRelay(g_options_relay, reinterpret_cast<const void*>(&HookDlssgOptions));
-  g_plugin_route.store(true);
+  {
+    OptionsLock options_lock;
+    g_real_dlssg_options = reinterpret_cast<SetDlssgOptionsFn>(real);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    g_options_stub = static_cast<uint8_t*>(stub);
+    g_options_relay = static_cast<uint8_t*>(relay);
+    PointRelay(g_options_relay, reinterpret_cast<const void*>(&HookDlssgOptions));
+    g_plugin_route.store(true);
+  }
   Line("DLSS-G's slDLSSGSetOptions: HSF's stub from the last load (%p) taken back", stub);
 }
 
@@ -1542,9 +1556,11 @@ void HookPluginCopy(HMODULE module) {
     Line("DLSS-G's plugin at %p not hooked: %s", static_cast<void*>(module), free_slot < 0 ? "no free slot (4 copies already)" : "it has no slGetPluginFunction export");
     return;
   }
-  g_plugin_module[free_slot] = module;
-  safetry::Begin("H1_plugin");
-  if (Install(g_plugin_hooks[free_slot], static_cast<uint8_t*>(function))) Line("DLSS-G's plugin at %p: its slGetPluginFunction is hooked (copy %d)", static_cast<void*>(module), free_slot);
+  if (Install(g_plugin_hooks[free_slot], static_cast<uint8_t*>(function))) {
+    g_plugin_module[free_slot] = module;
+    safetry::Begin("H1_plugin");
+    Line("DLSS-G's plugin at %p: its slGetPluginFunction is hooked (copy %d)", static_cast<void*>(module), free_slot);
+  }
 }
 
 // Under g_lock: every sl.dlss_g.dll loaded is hooked, and copies that went away are dropped (OTA updates can swap one).
@@ -1559,7 +1575,12 @@ void ScanPlugins() {
     for (DWORD m = 0; m < count && !still; ++m) still = modules[m] == g_plugin_module[i];
     if (still) continue;
     Line("DLSS-G's plugin copy %d (%p) was unloaded: dropped", i, static_cast<void*>(g_plugin_module[i]));
-    if (g_plugin_route.load() && g_real_dlssg_options != nullptr && !CodeStillThere(reinterpret_cast<const void*>(g_real_dlssg_options))) g_plugin_route.store(false);
+    if (g_plugin_route.load() && g_real_dlssg_options != nullptr && !CodeStillThere(reinterpret_cast<const void*>(g_real_dlssg_options))) {
+      OptionsLock options_lock;
+      g_plugin_route.store(false);
+      g_options_stub = nullptr;
+      SetEnvironmentVariableW(STUB_VARIABLE, nullptr);
+    }
     g_plugin_module[i] = nullptr;
     g_plugin_real[i] = nullptr;
     g_plugin_hooks[i].installed = false;
@@ -1975,7 +1996,7 @@ static void DriveFrame() {
     if (send == nullptr) return;
     // Through the entry when HSF's hook is on it (the plugin route's stub, or the patch on DLSS-G's code): tools hooked there see HSF's options.
     SetDlssgOptionsFn entry = nullptr;
-    if (g_plugin_route.load(std::memory_order_relaxed) && g_options_stub != nullptr) entry = reinterpret_cast<SetDlssgOptionsFn>(g_options_stub);
+    if (g_plugin_route.load(std::memory_order_relaxed) && g_options_stub != nullptr && CodeStillThere(g_options_stub)) entry = reinterpret_cast<SetDlssgOptionsFn>(g_options_stub);
     else if (options_hook.installed && CodeStillThere(options_hook.target)) entry = reinterpret_cast<SetDlssgOptionsFn>(options_hook.target);
     alignas(16) unsigned char bytes[OPTIONS_BYTES] = {};
     if (g_have_game_options) std::memcpy(bytes, g_game_options, OPTIONS_BYTES);
@@ -1991,9 +2012,11 @@ static void DriveFrame() {
     optimal_width = options.dynamicResWidth;
     optimal_height = options.dynamicResHeight;
     if (entry != nullptr) {
-      t_own_options_call = true;
+      struct OwnOptionsGuard {
+        OwnOptionsGuard() { t_own_options_call = true; }
+        ~OwnOptionsGuard() { t_own_options_call = false; }
+      } own_guard;
       result = entry(viewport, options);
-      t_own_options_call = false;
     } else {
       result = send(viewport, options);
     }
@@ -2096,8 +2119,8 @@ void LogNewCopies() {
   }
 }
 
-// Under g_lock, from Poll. See NO_FRAMES_MOVE_ON_MS.
-void MoveOnWithoutFrames(ULONGLONG now) {
+// Under g_lock, from Poll. See NO_FRAMES_MOVE_ON_MS. current_started comes from calling CopyStarted outside g_lock.
+void MoveOnWithoutFrames(ULONGLONG now, bool current_started) {
   if (g_interposer != g_followed) {
     g_followed = g_interposer;
     g_followed_since = now;
@@ -2105,7 +2128,7 @@ void MoveOnWithoutFrames(ULONGLONG now) {
   if (g_interposer == nullptr || g_frames != 0 || now - g_followed_since < NO_FRAMES_MOVE_ON_MS) return;
   // A copy the game started is the game's, frames or not: a game sends none in its menus or with its own frame generation off (Gothic Remake), and
   // leaving it for that sent HSF round and round between two copies.
-  if (CopyStarted(g_interposer)) return;
+  if (current_started) return;
   const auto tried = [](HMODULE module) {
     for (int i = 0; i < g_no_frame_count; ++i)
       if (g_no_frame_copies[i] == module) return true;
@@ -2191,20 +2214,60 @@ void Poll() {
   // Only this thread's frame loop calls Poll, so the rate limit needs no lock.
   if (now < g_next_poll) return;
   g_next_poll = now + 1000;
+  HMODULE cur_snap = nullptr, picked_snap = nullptr;
+  HMODULE games_snap[8] = {};
+  int games_count = 0;
+  bool need_cur_started = false;
   {
     Lock lock;
     if (!g_started) return;
     Summary();
     ScanPlugins();
     LogNewCopies();
-    MoveOnWithoutFrames(now);
-    const HMODULE module = FindGameInterposer(true);
+    cur_snap = g_interposer;
+    picked_snap = g_picked;
+    if (cur_snap != g_followed) {
+      g_followed = cur_snap;
+      g_followed_since = now;
+    }
+    need_cur_started = cur_snap != nullptr && g_frames == 0 && now - g_followed_since >= NO_FRAMES_MOVE_ON_MS;
+    games_count = GameCopies(games_snap, 8);
+  }
+  // CopyStarted calls into each interposer DLL; keep g_lock released while probing.
+  const bool cur_started = need_cur_started ? CopyStarted(cur_snap) : false;
+  HMODULE started_copy = nullptr;
+  if (picked_snap == nullptr && games_count >= 2) {
+    for (int i = 0; i < games_count; ++i)
+      if (CopyStarted(games_snap[i])) {
+        started_copy = games_snap[i];
+        break;
+      }
+  }
+  {
+    Lock lock;
+    if (!g_started) return;
+    if (g_interposer == cur_snap) MoveOnWithoutFrames(now, cur_started);
+    HMODULE module = FindGameInterposer(false);
+    if (g_picked == nullptr && started_copy != nullptr) {
+      HMODULE all[8];
+      const int all_count = AllInterposers(all, 8);
+      for (int i = 0; i < all_count; ++i)
+        if (all[i] == started_copy) {
+          module = started_copy;
+          break;
+        }
+    }
     if (module != g_interposer) {
       Line("sl.interposer.dll changed: %p to %p", g_interposer, module);
       // Off the old copy first: a hook left in it would lead its callers (another mod's) into the new copy's functions. Removing puts its bytes back, or with
       // someone's jump on top points HSF's relay at the old trampoline, so their calls skip HSF and reach the old copy's own code.
       ForEachHook([](Hook& hook) { Remove(hook); });
       g_interposer = module;
+      g_old_streamline.store(false, std::memory_order_relaxed);
+      g_is_loaded = nullptr;
+      g_is_supported = nullptr;
+      g_last_frame.store(nullptr, std::memory_order_relaxed);
+      g_feature_loaded.store(-1, std::memory_order_relaxed);
       g_asked_features = false;
       g_have_options.store(false);
       g_dlssg_missing_asks.store(0);
@@ -2212,6 +2275,8 @@ void Poll() {
         OptionsLock options_lock;
         g_direct_dlssg_options = nullptr;
         g_get_dlssg_state = nullptr;
+        if (g_plugin_route.load() && (g_real_dlssg_options == nullptr || !CodeStillThere(reinterpret_cast<const void*>(g_real_dlssg_options))))
+          g_plugin_route.store(false);
       }
       if (module != nullptr) HookInterposer(module);
     }
@@ -2596,6 +2661,15 @@ void Stop(bool process_exiting) {
     for (int i = 0; i < 200 && g_in_flight.load(std::memory_order_acquire) != 0; ++i) Sleep(1);
   }
   Lock lock;
+  if (!process_exiting) {
+    g_interposer = nullptr;
+    g_is_loaded = nullptr;
+    g_is_supported = nullptr;
+    g_last_frame.store(nullptr, std::memory_order_relaxed);
+    OptionsLock options_lock;
+    g_direct_dlssg_options = nullptr;
+    g_get_dlssg_state = nullptr;
+  }
   g_log_on = false;
 }
 

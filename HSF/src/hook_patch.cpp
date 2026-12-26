@@ -90,7 +90,8 @@ static uint8_t* AllocateNear(const uint8_t* near_address) {
 }
 
 // A slot in a page near target. Pages stay for good: a thread can still be inside a trampoline when hooks come off, and add-on reloads are few.
-static uint8_t* NearSlotLocked(const uint8_t* target) {
+static uint8_t* NearSlotLocked(const uint8_t* target, CodePage** page_out) {
+  if (page_out != nullptr) *page_out = nullptr;
   for (CodePage& page : g_pages) {
     if (page.base == nullptr) {
       page.base = AllocateNear(target);
@@ -100,10 +101,17 @@ static uint8_t* NearSlotLocked(const uint8_t* target) {
     if (distance > -0x7FF00000LL && distance < 0x7FF00000LL && page.used + SLOT_BYTES <= 4096) {
       uint8_t* const slot = page.base + page.used;
       page.used += SLOT_BYTES;
+      if (page_out != nullptr) *page_out = &page;
       return slot;
     }
   }
   return nullptr;
+}
+
+static uint8_t* NearSlotLocked(const uint8_t* target) { return NearSlotLocked(target, nullptr); }
+
+static void RollbackSlotLocked(CodePage* page, uint8_t* slot) {
+  if (page != nullptr && page->base != nullptr && page->used >= SLOT_BYTES && slot == page->base + page->used - SLOT_BYTES) page->used -= SLOT_BYTES;
 }
 
 void WriteAbsoluteJump(uint8_t* at, const void* to) {
@@ -248,7 +256,12 @@ static bool ChainHotPatch(Hook& hook, uint8_t* target, const char* bytes_text, L
   int32_t old_displacement;
   std::memcpy(&old_displacement, head + 1, 4);
   const uint8_t* const theirs = stub + 5 + old_displacement;
-  uint8_t* const slot = NearSlotLocked(stub);
+  if (!CodeStillThere(theirs)) {
+    Say(out, "hook %s NOT installed at %p: hot-patch jump target %p is not executable memory", hook.name, target, theirs);
+    return false;
+  }
+  CodePage* slot_page = nullptr;
+  uint8_t* const slot = NearSlotLocked(stub, &slot_page);
   if (slot == nullptr) {
     Say(out, "hook %s NOT installed: no memory near %p", hook.name, stub);
     return false;
@@ -258,10 +271,13 @@ static bool ChainHotPatch(Hook& hook, uint8_t* target, const char* bytes_text, L
   WriteAbsoluteJump(trampoline, theirs);
   FlushInstructionCache(GetCurrentProcess(), slot, SLOT_BYTES);
   const int32_t new_displacement = static_cast<int32_t>(slot - (stub + 5));
+  void* const prev_real = *hook.real;
   *hook.real = trampoline;  // ready before any call can arrive
   std::atomic_thread_fence(std::memory_order_seq_cst);
   DWORD old = 0;
   if (!VirtualProtect(stub, 5, PAGE_EXECUTE_READWRITE, &old)) {
+    *hook.real = prev_real;
+    RollbackSlotLocked(slot_page, slot);
     Say(out, "hook %s NOT installed: could not write at %p", hook.name, stub);
     return false;
   }
@@ -316,20 +332,17 @@ static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
   if (length == 0 && safetry::Allowed("H3_decoder")) {
     length = PrologueLengthDecoded(first, 5, fixes, &fix_count);
     decoded = length != 0;
-    if (decoded) safetry::Begin("H3_decoder");
   }
   // Not 8-byte aligned (XeMFG behind MFG-Unlocker's hot-patch, 2 bytes into DLSS-G's generator): the jump cannot go in with one write. Its own safe-try way (H4), so a launch
   // that went down while it was in use turns off only this, not the decoder (before 0.10.3 it shared H3, and XeMFG then failed in every later launch).
-  if (length != 0 && !aligned) {
-    if (safetry::Allowed("H4_unaligned")) safetry::Begin("H4_unaligned");
-    else length = 0;
-  }
+  if (length != 0 && !aligned && !safetry::Allowed("H4_unaligned")) length = 0;
   if (length == 0 || length > 24) {
     if (Adopt(hook, target, out)) return true;
     Say(out, "hook %s NOT installed at %p: starts %s(left alone)", hook.name, target, bytes_text);
     return false;
   }
-  uint8_t* const slot = NearSlotLocked(target);
+  CodePage* slot_page = nullptr;
+  uint8_t* const slot = NearSlotLocked(target, &slot_page);
   if (slot == nullptr) {
     Say(out, "hook %s NOT installed: no memory near %p", hook.name, target);
     return false;
@@ -358,6 +371,7 @@ static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
       continue;
     }
     if (moved > INT32_MAX || moved < INT32_MIN) {
+      RollbackSlotLocked(slot_page, slot);
       Say(out, "hook %s NOT installed at %p: its load cannot reach from the trampoline. Starts %s", hook.name, target, bytes_text);
       return false;
     }
@@ -372,9 +386,14 @@ static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
   hook.patch[0] = 0xE9;
   const int32_t relative = static_cast<int32_t>(slot - (target + 5));
   std::memcpy(hook.patch + 1, &relative, 4);
+  void* const prev_real = *hook.real;
   *hook.real = trampoline;  // ready before any call can arrive
   std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (decoded) safetry::Begin("H3_decoder");
+  if (!aligned) safetry::Begin("H4_unaligned");
   if (!WriteFirstBytes(target, hook.patch)) {
+    *hook.real = prev_real;
+    RollbackSlotLocked(slot_page, slot);
     Say(out, "hook %s NOT installed: could not write at %p", hook.name, target);
     return false;
   }
@@ -385,7 +404,7 @@ static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
   hook.installed = true;
   PublishRelay(hook);
   Say(out, "hook %s installed at %p, moved %zu bytes, %zu loads relative to rip%s%s: %s", hook.name, target, length, fix_count, decoded ? ", measured by the full decoder" : "",
-       aligned ? "" : ", not 8-byte aligned (written in two parts)", bytes_text);
+       aligned ? "" : ((reinterpret_cast<uintptr_t>(target) & 1) == 0 ? ", 2-byte aligned (spin-locked write)" : ", unaligned (copied)"), bytes_text);
   return true;
 }
 
@@ -542,12 +561,15 @@ size_t PrologueLengthDecoded(const uint8_t* code, size_t min_bytes, MovedFix* fi
     const uint8_t op = hs.opcode;
     // A return or a stop before there is room for the patch: the function is too short.
     if (op == 0xC3 || op == 0xC2 || op == 0xCC) return 0;
+    // Reject 0x67 address-size overrides with ModRM disp32/mem forms whose length hde64 misdecodes.
+    if (hs.p_67 != 0 && (hs.flags & F_MODRM) != 0 && hs.modrm_mod == 0 && (hs.modrm_rm == 5 || hs.modrm_rm == 6)) return 0;
     const bool rip_relative = (hs.flags & F_MODRM) != 0 && hs.modrm_mod == 0 && hs.modrm_rm == 5;
     if (rip_relative || (hs.flags & F_RELATIVE) != 0) {
       const bool jump = op == 0xE9;
       const bool call = op == 0xE8;
       const bool far_branch = op == 0x0F && hs.opcode2 >= 0x80 && hs.opcode2 <= 0x8F;  // jcc rel32
-      if ((hs.flags & F_RELATIVE) != 0 && !jump && !call && !far_branch) return 0;  // a short branch (rel8) cannot be moved
+      if ((hs.flags & F_RELATIVE) != 0 && (!jump && !call && !far_branch)) return 0;  // a short branch (rel8) cannot be moved
+      if ((hs.flags & F_RELATIVE) != 0 && ((hs.flags & F_IMM32) == 0 || hs.p_66 != 0)) return 0;  // require plain 32-bit relative offset
       if (count == MAX_RIP_LOADS) return 0;
       size_t immediate = 0;
       if (rip_relative) {
@@ -556,6 +578,7 @@ size_t PrologueLengthDecoded(const uint8_t* code, size_t min_bytes, MovedFix* fi
         else if (hs.flags & F_IMM32) immediate = 4;
         else if (hs.flags & F_IMM64) immediate = 8;
       }
+      if (end < at + 4 + immediate) return 0;
       const size_t disp_at = end - 4 - immediate;
       int32_t displacement;
       std::memcpy(&displacement, code + disp_at, 4);

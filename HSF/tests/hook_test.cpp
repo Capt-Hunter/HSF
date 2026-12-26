@@ -46,6 +46,9 @@ void TestDecoder() {
   Check(Decode({0x8B, 0x05, 0x10, 0, 0, 0}, f, &n) == 6 && n == 1 && f[0].disp_at == 2 && f[0].end == 6, "decoder: mov eax, [rip+d] (not on the short list)");
   Check(Decode({0x80, 0x3D, 0x10, 0, 0, 0, 0x01}, f, &n) == 7 && n == 1 && f[0].disp_at == 2 && f[0].end == 7, "decoder: cmp byte [rip+d], 1 has its displacement before the immediate");
   Check(Decode({0x0F, 0x84, 0xFA, 0xFF, 0xFF, 0xFF}, f, &n) == 0, "decoder: a branch back into the moved bytes is refused");
+  Check(Decode({0x66, 0xE9, 0x10, 0x00, 0x00, 0x00}, f, &n) == 0, "decoder: 0x66-prefixed relative jump is refused");
+  Check(Decode({0x67, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00}, f, &n) == 0, "decoder: 0x67-prefixed mod=0 rm=5 load is refused");
+  Check(Decode({0x67, 0x8B, 0x06, 0x10, 0x00, 0x00, 0x00}, f, &n) == 0, "decoder: 0x67-prefixed mod=0 rm=6 load is refused");
   Check(hsf::slgame::PrologueLength(std::initializer_list<uint8_t>{0x8B, 0x05, 0x10, 0, 0, 0, 0, 0}.begin(), 5) == 0, "short list: does not know mov eax, [rip+d]");
 }
 
