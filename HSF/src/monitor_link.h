@@ -219,11 +219,19 @@ class SetReader {
   template <typename Take>
   void Read(Take take) {
     if (block_ == nullptr && !Open()) return;
-    const uint32_t count = static_cast<uint32_t>(block_->count);
+    uint32_t count = static_cast<uint32_t>(block_->count);
     if (count - taken_ > SetBlock::SLOTS) taken_ = count - SetBlock::SLOTS;
     MemoryBarrier();
-    for (; taken_ != count; ++taken_) {
+    while (taken_ != count) {
       const SetBlock::Slot slot = block_->slots[taken_ % SetBlock::SLOTS];
+      MemoryBarrier();
+      const uint32_t after = static_cast<uint32_t>(block_->count);
+      if (after - taken_ > SetBlock::SLOTS) {
+        taken_ = after - SetBlock::SLOTS;
+        count = after;
+        continue;
+      }
+      ++taken_;
       take(static_cast<Set>(slot.what), static_cast<int>(slot.value));
     }
   }
@@ -235,10 +243,20 @@ class SetReader {
     wchar_t name[48];
     SetBlockName(GetCurrentProcessId(), name);
     mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SetBlock), name);
-    if (mapping_ == nullptr || GetLastError() == ERROR_ALREADY_EXISTS) return false;
+    if (mapping_ == nullptr) return false;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+      CloseHandle(mapping_);
+      mapping_ = nullptr;
+      return false;
+    }
     block_ = static_cast<SetBlock*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SetBlock)));
-    if (block_ != nullptr) block_->magic = MAGIC;
-    return block_ != nullptr;
+    if (block_ == nullptr) {
+      CloseHandle(mapping_);
+      mapping_ = nullptr;
+      return false;
+    }
+    block_->magic = MAGIC;
+    return true;
   }
   HANDLE mapping_ = nullptr;
   SetBlock* block_ = nullptr;

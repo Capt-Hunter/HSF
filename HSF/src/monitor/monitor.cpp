@@ -114,10 +114,15 @@ void TakeFrames() {
     const size_t both = now.size() - fresh;
     if (both <= seen.size() && std::equal(now.begin(), now.begin() + both, seen.end() - both)) break;
   }
-  std::vector<float> sorted = now;
+  std::vector<float> sorted;
+  sorted.reserve(now.size());
+  for (float v : now)
+    if (std::isfinite(v)) sorted.push_back(v);
+  if (sorted.empty()) return;
   std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
   const float median = sorted[sorted.size() / 2];
   for (size_t i = now.size() - fresh; i < now.size(); ++i) {
+    if (!std::isfinite(now[i])) continue;
     g_minute.open.sum += now[i];
     g_minute.open.worst = std::max(g_minute.open.worst, now[i]);
     ++g_minute.open.count;
@@ -340,13 +345,19 @@ void DrawNote(const D2D1_RECT_F& at) {
 void DrawFrames(const D2D1_RECT_F& at) {
   const link::Stats& s = g_view.stats;
   const float width = at.right - at.left, height = at.bottom - at.top;
-  if (s.frame_count < 2) return;
-  std::vector<float> sorted(s.frames, s.frames + s.frame_count);
+  const uint32_t n = std::min(s.frame_count, link::FRAMES);
+  if (n < 2) return;
+  std::vector<float> sorted;
+  sorted.reserve(n);
+  for (uint32_t i = 0; i < n; ++i)
+    if (std::isfinite(s.frames[i])) sorted.push_back(s.frames[i]);
+  if (sorted.empty()) return;
   std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
   const float median = std::max(sorted[sorted.size() / 2], 0.01f), most = median * 2.5f, step = width / static_cast<float>(link::FRAMES - 1);
-  const float x0 = at.right - step * static_cast<float>(s.frame_count - 1);
+  const float x0 = at.right - step * static_cast<float>(n - 1);
   const auto y_of = [&](float ms) { return at.bottom - std::clamp(ms / most, 0.f, 1.f) * height; };
-  for (uint32_t i = 1; i < s.frame_count; ++i) {
+  for (uint32_t i = 1; i < n; ++i) {
+    if (!std::isfinite(s.frames[i - 1]) || !std::isfinite(s.frames[i])) continue;
     const bool hitch = s.frames[i] > median * 2.f || s.frames[i - 1] > median * 2.f;
     Line(x0 + step * static_cast<float>(i - 1), y_of(s.frames[i - 1]), x0 + step * static_cast<float>(i), y_of(s.frames[i]), hitch ? RED : g_view.quiet ? DIM : TEXT,
          1.2f);
@@ -702,6 +713,7 @@ D2D1_RECT_F g_cap_bar{};
 
 int CapAt(float x) {
   const link::Stats& s = g_view.stats;
+  if (s.cap_max <= s.cap_min) return static_cast<int>(s.cap_min);
   const float part = std::clamp((x - g_cap_bar.left) / std::max(g_cap_bar.right - g_cap_bar.left, 1.f), 0.f, 1.f);
   return static_cast<int>(std::lround(static_cast<float>(s.cap_min) + part * static_cast<float>(s.cap_max - s.cap_min)));
 }
@@ -1070,25 +1082,25 @@ bool SavePicture(const wchar_t* path) {
 
 // ---- The window ----
 
-wchar_t g_ini[MAX_PATH] = L"";  // %LOCALAPPDATA%\HSF\monitor.ini: one place for all games
+std::wstring g_ini;  // %LOCALAPPDATA%\HSF\monitor.ini: one place for all games
 
 void FindIni() {
   PWSTR local = nullptr;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
     const std::wstring folder = std::wstring(local) + L"\\HSF";
     CreateDirectoryW(folder.c_str(), nullptr);
-    wcscpy_s(g_ini, (folder + L"\\monitor.ini").c_str());
+    g_ini = folder + L"\\monitor.ini";
   }
   CoTaskMemFree(local);
 }
 
 int ReadNumber(const wchar_t* key, int fallback) {
   wchar_t text[16] = L"";
-  GetPrivateProfileStringW(L"Monitor", key, L"", text, 16, g_ini);
+  GetPrivateProfileStringW(L"Monitor", key, L"", text, 16, g_ini.c_str());
   return text[0] != L'\0' ? _wtoi(text) : fallback;
 }
 
-void WriteNumber(const wchar_t* key, int value) { WritePrivateProfileStringW(L"Monitor", key, std::to_wstring(value).c_str(), g_ini); }
+void WriteNumber(const wchar_t* key, int value) { WritePrivateProfileStringW(L"Monitor", key, std::to_wstring(value).c_str(), g_ini.c_str()); }
 
 RECT g_window_rect{};  // the window's own place, kept while it is full screen
 RECT g_live_rect{};    // the same for the live numbers, kept while the pages have a larger window
@@ -1149,7 +1161,7 @@ void SavePlace(HWND window, bool picked = false) {
     g_home_rect = at;
     g_away = false;
   }
-  WritePrivateProfileStringW(L"Monitor", L"Display", g_home.c_str(), g_ini);
+  WritePrivateProfileStringW(L"Monitor", L"Display", g_home.c_str(), g_ini.c_str());
   WriteNumber(L"X", at.left);
   WriteNumber(L"Y", at.top);
   WriteNumber(L"Width", at.right - at.left);
@@ -1213,7 +1225,7 @@ void PlaceWindow(HWND window, const RECT& to) {
 // stay under the mouse, inside its monitor; after the pages it gets its place back.
 RECT PagesPlace(HWND window, const RECT& live) {
   MONITORINFO info{sizeof(info)};
-  GetMonitorInfoW(MonitorFromRect(&live, MONITOR_DEFAULTTONEAREST), &info);
+  if (!GetMonitorInfoW(MonitorFromRect(&live, MONITOR_DEFAULTTONEAREST), &info)) return live;
   const RECT& work = info.rcWork;
   const Layout now = LiveLayout(live.right - live.left, live.bottom - live.top, false);
   g_pages_clock = Across(now.shape);
@@ -1704,7 +1716,7 @@ RECT StartPlace() {
   const int x = ReadNumber(L"X", 0), y = ReadNumber(L"Y", 0);
   const RECT saved{x, y, x + std::clamp(width, 200, 8000), y + (height > 0 ? std::clamp(height, 150, 8000) : NaturalHeight(width))};
   wchar_t name[160] = L"";
-  GetPrivateProfileStringW(L"Monitor", L"Display", L"", name, 160, g_ini);
+  GetPrivateProfileStringW(L"Monitor", L"Display", L"", name, 160, g_ini.c_str());
   g_home = name;
   g_home_rect = saved;
   if (const HMONITOR home = FindDisplay(g_home)) return MoveOnto(home, saved);
@@ -1724,6 +1736,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   int picture_width = 400, picture_height = 0, picture_seconds = 4;
   int count = 0;
   LPWSTR* const args = CommandLineToArgvW(GetCommandLineW(), &count);
+  struct ArgsGuard {
+    LPWSTR* p;
+    ~ArgsGuard() {
+      if (p != nullptr) LocalFree(p);
+    }
+  } args_guard{args};
   for (int i = 1; args != nullptr && i < count; ++i) {
     const auto next = [&] { return i + 1 < count ? args[i + 1] : L""; };
     if (wcscmp(args[i], L"--picture") == 0 && i + 1 < count) picture = args[i + 1];
@@ -1775,7 +1793,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   FindIni();
-  if (sessions != nullptr) wcscpy_s(g_ini, (std::wstring(sessions) + L"\\monitor.ini").c_str());  // a test keeps off the player's own
+  if (sessions != nullptr) g_ini = std::wstring(sessions) + L"\\monitor.ini";  // a test keeps off the player's own
   g_pinned = ReadNumber(L"OnTop", 1) != 0;
   g_more = ReadNumber(L"MoreControls", 0) != 0;
   g_look.SetColours(static_cast<uint32_t>(ReadNumber(L"Panel", link::COLOURS[0][0])), static_cast<uint32_t>(ReadNumber(L"Accent", link::COLOURS[0][1])));

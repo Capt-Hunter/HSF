@@ -1,5 +1,6 @@
 #include "canvas.h"
 
+#include <cmath>
 #include <cstdio>
 #include <unordered_map>
 
@@ -10,9 +11,12 @@ namespace hsf::canvas {
 bool AddFont(IDWriteFontSetBuilder1* builder, int id) {
   const HRSRC found = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
   if (found == nullptr) return false;
-  const void* const data = LockResource(LoadResource(nullptr, found));
+  const HGLOBAL resource = LoadResource(nullptr, found);
+  const void* const data = resource != nullptr ? LockResource(resource) : nullptr;
+  const DWORD size = SizeofResource(nullptr, found);
+  if (data == nullptr || size == 0) return false;
   ComPtr<IDWriteFontFile> file;
-  return SUCCEEDED(g.loader->CreateInMemoryFontFileReference(g.dwrite.Get(), data, SizeofResource(nullptr, found), nullptr, &file)) &&
+  return SUCCEEDED(g.loader->CreateInMemoryFontFileReference(g.dwrite.Get(), data, size, nullptr, &file)) &&
          SUCCEEDED(builder->AddFontFile(file.Get()));
 }
 
@@ -88,7 +92,7 @@ bool LayOut(const std::wstring& text, float size, bool medium, float limit, ComP
   }
   DWRITE_LINE_METRICS line{};
   UINT32 lines = 0;
-  layout->GetLineMetrics(&line, 1, &lines);
+  if (FAILED(layout->GetLineMetrics(&line, 1, &lines)) || lines == 0) return false;
   *out_width = width;
   *baseline = line.baseline;
   return true;
@@ -170,6 +174,7 @@ void Outline(const D2D1_RECT_F& at, uint32_t rgb) { g.target->DrawRectangle({at.
 
 void DrawLoad(const std::vector<float>& line, const D2D1_RECT_F& at, uint32_t rgb, float most, float fill, size_t places) {
   Line(at.left, at.bottom, at.right, at.bottom, g_look.line);
+  if (!(most > 0.f) || !std::isfinite(most)) return;
   const float step = (at.right - at.left) / static_cast<float>(std::max<size_t>(places, 2) - 1), height = at.bottom - at.top;
   const float x0 = at.right - step * static_cast<float>(line.size()) + step;
   const auto point = [&](size_t i) { return D2D1_POINT_2F{x0 + step * static_cast<float>(i), at.bottom - std::clamp(line[i] / most, 0.f, 1.f) * height}; };
@@ -186,7 +191,7 @@ void DrawLoad(const std::vector<float>& line, const D2D1_RECT_F& at, uint32_t rg
   };
   for (size_t from = 0; from < line.size();) {
     size_t to = from;
-    while (to < line.size() && line[to] >= 0.f) ++to;
+    while (to < line.size() && std::isfinite(line[to]) && line[to] >= 0.f) ++to;
     if (to - from >= 2) {
       if (const auto under = fill > 0.f ? shape(from, to, true) : nullptr) g.target->FillGeometry(under.Get(), Colour(rgb, fill));
       if (const auto over = shape(from, to, false)) g.target->DrawGeometry(over.Get(), Colour(rgb), 1.2f);
