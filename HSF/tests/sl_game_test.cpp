@@ -607,6 +607,21 @@ void TestDrive(sl::Result (*set_loaded)(sl::Feature, bool), EvaluateFn evaluate,
     std::stringstream text;
     text << file.rdbuf();
     Check(Has(text.str(), "again after the game's own options"), "tool: the resend is logged");
+    file.close();
+
+    // Non-DLSS evaluate with no motion/depth tags must not turn generation on by itself.
+    hsf::slgame::Start(log, true);
+    hsf::slgame::SetGeneration(true, 2);
+    Check(hsf::slgame::HookFeatureFunctionForTest("slDLSSGSetOptions", entry), "non-dlss: HSF hooks the entry");
+    g_fake_mode = sl::DLSSGMode::eCount;
+    const sl::BaseStructure* only_vp[] = {&viewport};
+    for (uint32_t i = 0; i < 12; ++i) {
+      token.value = 900 + i;
+      evaluate(sl::kFeatureDLSS_G, token, only_vp, 1, reinterpret_cast<sl::CommandBuffer*>(list.Get()));
+    }
+    hsf::slgame::Poll();
+    Check(g_fake_mode != sl::DLSSGMode::eOn, "non-dlss: evaluate without MV/depth tags does not turn generation on");
+    hsf::slgame::Stop(false);
   }
 }
 
