@@ -39,11 +39,31 @@ def main():
         elif "through the plugin hook: DLSS-G's code is not patched" in line or "HSF's stub from the last load" in line:
             entry = "plugin route stub"
     sets = [l for l in hsf if "HSF sets DLSS-G " in l]
-    timeline = []  # (seconds of the day, HSF has DLSS-G on)
-    for l in sets:
+    timeline = []  # (unwrapped seconds from first log day, HSF has DLSS-G on)
+    first_tod = None
+    prev_tod = None
+    day_offset = 0.0
+
+    def unwrap(h, m, s, ms):
+        nonlocal first_tod, prev_tod, day_offset
+        tod = int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000
+        if first_tod is None:
+            first_tod = tod
+        elif tod < prev_tod - 43200:
+            day_offset += 86400.0
+        prev_tod = tod
+        return tod + day_offset
+
+    reflex_t = None
+    for l in hsf:
         m = re.match(r"(\d+):(\d+):(\d+)\.(\d+)", l)
-        if m:
-            timeline.append((int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000, "DLSS-G ON" in l))
+        if not m:
+            continue
+        t = unwrap(m.group(1), m.group(2), m.group(3), m.group(4))
+        if "HSF sets DLSS-G " in l:
+            timeline.append((t, "DLSS-G ON" in l))
+        if reflex_t is None and "game's slReflexSetOptions" in l:
+            reflex_t = t
     first_on = next((i for i, l in enumerate(sets) if "HSF sets DLSS-G ON" in l), None)
     after_on = sets[first_on:] if first_on is not None else []
     hsf_off = sum(1 for l in after_on if "HSF sets DLSS-G off" in l)
@@ -86,13 +106,11 @@ def main():
     mode_reads = [s for s in rl_after if s[3] and s[4] == 0]
     # ReLimiter's clock (ms from its start) onto HSF's (time of day), from the game's first Reflex call: both log it as it comes.
     offset = None
-    hsf_reflex = next((l for l in hsf if "game's slReflexSetOptions" in l), None)
     rl_reflex = next((l for l in rl if "NvAPI: game SetSleepMode" in l), None)
-    if hsf_reflex and rl_reflex:
-        h = re.match(r"(\d+):(\d+):(\d+)\.(\d+)", hsf_reflex)
+    if reflex_t is not None and rl_reflex:
         r = re.match(r"\[\s*([\d.]+)\]", rl_reflex)
-        if h and r:
-            offset = int(h.group(1)) * 3600 + int(h.group(2)) * 60 + int(h.group(3)) + int(h.group(4)) / 1000 - float(r.group(1)) / 1000
+        if r:
+            offset = reflex_t - float(r.group(1)) / 1000
 
     def hsf_on_at(t):
         state = False

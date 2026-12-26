@@ -246,7 +246,10 @@ bool Make(Lane& lane) {
     for (int i = 0; i < GPU_RING; ++i) {
       HANDLE handle = nullptr;
       hr = g.game->CreateTexture(lane.width, lane.height, 1, D3DUSAGE_RENDERTARGET, lane.copy_format, D3DPOOL_DEFAULT, &lane.shared9[i], &handle);
-      if (FAILED(hr) || handle == nullptr) break;
+      if (FAILED(hr) || handle == nullptr) {
+        if (SUCCEEDED(hr)) hr = E_FAIL;
+        break;
+      }
       hr = lane.shared9[i]->GetSurfaceLevel(0, &lane.shared9_surface[i]);
       if (FAILED(hr)) break;
       hr = g.game->CreateQuery(D3DQUERYTYPE_EVENT, &lane.written[i]);

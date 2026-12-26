@@ -270,6 +270,20 @@ void Run(int samples, int frames) {
   Expect(held > 0, "the lost signal was noticed at all");
   Expect(after == 10, "frames come again after a lost signal");
 
+  // Unbridgeable r32g32_float (D3D11 rejects SHARED_NTHANDLE for it) and GL_RENDERBUFFER (0x8D41) fail gracefully with no GL error.
+  {
+    constexpr GLenum RG32F = 0x8230, RENDERBUFFER = 0x8D41;
+    const uint32_t w32 = static_cast<uint32_t>(width), h32 = static_cast<uint32_t>(height);
+    const GLuint flow32 = DataTexture(RG32F, RG, width, height);
+    const hsf::gl::Source motion32{GL_TEXTURE_2D, flow32, w32, h32, 1, reshade::api::format::r32g32_float};
+    const hsf::gl::Source rb_pic{RENDERBUFFER, 1, w32, h32, 1, reshade::api::format::b8g8r8a8_unorm};
+    hsf::gl::BridgeHudless(rb_pic);
+    const hsf::vk::Frame f = hsf::gl::Bridge(picture, motion32, {});
+    Expect(f.color != nullptr && f.motion == nullptr && glGetError() == GL_NO_ERROR, "unbridgeable r32g32_float and renderbuffer handled cleanly");
+    hsf::gl::Handed(f);
+    glDeleteTextures(1, &flow32);
+  }
+
   hsf::gl::Stop();
   Expect(hsf::gl::Device() == nullptr, "Stop");
   Expect(glGetError() == GL_NO_ERROR, "no OpenGL error left behind");

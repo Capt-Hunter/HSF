@@ -10,6 +10,7 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +75,12 @@ PFN_vkGetPhysicalDeviceProperties g_properties = nullptr;
 std::mutex g_lock;
 std::unordered_map<const void*, int> g_flags;
 std::string g_report;
+std::atomic<int> g_in_flight{0};
+
+struct InFlightGuard {
+  InFlightGuard() { g_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+  ~InFlightGuard() { g_in_flight.fetch_sub(1, std::memory_order_acq_rel); }
+};
 
 // RivaTuner Statistics Server's hooks are in the process. A device made with HSF's additions crashes RTSS's Vulkan overlay in some games
 // (Valheim: the Vulkan loader aborts inside RTSS's hooks), so with RTSS the device is made as the game asked and frames go one frame behind.
@@ -81,6 +88,7 @@ bool RtssIn() { return GetModuleHandleW(L"RTSSHooks64.dll") != nullptr || GetMod
 
 VKAPI_ATTR VkResult VKAPI_CALL OnCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* alloc,
                                               VkDevice* device) {
+  InFlightGuard in_flight;
   if (info == nullptr) return g_original(physical, info, alloc, device);
   if (RtssIn()) {
     const VkResult result = g_original(physical, info, alloc, device);
@@ -138,7 +146,7 @@ const char* HookCreateDevice() {
   if (RtssIn() && FindStub() == nullptr) return "Vulkan device hook: not hooked, RTSS is running (frames one frame behind)";
   if (Stub* const stub = FindStub(); stub != nullptr && stub->hooked == target) {  // an earlier HSF in this process hooked it already
     g_original = reinterpret_cast<PFN_vkCreateDevice>(stub->original);
-    stub->target = reinterpret_cast<void*>(&OnCreateDevice);
+    InterlockedExchangePointer(&stub->target, reinterpret_cast<void*>(&OnCreateDevice));
     g_stub = stub;
     g_target = target;
     return "Vulkan device hook: in again (the hook of an earlier HSF in this process now leads here)";
@@ -153,7 +161,8 @@ const char* HookCreateDevice() {
   }
   stub->original = reinterpret_cast<void*>(g_original);
   stub->hooked = target;
-  stub->target = reinterpret_cast<void*>(&OnCreateDevice);
+  InterlockedExchangePointer(&stub->target, reinterpret_cast<void*>(&OnCreateDevice));
+  MemoryBarrier();  // publish original/hooked/target before magic makes the stub reusable
   stub->magic = STUB_MAGIC;
   if (MH_EnableHook(target) != MH_OK) {
     MH_RemoveHook(target);
@@ -170,7 +179,11 @@ const char* HookCreateDevice() {
 
 void UnhookCreateDevice() {
   if (g_target == nullptr) return;
-  if (g_stub != nullptr) g_stub->target = g_stub->original;  // the hook stays; vkCreateDevice goes straight to the original from now on
+  if (g_stub != nullptr) {
+    // The hook stays; vkCreateDevice goes straight to the original before waiting for active calls to finish.
+    InterlockedExchangePointer(&g_stub->target, g_stub->original);
+    for (int i = 0; i < 200 && g_in_flight.load(std::memory_order_acquire) > 0; ++i) Sleep(1);
+  }
   g_stub = nullptr;
   g_target = nullptr;
 }
@@ -186,11 +199,9 @@ void ForgetDevice(const void* vk_device) {
   g_flags.erase(vk_device);
 }
 
-const char* HookReport() {
+std::string HookReport() {
   std::lock_guard<std::mutex> lock(g_lock);
-  static std::string copy;
-  copy = g_report;
-  return copy.c_str();
+  return g_report;
 }
 
 }  // namespace hsf::vk

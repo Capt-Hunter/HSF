@@ -16,7 +16,7 @@ namespace {
 constexpr const wchar_t* MARK = L"HSF_LOG";
 
 SRWLOCK g_lock = SRWLOCK_INIT;  // exclusive for Open and Close, shared for Write
-HANDLE g_file = INVALID_HANDLE_VALUE;
+HANDLE volatile g_file = INVALID_HANDLE_VALUE;
 wchar_t g_path[MAX_PATH] = L"";
 volatile LONG64 g_bytes = 0;
 volatile LONG g_full = 0;
@@ -75,14 +75,20 @@ std::string FormatLine(const SYSTEMTIME& time, const char* part, const char* tex
 }
 
 const wchar_t* PathFromEnvironment(bool this_process_only) {
-  static wchar_t path[MAX_PATH] = L"";
+  thread_local wchar_t path[MAX_PATH] = L"";
   DWORD pid = 0;
   if (!ReadMark(pid, path, MAX_PATH)) return nullptr;
   if (this_process_only && pid != GetCurrentProcessId()) return nullptr;
   return path;
 }
 
-const wchar_t* Path() { return g_path; }
+const wchar_t* Path() {
+  thread_local wchar_t copy[MAX_PATH] = L"";
+  AcquireSRWLockShared(&g_lock);
+  wcsncpy_s(copy, g_path, _TRUNCATE);
+  ReleaseSRWLockShared(&g_lock);
+  return copy;
+}
 
 void Open(const wchar_t* path) {
   if (path == nullptr || path[0] == L'\0') return;
@@ -101,15 +107,15 @@ void Open(const wchar_t* path) {
   if (fresh) MoveFileExW(path, PreviousPath(path).c_str(), MOVEFILE_REPLACE_EXISTING);
   if (!again) {
     wchar_t mark[MAX_PATH + 16];
-    std::swprintf(mark, std::size(mark), L"%lu|%ls", GetCurrentProcessId(), path);
-    SetEnvironmentVariableW(MARK, mark);
+    if (std::swprintf(mark, std::size(mark), L"%lu|%ls", GetCurrentProcessId(), path) >= 0) SetEnvironmentVariableW(MARK, mark);
   }
-  g_file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                       FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (g_file == INVALID_HANDLE_VALUE) {
+  const HANDLE opened = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (opened == INVALID_HANDLE_VALUE) {
     ReleaseSRWLockExclusive(&g_lock);
     return;
   }
+  InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_file), opened);
   wcsncpy_s(g_path, path, _TRUNCATE);
   InterlockedExchange64(&g_bytes, 0);
   InterlockedExchange(&g_full, 0);
@@ -137,7 +143,7 @@ void Write(const char* part, const char* text) {
   GetLocalTime(&now);
   const std::string line = FormatLine(now, part, text);
   AcquireSRWLockShared(&g_lock);
-  if (g_file != INVALID_HANDLE_VALUE && g_full == 0) {
+  if (g_file != INVALID_HANDLE_VALUE && InterlockedCompareExchange(&g_full, 0, 0) == 0) {
     if (static_cast<unsigned long long>(InterlockedExchangeAdd64(&g_bytes, static_cast<LONG64>(line.size()))) + line.size() <= MAX_BYTES)
       WriteRaw(line);
     else if (InterlockedExchange(&g_full, 1) == 0)
@@ -155,12 +161,18 @@ void Writef(const char* part, const char* format, ...) {
   Write(part, text);
 }
 
+void WriteRawUnlocked(const char* text, size_t length) {
+  if (text == nullptr || length == 0) return;
+  const HANDLE file = static_cast<HANDLE>(InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_file), nullptr, nullptr));
+  if (file == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(file, text, static_cast<DWORD>(length), &written, nullptr);
+}
+
 void Close() {
   AcquireSRWLockExclusive(&g_lock);
-  if (g_file != INVALID_HANDLE_VALUE) {
-    CloseHandle(g_file);
-    g_file = INVALID_HANDLE_VALUE;
-  }
+  const HANDLE file = static_cast<HANDLE>(InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_file), INVALID_HANDLE_VALUE));
+  if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
   ReleaseSRWLockExclusive(&g_lock);
 }
 

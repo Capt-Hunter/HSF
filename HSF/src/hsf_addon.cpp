@@ -231,6 +231,7 @@ hsf::reserve::Governor g_reserve;
 hsf::reserve::LoadReader* const g_load_reader = new hsf::reserve::LoadReader;  // kept for the whole run: its thread uses it
 uint32_t MainMonitorHz();
 void Log(const char* text);
+void FaultLog(const char* text);
 // With no FPS cap set, a Vulkan or OpenGL game with frame generation can send DLSS-G more frames than the monitor shows (Kyty: 62 real x3 on 155 Hz). The
 // helper's pacing then holds the game back unevenly: uneven frame times and latency spikes. Then HSF caps the frames on screen a little below the
 // main monitor's refresh rate. A cap the player sets always wins; below the cap it costs nothing.
@@ -492,7 +493,7 @@ LONG CALLBACK OnFaultAfterShutdown(EXCEPTION_POINTERS* e) {
                           static_cast<LPCWSTR>(e->ExceptionRecord->ExceptionAddress), &module) ||
       !GetModuleFileNameW(module, path, MAX_PATH) || _wcsnicmp(path, g_sl_folder, folder) != 0 || path[folder] != L'\\')
     return EXCEPTION_CONTINUE_SEARCH;
-  Log("game is exiting: a DLL of HSF's Streamline faulted while Windows unloaded it, so the process ends now with the game's exit code");
+  FaultLog("game is exiting: a DLL of HSF's Streamline faulted while Windows unloaded it, so the process ends now with the game's exit code");
   TerminateProcess(GetCurrentProcess(), static_cast<UINT>(g_exit_code));
   return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -546,10 +547,24 @@ wchar_t g_ini_path[MAX_PATH] = L"";
 FILETIME g_ini_time{};
 
 void FindIni(HMODULE module) {
-  GetModuleFileNameW(module, g_ini_path, MAX_PATH);
+  g_ini_path[0] = L'\0';
+  g_sl_folder[0] = L'\0';
+  const DWORD len = GetModuleFileNameW(module, g_ini_path, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) {
+    g_ini_path[0] = L'\0';
+    return;
+  }
   wcscpy_s(g_sl_folder, g_ini_path);
-  if (wchar_t* const slash = wcsrchr(g_ini_path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_ini_path), L"HSF.ini");
-  if (wchar_t* const slash = wcsrchr(g_sl_folder, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_sl_folder), L"HSF_streamline");
+  if (wchar_t* const slash = wcsrchr(g_ini_path, L'\\')) {
+    const size_t avail = static_cast<size_t>(MAX_PATH - (slash + 1 - g_ini_path));
+    if (avail > wcslen(L"HSF.ini")) wcscpy_s(slash + 1, avail, L"HSF.ini");
+    else g_ini_path[0] = L'\0';
+  }
+  if (wchar_t* const slash = wcsrchr(g_sl_folder, L'\\')) {
+    const size_t avail = static_cast<size_t>(MAX_PATH - (slash + 1 - g_sl_folder));
+    if (avail > wcslen(L"HSF_streamline")) wcscpy_s(slash + 1, avail, L"HSF_streamline");
+    else g_sl_folder[0] = L'\0';
+  }
 }
 
 // AUTO SWITCH off, on a route that can read the game's DLSS data: no flow from the first frame on, whether DLSS data has come yet or not, and nothing
@@ -736,9 +751,17 @@ void PollIni() {
     const auto read_rgb = [](const wchar_t* name, uint32_t fallback) {
       wchar_t text[16] = {};
       GetPrivateProfileStringW(L"HSF", name, L"", text, static_cast<DWORD>(std::size(text)), g_ini_path);
-      wchar_t* end = nullptr;
-      const unsigned long v = wcstoul(text, &end, 16);
-      return end == text + 6 && *end == L'\0' ? static_cast<uint32_t>(v) : fallback;
+      uint32_t v = 0;
+      for (int i = 0; i < 6; ++i) {
+        const wchar_t c = text[i];
+        uint32_t d = 0;
+        if (c >= L'0' && c <= L'9') d = static_cast<uint32_t>(c - L'0');
+        else if (c >= L'a' && c <= L'f') d = static_cast<uint32_t>(c - L'a' + 10);
+        else if (c >= L'A' && c <= L'F') d = static_cast<uint32_t>(c - L'A' + 10);
+        else return fallback;
+        v = (v << 4) | d;
+      }
+      return text[6] == L'\0' ? v : fallback;
     };
     g_ui_panel_rgb = read_rgb(L"UiPanel", hsf::ui::DEFAULT_PANEL_RGB);
     g_ui_accent_rgb = read_rgb(L"UiAccent", hsf::ui::DEFAULT_ACCENT_RGB);
@@ -834,6 +857,19 @@ void Log(const char* text) {
   char line[400];
   std::snprintf(line, sizeof(line), "HSF: %s", text);
   reshade::log_message(reshade::log_level::info, line);
+}
+
+// Lock-free and allocation-free logging for vectored exception handlers.
+void FaultLog(const char* text) {
+  if (text == nullptr) return;
+  SYSTEMTIME now{};
+  GetLocalTime(&now);
+  char line[512];
+  const int n = std::snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u [HSF] %s\r\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, text);
+  if (n > 0) hsf::hsflog::WriteRawUnlocked(line, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(line) - 1))));
+  char dbg[520];
+  std::snprintf(dbg, sizeof(dbg), "HSF: %s\n", text);
+  OutputDebugStringA(dbg);
 }
 
 // FrameGenKey, OsdKey and OsdCornerKey, called next to MfgKey on every route. Saved to HSF.ini like a panel change. A route can reach this twice in one
@@ -1021,11 +1057,15 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval
   return hr;
 }
 
-void PatchSlot(void** vtable, size_t slot, void* with) {
+bool PatchSlot(void** vtable, size_t slot, void* with) {
+  MEMORY_BASIC_INFORMATION mbi{};
+  if (VirtualQuery(&vtable[slot], &mbi, sizeof(mbi)) == 0) return false;
+  const bool exec = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
   DWORD old = 0;
-  if (!VirtualProtect(&vtable[slot], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return;
+  if (!VirtualProtect(&vtable[slot], sizeof(void*), exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &old)) return false;
   vtable[slot] = with;
   VirtualProtect(&vtable[slot], sizeof(void*), old, &old);
+  return true;
 }
 
 HMODULE ModuleOf(const void* address) {
@@ -1051,8 +1091,8 @@ void HookNativePresent(effect_runtime* runtime) {
   std::snprintf(text, sizeof(text), "native Present is in %ls (%s)", path, g_native_ok ? "DXGI, using it" : "ReShade's wrapper: presenter disabled");
   Log(text);
   if (!g_native_ok) return;
-  PatchSlot(vtable, PRESENT_SLOT, reinterpret_cast<void*>(&HookedPresent));
-  g_patched_vtable = vtable;
+  if (PatchSlot(vtable, PRESENT_SLOT, reinterpret_cast<void*>(&HookedPresent))) g_patched_vtable = vtable;
+  else Log("native Present vtable patch failed: presenter disabled");
 }
 
 void UnhookNativePresent() {
@@ -3296,6 +3336,33 @@ void LeaveAutoD3d12Route() {
 #endif
 }
 
+struct EffectVarCache {
+  effect_texture_variable flow_depth{};
+  uint32_t flow_depth_reload = 0;
+  ULONGLONG flow_depth_next = 0;
+  effect_texture_variable dlss_depth{};
+  uint32_t dlss_depth_reload = 0;
+  ULONGLONG dlss_depth_next = 0;
+  effect_texture_variable depth9{};
+  uint32_t depth9_reload = 0;
+  ULONGLONG depth9_next = 0;
+  effect_texture_variable vk_depth_semantic{};
+  uint32_t vk_depth_semantic_reload = ~0u;
+  void Clear() {
+    flow_depth = {};
+    flow_depth_reload = 0;
+    flow_depth_next = 0;
+    dlss_depth = {};
+    dlss_depth_reload = 0;
+    dlss_depth_next = 0;
+    depth9 = {};
+    depth9_reload = 0;
+    depth9_next = 0;
+    vk_depth_semantic = {};
+    vk_depth_semantic_reload = ~0u;
+  }
+} g_effect_vars;
+
 #ifdef HSF_SL_GAME
 // A Direct3D 12 game HSF brought Streamline into: this frame's flow and depth go to DLSS-G, in the same place in the frame as on Direct3D 11. Effects have just run, and Streamline's Present is next.
 // What the picture shows, from HSF's panel: 0 the game, 1 depth, 2 motion, as DLSS-G gets them. Not saved: a look, not a setting.
@@ -3307,9 +3374,9 @@ bool g_bring_using_game = false;  // BringFrame sent the game's own DLSS data th
 int g_flow_state = 0;
 
 bool FindFlowAndDepth(effect_runtime* runtime, device* dev, ID3D12Resource** motion_out, ID3D12Resource** depth_out) {
-  static ULONGLONG next_search = 0;
-  static effect_texture_variable depth_variable = {};
-  static uint32_t reload_seen = 0;
+  ULONGLONG& next_search = g_effect_vars.flow_depth_next;
+  effect_texture_variable& depth_variable = g_effect_vars.flow_depth;
+  uint32_t& reload_seen = g_effect_vars.flow_depth_reload;
   if (reload_seen != g_effect_reloads) {
     reload_seen = g_effect_reloads;
     depth_variable = {};
@@ -3385,9 +3452,9 @@ bool FindFlowAndDepth(effect_runtime* runtime, device* dev, ID3D12Resource** mot
 ID3D12Resource* EffectDepthCopy(effect_runtime* runtime, device* dev) {
   const bool without_effects = DlssWithoutEffects(dev->get_api());
   if (!EffectDepthUsable(runtime, "HSF_DepthCopy") || !EffectDepthUsable(runtime, "HSF_Depth")) return nullptr;
-  static effect_texture_variable variable = {};
-  static uint32_t reload_seen = 0;
-  static ULONGLONG next_search = 0;
+  effect_texture_variable& variable = g_effect_vars.dlss_depth;
+  uint32_t& reload_seen = g_effect_vars.dlss_depth_reload;
+  ULONGLONG& next_search = g_effect_vars.dlss_depth_next;
   if (reload_seen != g_effect_reloads) {
     reload_seen = g_effect_reloads;
     variable = {};
@@ -3971,8 +4038,12 @@ bool Reclaim9(void** vtable, size_t slot, void* mine, Fn& real, const char* name
   if (now == mine || now == nullptr) return false;
   wchar_t path[MAX_PATH] = L"?";
   if (const HMODULE owner = ModuleOf(now)) GetModuleFileNameW(owner, path, MAX_PATH);
+  const Fn prev = real;
   real = reinterpret_cast<Fn>(now);
-  PatchSlot(vtable, slot, mine);
+  if (!PatchSlot(vtable, slot, mine)) {
+    real = prev;
+    return false;
+  }
   static int logged = 0;
   if (logged++ < 6) {
     char text[MAX_PATH + 200];
@@ -4035,21 +4106,24 @@ void HookNativePresent9(device* dev) {
   Log(text);
   if (!ok) return;
   g_real_present9 = reinterpret_cast<Present9Fn>(vtable[DEVICE9_PRESENT]);
-  PatchSlot(vtable, DEVICE9_PRESENT, reinterpret_cast<void*>(&HookedPresent9));
+  const bool patched_present = PatchSlot(vtable, DEVICE9_PRESENT, reinterpret_cast<void*>(&HookedPresent9));
   g_real_reset9 = reinterpret_cast<Reset9Fn>(vtable[DEVICE9_RESET]);
-  PatchSlot(vtable, DEVICE9_RESET, reinterpret_cast<void*>(&HookedReset9));
+  const bool patched_reset = patched_present && PatchSlot(vtable, DEVICE9_RESET, reinterpret_cast<void*>(&HookedReset9));
+  if (!patched_present) {
+    Log("DX9 hooks: Present slot patch failed, presenter disabled");
+    return;
+  }
+  if (!patched_reset) Log("DX9 hooks: Reset slot patch failed");
   std::snprintf(text, sizeof(text), "DX9 hooks: Present slot now %p (HSF's %p), Reset slot now %p", vtable[DEVICE9_PRESENT], reinterpret_cast<void*>(&HookedPresent9), vtable[DEVICE9_RESET]);
   Log(text);
   if (is_ex) {
     g_real_present_ex9 = reinterpret_cast<PresentEx9Fn>(vtable[DEVICE9EX_PRESENTEX]);
-    PatchSlot(vtable, DEVICE9EX_PRESENTEX, reinterpret_cast<void*>(&HookedPresentEx9));
-    g_vtable9_ex = true;
+    g_vtable9_ex = PatchSlot(vtable, DEVICE9EX_PRESENTEX, reinterpret_cast<void*>(&HookedPresentEx9));
   }
   if (g_native_swap9 != nullptr) {
     void** const swap_vtable = *reinterpret_cast<void***>(g_native_swap9);
     g_real_swap_present9 = reinterpret_cast<SwapPresent9Fn>(swap_vtable[SWAP9_PRESENT]);
-    PatchSlot(swap_vtable, SWAP9_PRESENT, reinterpret_cast<void*>(&HookedSwapPresent9));
-    g_vtable9_swap = swap_vtable;
+    if (PatchSlot(swap_vtable, SWAP9_PRESENT, reinterpret_cast<void*>(&HookedSwapPresent9))) g_vtable9_swap = swap_vtable;
   }
   g_vtable9 = vtable;
 }
@@ -4066,9 +4140,9 @@ void UnhookNativePresent9() {
 
 // HSF.fx's depth copy and LaunchPad, switched on as needed; the depth copy's D3D9 texture into g_depth9 (nullptr while it is not there).
 void FindDepth9(effect_runtime* runtime, device* dev) {
-  static ULONGLONG next_search = 0;
-  static effect_texture_variable depth_variable = {};
-  static uint32_t reload_seen = 0;
+  ULONGLONG& next_search = g_effect_vars.depth9_next;
+  effect_texture_variable& depth_variable = g_effect_vars.depth9;
+  uint32_t& reload_seen = g_effect_vars.depth9_reload;
   if (reload_seen != g_effect_reloads) {
     reload_seen = g_effect_reloads;
     depth_variable = {};
@@ -4439,8 +4513,8 @@ void UpdatePresenterVk(effect_runtime* runtime, device* dev) {
                                        : "frames handed over in the same frame after a CPU wait for the copies (no shared semaphores on the game's device)");
     Note("presenter on: DLSS Frame Generation (log: HSF.log)");
     if (dev->get_api() == device_api::vulkan) {
-      const char* const hook = hsf::vk::HookReport();
-      Log(hook[0] != '\0' ? hook : "Vulkan device hook: did not see the game's device (HSF's Vulkan layer may still have added the extensions)");
+      const std::string hook = hsf::vk::HookReport();
+      Log(!hook.empty() ? hook.c_str() : "Vulkan device hook: did not see the game's device (HSF's Vulkan layer may still have added the extensions)");
     }
   } else {
     p.refused_window = window;
@@ -4702,8 +4776,8 @@ void VkFrame(effect_runtime* runtime, device* dev, resource target, bool at_pres
   // No game depth: ReShade binds a placeholder (no view, or a tiny texture) to HSF.fx's DEPTH texture, and the copy holds nothing. DLSS-G then
   // gets a constant depth, as in a D3D11 game, instead of a copy of nothing.
   if (g_depth_vk.handle != 0 || !DlssWithoutEffects(dev->get_api())) {
-    static effect_texture_variable depth_semantic = {};
-    static uint32_t reload_seen = ~0u;
+    effect_texture_variable& depth_semantic = g_effect_vars.vk_depth_semantic;
+    uint32_t& reload_seen = g_effect_vars.vk_depth_semantic_reload;
     if (reload_seen != g_effect_reloads || depth_semantic.handle == 0) {
       reload_seen = g_effect_reloads;
       depth_semantic = runtime->find_texture_variable("HSF.fx", "HSFDepth");
@@ -5270,9 +5344,11 @@ LONG CALLBACK OnFault9(EXCEPTION_POINTERS* info) {
   if (g_force_borderless && moved_at != 0 && GetTickCount64() - moved_at < BORDERLESS_CRASH_MS && !borderless_marked.exchange(true)) {
     WritePrivateProfileStringW(L"HSF", L"ForceBorderless", L"0", g_ini_path);
     WritePrivateProfileStringW(L"HSF", L"BorderlessCrash", L"1", g_ini_path);
-    Log("borderless crash rule: the game faulted right after HSF changed its window's size: the next launch keeps the game's own window (ForceBorderless=0). "
-        "The menu (ADVANCED, WINDOW) can try borderless again.");
+    FaultLog("borderless crash rule: the game faulted right after HSF changed its window's size: the next launch keeps the game's own window (ForceBorderless=0). "
+             "The menu (ADVANCED, WINDOW) can try borderless again.");
   }
+  if (!(g_seen.api == device_api::d3d9 || g_native9 != nullptr || g_dx9_ex_asked || g_dx9_device_ex || g_dx9_run_marked))
+    return EXCEPTION_CONTINUE_SEARCH;
   static std::atomic<int> logged{0};
   if (logged++ >= 3) return EXCEPTION_CONTINUE_SEARCH;
   char pending[200] = "none";
@@ -5282,12 +5358,12 @@ LONG CALLBACK OnFault9(EXCEPTION_POINTERS* info) {
                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(at) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))),
                 static_cast<unsigned long long>(info->ExceptionRecord->NumberParameters > 1 ? info->ExceptionRecord->ExceptionInformation[1] : 0),
                 g_dx9_device_ex ? "9Ex" : "plain 9", g_dx9_created.load(), g_dx9_refused.load(), pending);
-  Log(text);
+  FaultLog(text);
   // The 9Ex crash rule, after the first frame: HSF asked for 9Ex, and the game faulted where something it asked the device for was not made.
   static std::atomic<bool> marked{false};
   if (g_dx9_ex_asked && t_create9_pending && !marked.exchange(true)) {
     SaveDx9ExCrash(true);
-    Log("9Ex crash rule: the game faulted on Direct3D 9Ex where a texture or buffer it asked for was not made: the next launch uses plain D3D9 (slower copies). The menu (ADVANCED > CRASH PROTECTION, DX9 9EX) can turn 9Ex back on.");
+    FaultLog("9Ex crash rule: the game faulted on Direct3D 9Ex where a texture or buffer it asked for was not made: the next launch uses plain D3D9 (slower copies). The menu (ADVANCED > CRASH PROTECTION, DX9 9EX) can turn 9Ex back on.");
   }
   return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -5462,6 +5538,7 @@ void ResetDeviceState(device* dev) {
   g_motion_pick.ForgetDevice(dev);
 }
 void ResetRuntimeState(effect_runtime* runtime) {
+  g_effect_vars.Clear();
   DropHeldDepth(runtime);
   g_depth_state.Forget(runtime);
   g_motion_pick.ForgetRuntime(runtime);
@@ -6218,7 +6295,9 @@ const OlderCardMod& OlderCardModNow() {
   if (now - last_read > 1000) {
     last_read = now;
     std::wstring game = g_ini_path;
-    game.resize(game.find_last_of(L'\\'));
+    const size_t slash = game.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return mod;
+    game.resize(slash);
     // In a D3D11 64-bit game both the game and HSF's helper may load it, but only the copy that found DLSS-G does anything.
     OlderCardMod in_game, in_helper;
     const bool game_live = ReadOlderCardMod(game + L"\\RTXMFG-Universal.status.json", &in_game);
@@ -6618,7 +6697,9 @@ const char* MfgUnlockerMissing() {
     wchar_t exe[MAX_PATH] = L"";
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring game = exe;
-    game.resize(game.find_last_of(L'\\'));
+    const size_t slash = game.find_last_of(L'\\');
+    if (slash != std::wstring::npos) {
+      game.resize(slash);
     // dlssg_for_sm86 (RTX 30) is the other way to DLSS-G on these cards: its own folder next to the game.
     if (GetFileAttributesW((game + L"\\dlssg_sm86\\backend\\sm86_backend.dll").c_str()) == INVALID_FILE_ATTRIBUTES) {
       std::wstring file = MfgUnlockerFileIn(game);
@@ -6631,6 +6712,7 @@ const char* MfgUnlockerMissing() {
         std::snprintf(text, sizeof(text), "MFG-Unlocker is next to the game as %ls but did not load. In D3D12 games it loads only as version.dll: rename it to version.dll.", file.c_str());
       else
         std::snprintf(text, sizeof(text), "MFG-Unlocker (%ls) is installed but did not load. Use its 64-bit build, and tick Unblock in the file's Properties.", file.c_str());
+    }
     }
   }
   if (missing != was || missing) {
@@ -7963,11 +8045,17 @@ std::string LogTail(const std::wstring& path, size_t bytes) {
   const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
   if (file == INVALID_HANDLE_VALUE) return {};
   LARGE_INTEGER size{};
-  GetFileSizeEx(file, &size);
+  if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) {
+    CloseHandle(file);
+    return {};
+  }
   const LONGLONG start = std::max<LONGLONG>(0, size.QuadPart - static_cast<LONGLONG>(bytes));
   LARGE_INTEGER at{};
   at.QuadPart = start;
-  SetFilePointerEx(file, at, nullptr, FILE_BEGIN);
+  if (!SetFilePointerEx(file, at, nullptr, FILE_BEGIN)) {
+    CloseHandle(file);
+    return {};
+  }
   std::string text(static_cast<size_t>(size.QuadPart - start), '\0');
   DWORD got = 0;
   if (!text.empty()) ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &got, nullptr);
@@ -8241,13 +8329,21 @@ void DockMenuWithReShade() {
 
 // The footer's Discord logo: opens HSF's forum channel on the RenoDX Discord server (a public server, so the link works without an invite) in
 // the default browser. Nothing is sent but the link. On its own thread, as the shell may take a moment and must not hold up the frame.
+DWORD WINAPI OpenDiscordForumThread(void* param) {
+  const HMODULE self = static_cast<HMODULE>(param);
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  ShellExecuteW(nullptr, L"open", L"https://discord.com/channels/1408098019194310818/1569830264635523164", nullptr, nullptr, SW_SHOWNORMAL);
+  if (SUCCEEDED(com)) CoUninitialize();
+  FreeLibraryAndExitThread(self, 0);
+}
+
 void OpenDiscordForum() {
   Log("menu: Discord logo clicked, opening the HSF forum in the browser");
-  std::thread([] {
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    ShellExecuteW(nullptr, L"open", L"https://discord.com/channels/1408098019194310818/1569830264635523164", nullptr, nullptr, SW_SHOWNORMAL);
-    if (SUCCEEDED(com)) CoUninitialize();
-  }).detach();
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&OpenDiscordForumThread), &self)) return;
+  const HANDLE thread = CreateThread(nullptr, 0, &OpenDiscordForumThread, self, 0, nullptr);
+  if (thread == nullptr) FreeLibrary(self);
+  else CloseHandle(thread);
 }
 
 // ---- FG ENGINE (HSF.ini FgEngine, xmx.h): DLSS-G or the EXPERIMENTAL XeMFG. The engine is read once at start, so the row's pick applies on the
@@ -10319,15 +10415,19 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
       // HSF.log next to HSF.ini: fresh for this game run, the last one kept as HSF.previous.log (hsf_log.h).
       if (g_ini_path[0] != L'\0') {
         std::wstring log_path = g_ini_path;
-        log_path.resize(log_path.find_last_of(L'\\') + 1);
+        const size_t slash = log_path.find_last_of(L'\\');
+        log_path.resize(slash == std::wstring::npos ? 0 : slash + 1);
         hsf::hsflog::Open((log_path + L"HSF.log").c_str());
       }
 #ifdef HSF_SL_GAME
       // FgEngine (EXPERIMENTAL XeMFG, xmx.h): read once, a change needs a restart. The Intel files are looked for in HSF_streamline, then next to HSF.ini.
       if (g_ini_path[0] != L'\0') {
         std::wstring folder = g_ini_path;
-        folder.resize(folder.find_last_of(L'\\'));
-        hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(), &Log);
+        const size_t slash = folder.find_last_of(L'\\');
+        if (slash != std::wstring::npos) {
+          folder.resize(slash);
+          hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(), &Log);
+        }
       }
 #endif
       {
@@ -10439,13 +10539,19 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
 #endif
       if (reserved == nullptr) hsf::vk::UnhookCreateDevice();  // ReShade unloads the add-on but the game goes on: no hook into a freed HSF
       if (reserved == nullptr) hsf::dxgiguard::Uninstall();    // the same for ReShade's DXGI factory
-      UnhookNativePresent();
-      UnhookNativePresent9();
+      if (reserved == nullptr) {
+        UnhookNativePresent();
+        UnhookNativePresent9();
+      }
       ClearDx9Run();  // a normal exit (a crash never gets here): the 9Ex crash rule must not count it
       hsf::safetry::ClearAll();  // the same for the safe-try marks
-      if (g_fault9_handler != nullptr) RemoveVectoredExceptionHandler(g_fault9_handler);
-      hsf::hsflog::Write(hsf::hsflog::HSF, reserved != nullptr ? "game is closing" : "HSF unloaded (the game goes on)");
-      hsf::hsflog::Close();
+      if (reserved == nullptr) {
+        if (g_fault9_handler != nullptr) RemoveVectoredExceptionHandler(g_fault9_handler);
+        hsf::hsflog::Write(hsf::hsflog::HSF, "HSF unloaded (the game goes on)");
+        hsf::hsflog::Close();
+      } else {
+        FaultLog("game is closing");
+      }
       reshade::unregister_addon(module);
       break;
   }

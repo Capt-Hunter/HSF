@@ -147,7 +147,8 @@ void Setup(const wchar_t* file, LogFunction log, uint32_t pid) {
   g_log = log;
   g_pid = pid;
   wchar_t exe[MAX_PATH] = L"";
-  GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  const DWORD exe_length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (exe_length == 0 || exe_length >= MAX_PATH) exe[0] = L'\0';
   const wchar_t* const slash = std::wcsrchr(exe, L'\\');
   wcsncpy_s(g_section, slash != nullptr ? slash + 1 : exe, _TRUNCATE);
   for (Path& p : g_paths) p = Path{};
@@ -326,13 +327,13 @@ void Begin(const char* name) {
 
 void Tick(uint64_t now_ms) {
   if (now_ms == 0) now_ms = GetTickCount64();
-  // Cheap check first: no lock unless a mark is due.
+  // Rate-limit the scan under g_lock so test clock changes and concurrent callers never race on s_next.
   static uint64_t s_next = 0;
+  Lock lock;
   if (now_ms < s_next && g_test_now == 0) return;
   s_next = now_ms + 1000;
-  Lock lock;
   for (Path& p : g_paths)
-    if (p.marked && now_ms - p.since >= STABLE_MS) {
+    if (p.marked && now_ms >= p.since && now_ms - p.since >= STABLE_MS) {
       ClearMark(p);
       Say("safe try: %s ran %llu s without trouble", p.name, static_cast<unsigned long long>(STABLE_MS / 1000));
     }

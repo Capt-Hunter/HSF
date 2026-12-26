@@ -421,6 +421,9 @@ DXGI_FORMAT ToDxgi(api::format format) {
 // for example while RTSS keeps HSF's hook out.
 void TrySameFrame() {
   if (g->same_frame) return;
+  // Do not switch sync modes while non-shared frames are still pending on the game's queue.
+  for (const Set& set : g->sets)
+    if (set.vk_id != 0 && !set.handed && !DoneOnVk(set)) return;
   int flags = HookFlags(g->vk_device);
   if (g->device->check_capability(api::device_caps::shared_fence_nt_handle)) flags |= 1;
   const HMODULE layer = GetModuleHandleW(L"hsf_vk_layer64.dll");
@@ -537,7 +540,10 @@ Frame Bridge(api::command_queue* queue, api::resource back_buffer, api::resource
       Problem("the game's queue could not signal the shared fence");
       return out;
     }
-    g->context11->Wait(g->shared_fence.Get(), id);
+    if (FAILED(g->context11->Wait(g->shared_fence.Get(), id))) {
+      Problem("D3D11 could not wait on the shared fence");
+      return out;
+    }
     ++g->next_id;
     ++g->stats.frames;
     set.vk_id = id;

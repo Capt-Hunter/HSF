@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace hsf::vk {
 
@@ -19,6 +20,6 @@ int HookFlags(const void* vk_device);
 // A device goes away (ReShade's destroy_device): its flags go too, so a new device that gets the same handle value does not read them.
 void ForgetDevice(const void* vk_device);
 // The hook's line about the newest device it saw, or "" if none.
-const char* HookReport();
+std::string HookReport();
 
 }  // namespace hsf::vk

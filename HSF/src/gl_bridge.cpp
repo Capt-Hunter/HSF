@@ -26,6 +26,7 @@ constexpr uint64_t CPU_WAIT_NS = 16000000;
 
 // From the OpenGL registry; Windows' gl.h stops at OpenGL 1.1.
 constexpr GLenum FORMAT_RGBA8 = 0x8058, FORMAT_RGB10_A2 = 0x8059, FORMAT_RGBA16F = 0x881A, FORMAT_RG16F = 0x822F, FORMAT_R32F = 0x822E;
+constexpr GLenum TARGET_RENDERBUFFER = 0x8D41;
 constexpr GLenum FRAMEBUFFER_SRGB = 0x8DB9, COLOR_ATTACHMENT0 = 0x8CE0, READ_FRAMEBUFFER = 0x8CA8, READ_FRAMEBUFFER_BINDING = 0x8CAA;
 constexpr GLenum DEDICATED_MEMORY_OBJECT = 0x9581, HANDLE_TYPE_D3D11_IMAGE = 0x958B, HANDLE_TYPE_D3D12_FENCE = 0x9594, D3D12_FENCE_VALUE = 0x9595;
 constexpr GLenum LAYOUT_GENERAL = 0x958D, DEVICE_LUID = 0x9599;
@@ -230,6 +231,7 @@ GLenum ToGl(DXGI_FORMAT format) {
     case DXGI_FORMAT_R16G16B16A16_FLOAT: return FORMAT_RGBA16F;
     case DXGI_FORMAT_R16G16_FLOAT: return FORMAT_RG16F;
     case DXGI_FORMAT_R32_FLOAT: return FORMAT_R32F;
+    // DXGI_FORMAT_R32G32_FLOAT is rejected by D3D11 with D3D11_RESOURCE_MISC_SHARED_NTHANDLE (E_INVALIDARG), so it stays unbridged.
     default: return 0;
   }
 }
@@ -299,6 +301,7 @@ void CopyPicture(const Source& from, const Input& to) {
   const Functions& gl = g->gl;
   const GLint w = static_cast<GLint>(to.width), h = static_cast<GLint>(to.height);
   const PlainBlits plain;
+  if (from.target == TARGET_RENDERBUFFER) return;
   gl.NamedFramebufferTexture(g->draw_frame, COLOR_ATTACHMENT0, to.name, 0);
   if (from.target != WINDOW_TARGET) {
     gl.NamedFramebufferTexture(g->read_frame, COLOR_ATTACHMENT0, from.object, 0);
@@ -468,6 +471,7 @@ Source SourceOf(api::device* device, api::resource resource) {
   if (desc.type != api::resource_type::texture_2d && desc.type != api::resource_type::surface) return s;
   // ReShade's handle: the target above bit 40, the object's name in the low 32.
   s.target = static_cast<uint32_t>(resource.handle >> 40);
+  if (s.target == TARGET_RENDERBUFFER) return Source{};
   s.object = static_cast<uint32_t>(resource.handle & 0xFFFFFFFFu);
   s.width = desc.texture.width;
   s.height = desc.texture.height;
@@ -572,7 +576,10 @@ hsf::vk::Frame Bridge(const Source& picture, const Source& motion, const Source&
   set.d3d_id = 0;
   if (g->same_frame) {
     SignalShared(set, id);
-    g->context11->Wait(g->shared_fence.Get(), id);
+    if (FAILED(g->context11->Wait(g->shared_fence.Get(), id))) {
+      Problem("D3D11 could not wait on the shared fence");
+      return out;
+    }
   } else if (!WaitCopies()) {
     return out;
   }

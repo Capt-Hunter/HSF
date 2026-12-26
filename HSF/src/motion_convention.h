@@ -11,8 +11,8 @@ constexpr const char* CONVENTION_NAMES[CONVENTIONS + 1] = {"none", "uv", "-uv", 
 inline void ConventionScale(int convention, float width, float height, float motion_width, float motion_height, float out[2]) {
   const float sign = convention % 2 == 1 ? 1.f : -1.f;
   const int unit = (convention - 1) / 2;
-  out[0] = convention == 0 ? 0.f : sign * (unit == 0 ? width : unit == 1 ? width / motion_width : 1.f);
-  out[1] = convention == 0 ? 0.f : sign * (unit == 0 ? height : unit == 1 ? height / motion_height : 1.f);
+  out[0] = convention == 0 ? 0.f : sign * (unit == 0 ? width : unit == 1 ? (motion_width > 0.f ? width / motion_width : 0.f) : 1.f);
+  out[1] = convention == 0 ? 0.f : sign * (unit == 0 ? height : unit == 1 ? (motion_height > 0.f ? height / motion_height : 0.f) : 1.f);
 }
 
 }  // namespace hsf::motion
