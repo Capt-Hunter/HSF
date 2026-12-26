@@ -61,7 +61,8 @@ float4 MotionAt(int2 p) {
     const int2 m = int2(MotionSize & 0xffff, MotionSize >> 16);
     p = clamp(int2((float2(p) + 0.5) * float2(m) / float2(Size)), int2(0, 0), m - 1);
   }
-  return Motion.Load(int3(p, 0));
+  const float4 mv = Motion.Load(int3(p, 0));
+  return all(isfinite(mv)) ? mv : float4(0.0, 0.0, 0.0, 0.0);
 }
 
 // Near 1 for two points on one surface, near 0 for two surfaces.

@@ -615,6 +615,7 @@ ID3D11Texture2D* FitMotion(ID3D11Device* device, ID3D11ShaderResourceView* motio
     if (FAILED(MakeShader(device, FIT_MOTION_SHADER, sizeof(FIT_MOTION_SHADER) - 1, nullptr, g_s.fit_shader)) ||
         FAILED(device->CreateBuffer(&constants, nullptr, &g_s.fit_constants))) {
       g_s.fit_shader.Reset();
+      g_s.fit_constants.Reset();
       return nullptr;
     }
   }
@@ -654,6 +655,7 @@ ID3D11Texture2D* FitMotion(ID3D11Device* device, ID3D11ShaderResourceView* motio
                             {static_cast<float>(x), static_cast<float>(y)},
                             smooth ? 1.f : 0.f,
                             upside_down ? 1.f : 0.f};
+  if (g_s.fit_constants == nullptr || !std::isfinite(to_pixels[0]) || !std::isfinite(to_pixels[1])) return nullptr;
   SavedComputeState saved(g_s.context.Get());
   g_s.context->UpdateSubresource(g_s.fit_constants.Get(), 0, nullptr, &values, 0, 0);
   ID3D11Buffer* const constants = g_s.fit_constants.Get();
@@ -672,6 +674,8 @@ ID3D11Texture2D* FitMotion(ID3D11Device* device, ID3D11ShaderResourceView* motio
 
 void Shutdown() {
   g_s = State{};
+  g_failed_device = false;
+  g_failed_on = nullptr;
   g_problem[0] = '\0';
 }
 

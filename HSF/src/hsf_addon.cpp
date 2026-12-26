@@ -4412,10 +4412,11 @@ void UpdatePresenterVk(effect_runtime* runtime, device* dev) {
     stop("presenter restarted: the motion goes over at the back buffer's size from now on (the game's DLSS data was seen)");
     return;
   }
-  if (hsf::dlssg::Running() && window == p.running_window && width == p.running_size[0] && height == p.running_size[1]) return;
+  const uint32_t space = GameColorSpace();
+  if (hsf::dlssg::Running() && window == p.running_window && width == p.running_size[0] && height == p.running_size[1] && space == p.running_space) return;
   if (window == p.refused_window && width == p.refused_size[0] && height == p.refused_size[1]) return;  // failed for this window and size already
   if (hsf::dlssg::Running()) {
-    stop("presenter stopped: the game's window or size changed");
+    stop("presenter stopped: the game's window, size or colour space changed");
     return;
   }
   char error[320] = "";
@@ -4426,7 +4427,7 @@ void UpdatePresenterVk(effect_runtime* runtime, device* dev) {
     std::snprintf(error, sizeof(error), "%s back buffer format %u is not supported yet", ApiName(dev->get_api()), static_cast<unsigned>(desc.texture.format));
   else if (hsf::bridge::Start(dev, error, sizeof(error))) {
     hsf::dlssg::SetOverlayWindow(g_vk_overlay_window);
-    hsf::dlssg::SetColorSpace(GameColorSpace());
+    hsf::dlssg::SetColorSpace(space);
     started = hsf::dlssg::Start(hsf::bridge::Device(), window, width, height, format, g_sl_folder, error, sizeof(error));
   }
   if (started) {
@@ -4434,6 +4435,7 @@ void UpdatePresenterVk(effect_runtime* runtime, device* dev) {
     p.running_window = window;
     p.running_size[0] = width;
     p.running_size[1] = height;
+    p.running_space = space;
     std::snprintf(text, sizeof(text), "DLSS-G presenter started for %s: %ux%u format %u, %s", ApiName(dev->get_api()), width, height, static_cast<unsigned>(desc.texture.format),
                   hsf::bridge::SameFrame() ? "frames handed over in the same frame (shared semaphores on the game's device)"
                                        : "frames handed over in the same frame after a CPU wait for the copies (no shared semaphores on the game's device)");
