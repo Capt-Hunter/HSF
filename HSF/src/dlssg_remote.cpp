@@ -230,11 +230,13 @@ bool Create(Remote& r, ID3D11Device* game_device, HWND window, UINT width, UINT 
     return false;
   }
 
-  // The shared block, named for this process and Start.
+  // The shared block, named for this process and Start (with a monotonic counter to prevent collisions within the same tick).
+  static std::atomic<uint64_t> s_block_seq{0};
   wchar_t name[96];
-  swprintf_s(name, L"Local\\HSF_DLSSG_%lu_%llu", GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
+  swprintf_s(name, L"Local\\HSF_DLSSG_%lu_%llu_%llu", GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()),
+             static_cast<unsigned long long>(s_block_seq.fetch_add(1, std::memory_order_relaxed) + 1));
   r.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(link::Block), name);
-  if (r.mapping == nullptr) return hr = E_FAIL, fail("the shared block");
+  if (r.mapping == nullptr || GetLastError() == ERROR_ALREADY_EXISTS) return hr = E_FAIL, fail("the shared block");
   r.b = static_cast<link::Block*>(MapViewOfFile(r.mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(link::Block)));
   if (r.b == nullptr) return hr = E_FAIL, fail("mapping the shared block");
   std::memset(r.b, 0, sizeof(link::Block));
@@ -557,17 +559,21 @@ void Submit(ID3D11Texture2D* back_buffer, const FrameInputs& inputs) {
   const LONGLONG now = Qpc();
   bool pacing = r.pace_taken != 0 && now >= r.pace_resume;
   double waited_ms = 0;
-  if (pacing && id > 1 && taken < id - 1) {
+  if (pacing && id > 1 && taken != UINT64_MAX && taken < id - 1) {
     if (r.pace_event == nullptr) r.pace_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (r.pace_event != nullptr && SUCCEEDED(r.consumed->SetEventOnCompletion(id - 1, r.pace_event))) {
-      const bool ran_out = WaitForSingleObject(r.pace_event, PACE_WAIT_MS) == WAIT_TIMEOUT;
-      const LONGLONG waited = Qpc() - now;
-      ++g_paced;
-      g_paced_ticks += waited;
-      waited_ms = static_cast<double>(waited) * 1000.0 / static_cast<double>(freq.QuadPart);
-      if (ran_out) {
-        r.pace_resume = Qpc() + freq.QuadPart * PACE_PAUSE_MS / 1000;
-        pacing = false;
+    if (r.pace_event != nullptr) {
+      ResetEvent(r.pace_event);
+      const UINT64 recheck = r.consumed->GetCompletedValue();
+      if (recheck != UINT64_MAX && recheck < id - 1 && SUCCEEDED(r.consumed->SetEventOnCompletion(id - 1, r.pace_event))) {
+        const bool ran_out = WaitForSingleObject(r.pace_event, PACE_WAIT_MS) == WAIT_TIMEOUT;
+        const LONGLONG waited = Qpc() - now;
+        ++g_paced;
+        g_paced_ticks += waited;
+        waited_ms = static_cast<double>(waited) * 1000.0 / static_cast<double>(freq.QuadPart);
+        if (ran_out) {
+          r.pace_resume = Qpc() + freq.QuadPart * PACE_PAUSE_MS / 1000;
+          pacing = false;
+        }
       }
     }
   }
@@ -743,7 +749,7 @@ Stats TakeStats() {
     stats.reflex_available = b->reflex_available != 0;
     stats.camera_source = static_cast<hsf::camera::Source>(b->camera_source);
     stats.camera_share = b->camera_share;
-    stats.camera_locked = b->camera_locked;
+    stats.camera_locked = InterlockedCompareExchange64(&b->camera_locked, 0, 0);
     const uint32_t latencies = take(b->latency_count), latency_us = take(b->latency_sum_us);
     stats.latency_max_ms = static_cast<float>(take(b->latency_max_us)) / 1000.f;
     stats.latency_ms = latencies != 0 ? static_cast<float>(latency_us) / 1000.f / static_cast<float>(latencies) : 0.f;

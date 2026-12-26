@@ -266,7 +266,7 @@ class Scanner {
       }
     }
     const uint32_t frame_budget = BYTES_PER_FRAME * (recording ? RECORD_BUDGET_TIMES : 1);
-    size = std::min(size, frame_budget - std::min(frame_budget, bytes_));
+    size = std::min({size, frame_budget - std::min(frame_budget, bytes_), MAX_WIDTH});
     if (size < 64) {
       ++unread_for_total_;
       return;
@@ -836,8 +836,8 @@ class Chooser {
     last_locked_ = locked_;
     have_last_ = true;
     last_frame_ = frame;
-    last_count_ = std::min(count, CANDIDATES);
-    std::memcpy(last_, candidates, static_cast<size_t>(last_count_) * sizeof(Candidate));
+    last_count_ = (candidates != nullptr && count > 0) ? std::min(count, CANDIDATES) : 0;
+    if (last_count_ > 0) std::memcpy(last_, candidates, static_cast<size_t>(last_count_) * sizeof(Candidate));
     return d;
   }
 

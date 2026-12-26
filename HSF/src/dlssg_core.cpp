@@ -160,9 +160,28 @@ bool MakeSwapChain(Presenter& p, Host& host) {
   void* native = nullptr;
   if (slGetNativeInterface(p.swap.Get(), &native) == sl::Result::eOk && native != nullptr) p.native_swap.Attach(static_cast<IDXGISwapChain*>(native));
   factory->MakeWindowAssociation(p.child.load(), DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
-  for (UINT i = 0; i < BUFFERS; ++i) p.swap->GetBuffer(i, IID_PPV_ARGS(&p.back[i]));
+  for (UINT i = 0; i < BUFFERS; ++i) {
+    if (FAILED(hr = p.swap->GetBuffer(i, IID_PPV_ARGS(&p.back[i])))) {
+      Log("GetBuffer(%u) on the DLSS-G swap chain failed (0x%08lx)", i, hr);
+      return false;
+    }
+  }
   Log("swap chain on the child window: %ux%u format %u, tearing %s", p.width, p.height, static_cast<unsigned>(p.swap_format),
       p.tearing ? "allowed" : "not supported");
+  const auto apply_space = [&](DXGI_COLOR_SPACE_TYPE space) -> HRESULT {
+    UINT support = 0;
+    HRESULT space_hr = p.swap->CheckColorSpaceSupport(space, &support);
+    if (SUCCEEDED(space_hr) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0) {
+      space_hr = p.swap->SetColorSpace1(space);
+      if (SUCCEEDED(space_hr) && p.native_swap) {
+        ComPtr<IDXGISwapChain3> native3;
+        if (SUCCEEDED(p.native_swap.As(&native3))) native3->SetColorSpace1(space);
+      }
+    } else if (SUCCEEDED(space_hr)) {
+      space_hr = E_NOTIMPL;
+    }
+    return space_hr;
+  };
   if (p.hdr) {
     // HDR10 when the display the window is on is in HDR mode, as RenoDX checks it (src/utils/swapchain.hpp); sRGB otherwise.
     ComPtr<IDXGIOutput> output;
@@ -170,17 +189,22 @@ bool MakeSwapChain(Presenter& p, Host& host) {
     DXGI_OUTPUT_DESC1 out{};
     p.pq = SUCCEEDED(p.swap->GetContainingOutput(&output)) && SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&out)) &&
            (out.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || out.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-    const DXGI_COLOR_SPACE_TYPE space = p.pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    UINT support = 0;
-    hr = p.swap->CheckColorSpaceSupport(space, &support);
-    if (SUCCEEDED(hr) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0) hr = p.swap->SetColorSpace1(space);
-    else if (SUCCEEDED(hr)) hr = E_NOTIMPL;
+    DXGI_COLOR_SPACE_TYPE space = p.pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    hr = apply_space(space);
+    if (FAILED(hr) && p.pq) {
+      p.pq = false;
+      space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      hr = apply_space(space);
+    }
+    p.applied_space = SUCCEEDED(hr) ? space : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    p.next_space_check = GetTickCount64() + 2000;
     Log("the game's frame is FP16 (scRGB), which DLSS-G does not take: converted to %s for DLSS-G (display %s, colour space %s: 0x%08lx)",
         p.pq ? "HDR10" : "sRGB", p.pq ? "in HDR mode" : "in SDR mode", p.pq ? "HDR10" : "sRGB", hr);
-  } else if (p.game_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
-    // The game's frame is already HDR (RenoDX's HDR10 output, for one): this swap chain takes the game's colour space, set as RenoDX sets it
-    // (src/utils/swapchain.hpp, ChangeColorSpace).
-    hr = p.swap->SetColorSpace1(p.game_space);
+  } else if (p.game_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && p.game_space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+    // Non-FP16 swap chains cannot accept linear scRGB; validate and apply matching colour space on both wrapper and native swap chains.
+    hr = apply_space(p.game_space);
+    if (SUCCEEDED(hr)) p.applied_space = p.game_space;
+    p.next_space_check = GetTickCount64() + 2000;
     Log("the game's swap chain is in colour space %u: the same on the DLSS-G swap chain (0x%08lx)", static_cast<unsigned>(p.game_space), hr);
   }
   return true;
@@ -271,6 +295,8 @@ void SetDlssgOptions(Presenter& p, bool on, uint32_t frames, bool ui) {
   // MFG-Unlocker changes the frame count from its own menu by rewriting the next slDLSSGSetOptions call, so while it is loaded the same
   // options go again twice a second (quietly): its choice lands within half a second, with no need to turn HSF's frame generation off
   // and on.
+  // Clamp before comparing with p.last_frames so a request above Sl().max_frames does not oscillate off/on every frame.
+  frames = std::clamp(frames, 1u, std::max(1u, Sl().max_frames));
   const ULONGLONG now = GetTickCount64();
   const bool same = p.options_set && p.last_on == on && p.last_frames == frames && p.last_ui == ui;
   if (same && (!MfgUnlockerLoaded() || now - p.options_sent < 500)) return;
@@ -278,13 +304,14 @@ void SetDlssgOptions(Presenter& p, bool on, uint32_t frames, bool ui) {
   // A new frame count while generating left DLSS-G on but generating nothing (harness, 2x -> 4x). Off for one frame first; the next frame's
   // call turns it back on with the new count.
   if (p.options_set && p.last_on && on && p.last_frames != frames) on = false;
+  if (on && (!p.options_set || !p.last_on)) p.compose.ForgetHistory();
   p.options_set = true;
   p.last_on = on;
   p.last_frames = frames;
   p.last_ui = ui;
   sl::DLSSGOptions options{};
   options.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-  options.numFramesToGenerate = std::clamp(frames, 1u, Sl().max_frames);
+  options.numFramesToGenerate = frames;
   options.numBackBuffers = BUFFERS;
   options.mvecDepthWidth = p.input_width != 0 ? p.input_width : p.width;
   options.mvecDepthHeight = p.input_height != 0 ? p.input_height : p.height;
@@ -1267,9 +1294,43 @@ void Run(Presenter& p, Host& host) {
     SetDlssgOptions(p, on && motion && p.watch_pause == 0, std::max(1u, host.Frames()), motion && KeepingOverlaysOut(p, in));
 
     const UINT bi = p.swap->GetCurrentBackBufferIndex();
-    if (p.frame_fence->GetCompletedValue() < p.alloc_value[bi]) {
+    UINT64 done_fence = p.frame_fence->GetCompletedValue();
+    if (done_fence == UINT64_MAX) break;
+    if (done_fence < p.alloc_value[bi]) {
+      ResetEvent(p.frame_event);
       p.frame_fence->SetEventOnCompletion(p.alloc_value[bi], p.frame_event);
       WaitForSingleObject(p.frame_event, 1000);
+      done_fence = p.frame_fence->GetCompletedValue();
+      if (done_fence == UINT64_MAX || done_fence < p.alloc_value[bi]) continue;  // never reset an in-flight command allocator
+    }
+    if (GetTickCount64() >= p.next_space_check) {
+      p.next_space_check = GetTickCount64() + 2000;
+      DXGI_COLOR_SPACE_TYPE want_space = p.applied_space;
+      bool want_pq = p.pq;
+      if (p.hdr) {
+        ComPtr<IDXGIOutput> output;
+        ComPtr<IDXGIOutput6> output6;
+        DXGI_OUTPUT_DESC1 out{};
+        want_pq = SUCCEEDED(p.swap->GetContainingOutput(&output)) && SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&out)) &&
+                  (out.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || out.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+        want_space = want_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      } else if (p.game_space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+        want_space = p.game_space;
+      }
+      if (want_space != p.applied_space) {
+        UINT support = 0;
+        if (SUCCEEDED(p.swap->CheckColorSpaceSupport(want_space, &support)) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0 &&
+            SUCCEEDED(p.swap->SetColorSpace1(want_space))) {
+          if (p.native_swap) {
+            ComPtr<IDXGISwapChain3> native3;
+            if (SUCCEEDED(p.native_swap.As(&native3))) native3->SetColorSpace1(want_space);
+          }
+          p.applied_space = want_space;
+          p.pq = want_pq;
+        } else if (p.hdr && want_pq) {
+          p.pq = false;
+        }
+      }
     }
     // A still picture changes nothing: the motion goes to DLSS-G as it is, never zeroed, and generation never stops for it. Zeroing it made the picture
     // jump between zero and real motion several times a second in scenes that stop and move.
@@ -1316,9 +1377,12 @@ void Run(Presenter& p, Host& host) {
   Log("stopping: DLSS-G off");
   if (p.swap) SetDlssgOptions(p, false, p.last_frames, false);
   queue->Signal(p.consumed.Get(), UINT64_MAX >> 1);
-  queue->Signal(p.frame_fence.Get(), ++p.frame_value);
-  p.frame_fence->SetEventOnCompletion(p.frame_value, p.frame_event);
-  WaitForSingleObject(p.frame_event, 2000);
+  if (p.frame_fence->GetCompletedValue() != UINT64_MAX) {
+    ResetEvent(p.frame_event);
+    queue->Signal(p.frame_fence.Get(), ++p.frame_value);
+    p.frame_fence->SetEventOnCompletion(p.frame_value, p.frame_event);
+    WaitForSingleObject(p.frame_event, 2000);
+  }
   p.nvof.Shutdown();
   Log("stopping: GPU idle, untagging");
   if (p.swap) {
