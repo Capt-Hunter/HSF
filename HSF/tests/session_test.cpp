@@ -261,6 +261,18 @@ int wmain(int argc, wchar_t** argv) {
       ++tried;
       if (Load(cut, &less) && less.ms.size() <= 5900) ++opened;
     }
+    Check(FrameLine(s, 0., 1., 0).empty() && FrameLine(s, 0., 1., -5).empty() &&
+              PcLine(s, &Pc::gpu_load, 0., 1., 0).empty() && PcLine(s, &Pc::gpu_load, 0., 1., -5).empty(),
+          "non-positive graph bucket count returns empty");
+    const std::wstring tiny = folder + L"\\tiny.hsfs";
+    FILE* tf = nullptr;
+    if (_wfopen_s(&tf, tiny.c_str(), L"wb") == 0 && tf != nullptr) {
+      const uint8_t four[4] = {1, 2, 3, 4};
+      std::fwrite(four, 1, sizeof(four), tf);
+      std::fclose(tf);
+    }
+    Session bad;
+    Check(!Load(tiny, &bad), "file smaller than Head rejected cleanly");
     Check(tried > 20 && opened > 10 && opened < tried, "a file cut short opens as far as it goes");
     std::vector<Entry> all = List(folder);
     Check(all.size() == 2 && GetFileAttributesW(cut.c_str()) == INVALID_FILE_ATTRIBUTES, "the list finishes what a crash left");

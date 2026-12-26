@@ -193,6 +193,13 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 40; ++i) Send(pid, Set::cap, i);
     reader.Read(take);
     Check(taken == 2 + static_cast<int>(SetBlock::SLOTS) && last == 39, "a game that fell behind takes the newest");
+    // Duplicate reader for the same process must fail cleanly instead of claiming the existing mapping.
+    SetReader second;
+    int second_taken = 0;
+    second.Read([&](Set, int) { ++second_taken; });
+    Check(second_taken == 0 && Send(pid, Set::cap, 99), "duplicate reader does not take over existing mapping");
+    reader.Read(take);
+    Check(last == 99, "original reader still receives settings");
   }
   Check(!Send(pid, Set::cap, 60), "a game that closed takes no settings");
 

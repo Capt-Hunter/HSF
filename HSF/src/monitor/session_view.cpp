@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -553,9 +554,11 @@ void DrawCompare(float w, float h, float top) {
     Text(row.name, from + 11.f, base, 13.f, DIM);
     for (int k = 0; k < 2; ++k)
       if (g_pair[k]) Text(Reading(row.value[k], L"%.0f"), columns[k], base, 15.f, TEXT, true);
-    if (row.value[0] < 0.f || row.value[1] < 0.f) continue;
+    if (!std::isfinite(row.value[0]) || !std::isfinite(row.value[1]) || row.value[0] < 0.f || row.value[1] < 0.f) continue;
     // Of the rounded numbers, so it is what the two beside it say.
-    const int difference = static_cast<int>(std::lround(row.value[0]) - std::lround(row.value[1]));
+    const double diff = std::clamp(std::round(static_cast<double>(row.value[0])) - std::round(static_cast<double>(row.value[1])),
+                                   static_cast<double>((std::numeric_limits<int>::min)()), static_cast<double>((std::numeric_limits<int>::max)()));
+    const int difference = static_cast<int>(diff);
     Text(difference == 0 ? std::wstring(L"0") : Format(L"%+d", difference), columns[2], base, 15.f, difference == 0 ? DIM : (difference > 0) == row.more_is_better ? GREEN : RED, true);
   }
 
@@ -608,7 +611,9 @@ void SaveCsv() {
   if (folder.empty()) return;
   CreateDirectoryW(folder.c_str(), nullptr);
   const size_t slash = g_open->path.find_last_of(L'\\'), dot = g_open->path.find_last_of(L'.');
-  const std::wstring name = g_open->path.substr(slash + 1, dot - slash - 1) + L".csv";
+  const size_t start = slash == std::wstring::npos ? 0 : slash + 1;
+  const size_t count = (dot == std::wstring::npos || dot <= start) ? std::wstring::npos : dot - start;
+  const std::wstring name = g_open->path.substr(start, count) + L".csv";
   Say(ses::SaveCsv(g_open->s, folder + L"\\" + name) ? L"SAVED IN DOCUMENTS\\HSF" : L"COULD NOT WRITE TO DOCUMENTS\\HSF");
 }
 
@@ -725,6 +730,7 @@ void Click(int id) {
     case SECONDS: return Around(middle, 10.);
     case PREVIOUS:
     case NEXT: {
+      if (!g_open) return;
       // From the picked one, else from the middle of what is shown. A whole session closes in on it.
       const auto& hitches = g_open->s.hitches;
       int to = g_hitch + (id == NEXT ? 1 : -1);
@@ -738,6 +744,7 @@ void Click(int id) {
     case REMOVE: return RemoveOpen();
     case REPORT: return Back();
     case TIMELINE:
+      if (!g_open) return;
       g_page = Page::timeline;
       g_hitch = -1;
       return SetSpan(0., Length());
@@ -754,7 +761,7 @@ void Click(int id) {
 bool Press(int id, float x, float y) {
   if (id != STRIP && id != GRAPH) return false;
   g_dragging = id;
-  if (id == STRIP) {
+  if (id == STRIP && g_strip.right > g_strip.left) {
     // On the part shown it moves from there, elsewhere it comes to the mouse first.
     const double at = static_cast<double>((x - g_strip.left) / (g_strip.right - g_strip.left)) * Length();
     if (at < g_from || at > g_to) Around(at, g_to - g_from);
@@ -767,7 +774,9 @@ bool Press(int id, float x, float y) {
 
 void Drag(float x, float) {
   const double span = g_to - g_from, moved = x - g_grab;
-  const double from = g_dragging == STRIP ? g_grab_from + moved / (g_strip.right - g_strip.left) * Length() : g_grab_from - moved / (g_graph.right - g_graph.left) * span;
+  const double width = g_dragging == STRIP ? (g_strip.right - g_strip.left) : (g_graph.right - g_graph.left);
+  if (width <= 0.) return;
+  const double from = g_dragging == STRIP ? g_grab_from + moved / width * Length() : g_grab_from - moved / width * span;
   SetSpan(from, from + span);
 }
 
@@ -784,11 +793,12 @@ bool Hover(float x, float y) {
 bool Wheel(float notches, float x, float y) {
   if (g_page == Page::list || g_page == Page::compare) {
     const int before = g_scroll;
-    g_scroll -= static_cast<int>(std::lround(notches));
+    const float delta = std::isfinite(notches) ? std::clamp(std::round(notches), -1000.f, 1000.f) : 0.f;
+    g_scroll -= static_cast<int>(delta);
     ClampScroll(static_cast<int>(g_list.size()));
     return g_scroll != before;
   }
-  if (g_page != Page::timeline || y < g_strip.top) return false;
+  if (g_page != Page::timeline || y < g_strip.top || g_graph.right <= g_graph.left || !std::isfinite(notches)) return false;
   // Around the moment under the mouse.
   const double part = std::clamp(static_cast<double>((x - g_graph.left) / (g_graph.right - g_graph.left)), 0., 1.), at = g_from + (g_to - g_from) * part;
   const double span = std::clamp((g_to - g_from) * std::pow(0.8, static_cast<double>(notches)), std::min(LEAST_SPAN, Length()), Length());

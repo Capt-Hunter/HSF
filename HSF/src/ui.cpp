@@ -39,7 +39,7 @@ float CapsWidth(const char* text, float size) {
   float w = 0.f;
   char one[2] = {};
   for (const char* c = text; *c != '\0'; ++c) {
-    one[0] = *c;
+    one[0] = (*c >= 'a' && *c <= 'z') ? static_cast<char>(*c - 'a' + 'A') : *c;
     w += ImGui::CalcTextSize(one).x * ratio + Spacing() * ratio;
   }
   (void)font;
@@ -695,15 +695,22 @@ void Sparkline(const float* values, size_t count, float height) {
   ImDrawList* const draw = ImGui::GetWindowDrawList();
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const float left = LeftEdge(), width = RightEdge() - left;
-  if (count >= 2) {
-    std::vector<float> sorted(values, values + count);
-    std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count / 2), sorted.end());
-    const float top = std::max(sorted[count / 2] * 2.5f, 1.f);
-    std::vector<ImVec2> points(count);
-    const float step = width / static_cast<float>(count - 1);
+  if (values != nullptr && count >= 2) {
+    std::vector<float> sorted;
+    sorted.reserve(count);
     for (size_t i = 0; i < count; ++i)
-      points[i] = ImVec2(left + step * static_cast<float>(i), at.y + height - std::min(values[i] / top, 1.f) * height);
-    draw->AddPolyline(points.data(), static_cast<int>(count), colour::DIM, ImDrawFlags_None, 1.2f);
+      if (std::isfinite(values[i])) sorted.push_back(values[i]);
+    if (!sorted.empty()) {
+      std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
+      const float top = std::max(sorted[sorted.size() / 2] * 2.5f, 1.f);
+      std::vector<ImVec2> points(count);
+      const float step = width / static_cast<float>(count - 1);
+      for (size_t i = 0; i < count; ++i) {
+        const float ratio = std::isfinite(values[i]) ? std::clamp(values[i] / top, 0.f, 1.f) : 0.f;
+        points[i] = ImVec2(left + step * static_cast<float>(i), at.y + height - ratio * height);
+      }
+      draw->AddPolyline(points.data(), static_cast<int>(count), colour::DIM, ImDrawFlags_None, 1.2f);
+    }
   }
   ImGui::Dummy(ImVec2(1.f, height + Font() * 0.2f));
 }
