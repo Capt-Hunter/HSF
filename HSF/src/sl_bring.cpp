@@ -82,6 +82,40 @@ std::atomic<bool> g_tried{false};
 std::atomic<bool> g_up{false};
 std::atomic<bool> g_sl_started{false};  // slInit worked in this process, here or in an earlier load of HSF
 std::atomic<bool> g_shut{false};        // shut down for the exit: nothing more goes to Streamline
+std::atomic<int> g_in_flight{0};
+
+struct InFlightGuard {
+  InFlightGuard() { g_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+  ~InFlightGuard() { g_in_flight.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+struct TlsFlagGuard {
+  bool& flag;
+  bool prev;
+  explicit TlsFlagGuard(bool& f, bool next) : flag(f), prev(f) { flag = next; }
+  ~TlsFlagGuard() { flag = prev; }
+};
+
+template <typename T>
+struct TlsPtrGuard {
+  T*& ptr;
+  T* prev;
+  TlsPtrGuard(T*& p, T* next) : ptr(p), prev(p) { ptr = next; }
+  ~TlsPtrGuard() { ptr = prev; }
+};
+
+bool SafeReadPtr(const void* address, void*& out) {
+  __try {
+    out = *static_cast<void* const volatile*>(address);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+void DrainInFlight() {
+  for (int i = 0; i < 200 && g_in_flight.load(std::memory_order_acquire) > 0; ++i) Sleep(1);
+}
 std::atomic<int> g_init_failed{0};      // what slInit answered when it failed in this process (InitFailed), 0 while it has not
 std::atomic<ID3D12Device*> g_device{nullptr};
 ID3D12Device* g_device_set = nullptr;  // the one Streamline was told about
@@ -339,9 +373,23 @@ bool StartStreamline() {
 bool WriteSlot(void** table, int slot, void* value) {
   DWORD old = 0;
   if (!VirtualProtect(&table[slot], sizeof(void*), PAGE_READWRITE, &old)) return false;
-  table[slot] = value;
+  InterlockedExchangePointer(&table[slot], value);
+  MemoryBarrier();
   VirtualProtect(&table[slot], sizeof(void*), old, &old);
   return true;
+}
+
+bool WriteSlotIfOurs(void** table, int slot, void* expected, void* value) {
+  void* cur = nullptr;
+  if (!SafeReadPtr(&table[slot], cur) || cur != expected) return false;
+  return WriteSlot(table, slot, value);
+}
+
+bool WriteSlotPair(void** table, int s1, void* v1, void* old1, int s2, void* v2) {
+  if (!WriteSlot(table, s1, v1)) return false;
+  if (WriteSlot(table, s2, v2)) return true;
+  WriteSlot(table, s1, old1);
+  return false;
 }
 
 // DLSS-G's own calls on ReShade's device go to the native device under it.
@@ -365,7 +413,7 @@ struct Range {
   uintptr_t begin = 0, end = 0;
   Kind kind = OTHER;
 };
-Range g_ranges[64];
+Range g_ranges[512];
 std::atomic<uint32_t> g_range_count{0};
 SRWLOCK g_range_lock = SRWLOCK_INIT;
 void** g_native_table = nullptr;
@@ -399,7 +447,9 @@ Kind KindAt(uintptr_t address) {
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(address), &module) || module == nullptr) return OTHER;
   const Kind kind = ModuleKind(module);
   const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return OTHER;
   const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(module) + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE) return OTHER;
   AcquireSRWLockExclusive(&g_range_lock);
   const uint32_t now = g_range_count.load(std::memory_order_relaxed);
   bool known = false;
@@ -632,9 +682,11 @@ IDXGIFactory2* FactoryForDevice(ID3D12CommandQueue* queue) {
     Line("DLSS-G on this adapter: %d (0 means supported)", static_cast<int>(supported));
   }
   if (g_sl_factory == nullptr) {
-    t_inside = true;
-    const HRESULT hr = g_sl_create_factory(0, IID_PPV_ARGS(&g_sl_factory));
-    t_inside = false;
+    HRESULT hr = E_FAIL;
+    {
+      TlsFlagGuard inside(t_inside, true);
+      hr = g_sl_create_factory(0, IID_PPV_ARGS(&g_sl_factory));
+    }
     Line("Streamline's factory: 0x%08lx", hr);
     if (FAILED(hr)) g_sl_factory = nullptr;
     if (g_sl_factory != nullptr && g_start_options.manual_hooking) {
@@ -645,9 +697,8 @@ IDXGIFactory2* FactoryForDevice(ID3D12CommandQueue* queue) {
         base->Release();
         Line("Streamline's factory is already its own");
       } else {
-        t_inside = true;
+        TlsFlagGuard inside(t_inside, true);
         const sl::Result upgraded = g_sl_upgrade(reinterpret_cast<void**>(&g_sl_factory));
-        t_inside = false;
         Line("slUpgradeInterface on the factory: %d", static_cast<int>(upgraded));
       }
     }
@@ -980,6 +1031,7 @@ UINT SyncFor(UINT asked) {
 }
 
 HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT sync, UINT flags) {
+  InFlightGuard in_flight;
   if (g_shut.load(std::memory_order_acquire) && swap_chain == g_game_swap_chain.load()) return S_OK;  // Streamline is shut down for the exit
   if (swap_chain != g_game_swap_chain.load() || (flags & DXGI_PRESENT_TEST) != 0) return g_real_present(swap_chain, sync, flags);
   hsf::fp16swap::BeforePresent(swap_chain);
@@ -996,6 +1048,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT sync, UIN
 }
 
 HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* swap_chain, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
+  InFlightGuard in_flight;
   if (g_shut.load(std::memory_order_acquire) && swap_chain == g_game_swap_chain.load()) return S_OK;
   if (swap_chain != g_game_swap_chain.load() || (flags & DXGI_PRESENT_TEST) != 0) return g_real_present1(swap_chain, sync, flags, parameters);
   hsf::fp16swap::BeforePresent(swap_chain);
@@ -1026,7 +1079,8 @@ void CatchPresent(IUnknown* swap_chain) {
   }
   g_real_present = reinterpret_cast<PresentFn>(table[SLOT_PRESENT]);
   g_real_present1 = reinterpret_cast<Present1Fn>(table[SLOT_PRESENT1]);
-  const bool written = WriteSlot(table, SLOT_PRESENT, reinterpret_cast<void*>(&HookPresent)) && WriteSlot(table, SLOT_PRESENT1, reinterpret_cast<void*>(&HookPresent1));
+  const bool written = WriteSlotPair(table, SLOT_PRESENT, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void*>(g_real_present),
+                                     SLOT_PRESENT1, reinterpret_cast<void*>(&HookPresent1));
   Line("following Present on the table %p: %d", table, written ? 1 : 0);
   if (written) g_present_table = table;
 }
@@ -1045,9 +1099,14 @@ IUnknown* RealQueue(IUnknown* queue) {
   void** const words = reinterpret_cast<void**>(queue);
   for (int i = 1; i <= 8; ++i) {
     MEMORY_BASIC_INFORMATION info{};
-    void* const word = words[i];
-    if (VirtualQuery(word, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY)) == 0) continue;
-    void* const table = *static_cast<void**>(word);
+    void* word = nullptr;
+    if (!SafeReadPtr(&words[i], word) || word == nullptr) continue;
+    if (VirtualQuery(word, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
+        (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY)) == 0)
+      continue;
+    if (static_cast<const uint8_t*>(word) + sizeof(void*) > static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize) continue;
+    void* table = nullptr;
+    if (!SafeReadPtr(word, table)) continue;
     const HMODULE owner = owner_of(table);
     if (owner == nullptr || owner == wrapper) continue;
     ID3D12CommandQueue* real = nullptr;
@@ -1085,12 +1144,13 @@ bool Readable(const void* address, size_t bytes) {
 // Where a jump at code leads: a rel32 jump, maybe on to an absolute one (a relay near the module), or an absolute jump in place. Null if code is not a jump.
 const uint8_t* JumpTarget(const uint8_t* code) {
   const auto absolute = [](const uint8_t* at) -> const uint8_t* {
-    if (at[0] != 0xFF || at[1] != 0x25 || !Readable(at, 14)) return nullptr;
+    if (at[0] != 0xFF || at[1] != 0x25 || !Readable(at, 6)) return nullptr;
     int32_t disp = 0;
     std::memcpy(&disp, at + 2, 4);
-    if (disp != 0) return nullptr;
+    const uint8_t* const slot = at + 6 + disp;
+    if (!Readable(slot, sizeof(const uint8_t*))) return nullptr;
     const uint8_t* to = nullptr;
-    std::memcpy(&to, at + 6, 8);
+    std::memcpy(&to, slot, sizeof(to));
     return to;
   };
   if (code[0] == 0xE9) {
@@ -1200,7 +1260,24 @@ void LiftReframework() {
   FindReframeworkJump();
   ForeignJump& j = g_refw_jump;
   if (j.at == nullptr || std::memcmp(j.at, j.jump, j.size) != 0) return;
-  if (hookpatch::WriteCode(j.at, j.original, j.size))
+  bool ok = false;
+  if (j.size <= 8 && (reinterpret_cast<uintptr_t>(j.at) & 7) == 0) {
+    DWORD old = 0;
+    if (VirtualProtect(j.at, 8, PAGE_EXECUTE_READWRITE, &old)) {
+      uint8_t merged[8];
+      std::memcpy(merged, j.at, 8);
+      std::memcpy(merged, j.original, j.size);
+      LONG64 value = 0;
+      std::memcpy(&value, merged, 8);
+      _InterlockedExchange64(reinterpret_cast<volatile LONG64*>(j.at), value);
+      VirtualProtect(j.at, 8, old, &old);
+      FlushInstructionCache(GetCurrentProcess(), j.at, 8);
+      ok = true;
+    }
+  } else {
+    ok = hookpatch::WriteCode(j.at, j.original, j.size);
+  }
+  if (ok)
     Line("REFramework's hook in sl.dlss_g.dll kept lifted: Streamline's own bytes stay in place (REFramework's hook crashes when DLSS-G calls it from Present)");
   else
     Line("REFramework's hook in sl.dlss_g.dll: could not put Streamline's bytes back");
@@ -1220,13 +1297,13 @@ HRESULT ThroughStreamline(IUnknown* factory, IUnknown* queue, UINT game_flags, I
   d3d12_queue->Release();
   HRESULT hr = E_FAIL;
   if (sl_factory != nullptr) {
-    t_inside = true;
-    t_native_factory = factory;
-    g_made_queue = game_queue;
-    LiftReframework();
-    hr = through(sl_factory, game_queue);
-    t_inside = false;
-    t_native_factory = nullptr;
+    {
+      TlsFlagGuard inside(t_inside, true);
+      TlsPtrGuard<IUnknown> native_factory(t_native_factory, factory);
+      LiftReframework();
+      hr = through(sl_factory, game_queue);
+    }
+    if (SUCCEEDED(hr)) g_made_queue = game_queue;
     AfterSwapChain(hr, made != nullptr ? *made : nullptr, game_flags);
   }
   ReleaseSRWLockExclusive(&g_create_lock);
@@ -1248,7 +1325,7 @@ DXGI_SWAP_CHAIN_DESC* ForDlssg(DXGI_SWAP_CHAIN_DESC* desc, DXGI_SWAP_CHAIN_DESC&
 }
 
 HRESULT NativeForHwnd(IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** swap_chain, CreateForHwndFn real) {
-  return ThroughStreamline(factory, queue, desc->Flags, reinterpret_cast<IUnknown**>(swap_chain),
+  return ThroughStreamline(factory, queue, desc != nullptr ? desc->Flags : 0, reinterpret_cast<IUnknown**>(swap_chain),
                            [&](IDXGIFactory2* sl_factory, IUnknown* game_queue) {
                              // The game's own flags. Adding the frame latency waitable for a game that never waits on it turns off the queue limit that holds it back (Red Dead Redemption 2).
                              DXGI_SWAP_CHAIN_DESC1 copy{};
@@ -1258,7 +1335,7 @@ HRESULT NativeForHwnd(IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const 
 }
 
 HRESULT NativeCreate(IDXGIFactory* factory, IUnknown* queue, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap_chain, CreateSwapChainFn real) {
-  return ThroughStreamline(factory, queue, desc->Flags, reinterpret_cast<IUnknown**>(swap_chain),
+  return ThroughStreamline(factory, queue, desc != nullptr ? desc->Flags : 0, reinterpret_cast<IUnknown**>(swap_chain),
                            [&](IDXGIFactory2* sl_factory, IUnknown* game_queue) {
                              DXGI_SWAP_CHAIN_DESC copy{};
                              return sl_factory->CreateSwapChain(game_queue, ForDlssg(desc, copy), swap_chain);
@@ -1277,6 +1354,7 @@ Present1Fn g_shown_real_present1 = nullptr;
 std::atomic<uint64_t> g_shown_count{0};
 
 void ShownPicture(IDXGISwapChain* swap_chain, UINT flags) {
+  if (g_shut.load(std::memory_order_acquire)) return;
   if ((flags & DXGI_PRESENT_TEST) != 0 || static_cast<IUnknown*>(swap_chain) != g_native_swap_chain.load()) return;
   const ShownPictureFn call = g_shown_picture.load();
   if (call == nullptr) return;
@@ -1285,11 +1363,13 @@ void ShownPicture(IDXGISwapChain* swap_chain, UINT flags) {
 }
 
 HRESULT STDMETHODCALLTYPE HookShownPresent(IDXGISwapChain* swap_chain, UINT sync, UINT flags) {
+  InFlightGuard in_flight;
   ShownPicture(swap_chain, flags);
   return g_shown_real_present(swap_chain, sync, flags);
 }
 
 HRESULT STDMETHODCALLTYPE HookShownPresent1(IDXGISwapChain1* swap_chain, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
+  InFlightGuard in_flight;
   ShownPicture(swap_chain, flags);
   return g_shown_real_present1(swap_chain, sync, flags, parameters);
 }
@@ -1306,8 +1386,8 @@ void CatchShownPresent() {
   }
   g_shown_real_present = reinterpret_cast<PresentFn>(table[SLOT_PRESENT]);
   g_shown_real_present1 = reinterpret_cast<Present1Fn>(table[SLOT_PRESENT1]);
-  const bool written = WriteSlot(table, SLOT_PRESENT, reinterpret_cast<void*>(&HookShownPresent)) &&
-                       WriteSlot(table, SLOT_PRESENT1, reinterpret_cast<void*>(&HookShownPresent1));
+  const bool written = WriteSlotPair(table, SLOT_PRESENT, reinterpret_cast<void*>(&HookShownPresent), reinterpret_cast<void*>(g_shown_real_present),
+                                     SLOT_PRESENT1, reinterpret_cast<void*>(&HookShownPresent1));
   Line("Reflex 2: following Present on DXGI's swap chain under Streamline, table %p (Present %s): %d", static_cast<void*>(table),
        Owner(reinterpret_cast<void*>(g_shown_real_present)).c_str(), written ? 1 : 0);
   if (written) g_shown_table = table;
@@ -1326,54 +1406,68 @@ HRESULT KeepNative(HRESULT hr, T** swap_chain) {
 
 // Under the wrapper, on DXGI's own table.
 HRESULT STDMETHODCALLTYPE HookNativeForHwnd(IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** swap_chain) {
+  InFlightGuard in_flight;
   if (t_inside) {
-    g_shown_queue = RealQueue(queue);
-    return KeepNative(g_native_for_hwnd(factory, g_shown_queue.load(), hwnd, desc, fullscreen, output, swap_chain), swap_chain);
+    IUnknown* const real_queue = queue != nullptr ? RealQueue(queue) : nullptr;
+    const HRESULT hr = g_native_for_hwnd(factory, real_queue, hwnd, desc, fullscreen, output, swap_chain);
+    if (SUCCEEDED(hr)) g_shown_queue = real_queue;
+    return KeepNative(hr, swap_chain);
   }
   return NativeForHwnd(factory, queue, hwnd, desc, fullscreen, output, swap_chain, g_native_for_hwnd);
 }
 
 HRESULT STDMETHODCALLTYPE HookNativeCreate(IDXGIFactory* factory, IUnknown* queue, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap_chain) {
+  InFlightGuard in_flight;
   if (t_inside) {
-    g_shown_queue = RealQueue(queue);
-    return KeepNative(g_native_create(factory, g_shown_queue.load(), desc, swap_chain), swap_chain);
+    IUnknown* const real_queue = queue != nullptr ? RealQueue(queue) : nullptr;
+    const HRESULT hr = g_native_create(factory, real_queue, desc, swap_chain);
+    if (SUCCEEDED(hr)) g_shown_queue = real_queue;
+    return KeepNative(hr, swap_chain);
   }
   return NativeCreate(factory, queue, desc, swap_chain, g_native_create);
 }
 
 // On the table of the factory the game holds.
 HRESULT STDMETHODCALLTYPE HookCreateForHwnd(IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** swap_chain) {
+  InFlightGuard in_flight;
   if (t_inside) {
     // Streamline's call down. Its base factory may be the wrapper's: going through that would wrap this swap chain a second time.
-    if (g_native_for_hwnd != nullptr && t_native_factory != nullptr) return KeepNative(g_native_for_hwnd(static_cast<IDXGIFactory2*>(t_native_factory), RealQueue(queue), hwnd, desc, fullscreen, output, swap_chain), swap_chain);
+    if (g_native_for_hwnd != nullptr && t_native_factory != nullptr) return KeepNative(g_native_for_hwnd(static_cast<IDXGIFactory2*>(t_native_factory), queue != nullptr ? RealQueue(queue) : nullptr, hwnd, desc, fullscreen, output, swap_chain), swap_chain);
     return KeepNative(g_real_for_hwnd(factory, queue, hwnd, desc, fullscreen, output, swap_chain), swap_chain);
   }
   HRESULT hr;
   if (g_native_for_hwnd != nullptr) {
-    t_game_queue = queue;
+    TlsPtrGuard<IUnknown> saved_queue(t_game_queue, queue);
     hr = g_real_for_hwnd(factory, queue, hwnd, desc, fullscreen, output, swap_chain);
-    t_game_queue = nullptr;
   } else {
     hr = NativeForHwnd(factory, queue, hwnd, desc, fullscreen, output, swap_chain, g_real_for_hwnd);
   }
-  if (SUCCEEDED(hr) && swap_chain != nullptr) CatchPresent(*swap_chain);
+  if (SUCCEEDED(hr) && swap_chain != nullptr && *swap_chain != nullptr) {
+    AcquireSRWLockExclusive(&g_create_lock);
+    CatchPresent(*swap_chain);
+    ReleaseSRWLockExclusive(&g_create_lock);
+  }
   return hr;
 }
 
 HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* factory, IUnknown* queue, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap_chain) {
+  InFlightGuard in_flight;
   if (t_inside) {
-    if (g_native_create != nullptr && t_native_factory != nullptr) return KeepNative(g_native_create(static_cast<IDXGIFactory*>(t_native_factory), RealQueue(queue), desc, swap_chain), swap_chain);
+    if (g_native_create != nullptr && t_native_factory != nullptr) return KeepNative(g_native_create(static_cast<IDXGIFactory*>(t_native_factory), queue != nullptr ? RealQueue(queue) : nullptr, desc, swap_chain), swap_chain);
     return KeepNative(g_real_create(factory, queue, desc, swap_chain), swap_chain);
   }
   HRESULT hr;
   if (g_native_create != nullptr) {
-    t_game_queue = queue;
+    TlsPtrGuard<IUnknown> saved_queue(t_game_queue, queue);
     hr = g_real_create(factory, queue, desc, swap_chain);
-    t_game_queue = nullptr;
   } else {
     hr = NativeCreate(factory, queue, desc, swap_chain, g_real_create);
   }
-  if (SUCCEEDED(hr) && swap_chain != nullptr) CatchPresent(*swap_chain);
+  if (SUCCEEDED(hr) && swap_chain != nullptr && *swap_chain != nullptr) {
+    AcquireSRWLockExclusive(&g_create_lock);
+    CatchPresent(*swap_chain);
+    ReleaseSRWLockExclusive(&g_create_lock);
+  }
   return hr;
 }
 
@@ -1391,11 +1485,20 @@ void** FindNativeTable(IUnknown* wrapper) {
   void** const words = reinterpret_cast<void**>(wrapper);
   for (int i = 1; i <= 4; ++i) {
     MEMORY_BASIC_INFORMATION info{};
-    void* const word = words[i];
-    if (VirtualQuery(word, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY)) == 0) continue;
-    void** const table = *static_cast<void***>(word);
+    void* word = nullptr;
+    if (!SafeReadPtr(&words[i], word) || word == nullptr) continue;
+    if (VirtualQuery(word, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
+        (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY)) == 0)
+      continue;
+    if (static_cast<const uint8_t*>(word) + sizeof(void*) > static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize) continue;
+    void* table_raw = nullptr;
+    if (!SafeReadPtr(word, table_raw)) continue;
+    void** const table = static_cast<void**>(table_raw);
     if (!IsSystemDxgi(table)) continue;
-    if (IsSystemDxgi(table[SLOT_CREATE_SWAP_CHAIN]) && IsSystemDxgi(table[SLOT_CREATE_FOR_HWND])) return table;
+    void* slot_create = nullptr;
+    void* slot_hwnd = nullptr;
+    if (!SafeReadPtr(&table[SLOT_CREATE_SWAP_CHAIN], slot_create) || !SafeReadPtr(&table[SLOT_CREATE_FOR_HWND], slot_hwnd)) continue;
+    if (IsSystemDxgi(slot_create) && IsSystemDxgi(slot_hwnd)) return table;
   }
   return nullptr;
 }
@@ -1417,7 +1520,8 @@ bool CatchSwapChains() {
   void** const table = *reinterpret_cast<void***>(factory);
   g_real_create = reinterpret_cast<CreateSwapChainFn>(table[SLOT_CREATE_SWAP_CHAIN]);
   g_real_for_hwnd = reinterpret_cast<CreateForHwndFn>(table[SLOT_CREATE_FOR_HWND]);
-  const bool written = WriteSlot(table, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(&HookCreateSwapChain)) && WriteSlot(table, SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(&HookCreateForHwnd));
+  const bool written = WriteSlotPair(table, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(&HookCreateSwapChain), reinterpret_cast<void*>(g_real_create),
+                                     SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(&HookCreateForHwnd));
   HMODULE owner = nullptr;
   wchar_t owner_path[MAX_PATH] = L"?";
   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(table), &owner)) GetModuleFileNameW(owner, owner_path, MAX_PATH);
@@ -1430,7 +1534,8 @@ bool CatchSwapChains() {
   if (native != nullptr) {
     g_native_create = reinterpret_cast<CreateSwapChainFn>(native[SLOT_CREATE_SWAP_CHAIN]);
     g_native_for_hwnd = reinterpret_cast<CreateForHwndFn>(native[SLOT_CREATE_FOR_HWND]);
-    const bool under = WriteSlot(native, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(&HookNativeCreate)) && WriteSlot(native, SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(&HookNativeForHwnd));
+    const bool under = WriteSlotPair(native, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(&HookNativeCreate), reinterpret_cast<void*>(g_native_create),
+                                     SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(&HookNativeForHwnd));
     Line("under the wrapper, on DXGI's table %p: %d", native, under ? 1 : 0);
     if (under) {
       g_native_table = native;
@@ -1845,18 +1950,20 @@ bool FeedFrame(const FrameFeed& in) {
   }
   if (fit_depth && !f->depth_fit_ready) return false;
   const UINT frame = static_cast<UINT>(f->count % compose::FRAMES);
-  if (f->fence->GetCompletedValue() < f->alloc_value[frame]) {
+  UINT64 completed = f->fence->GetCompletedValue();
+  if (completed == UINT64_MAX) return false;
+  if (completed < f->alloc_value[frame]) {
     f->fence->SetEventOnCompletion(f->alloc_value[frame], f->event);
     WaitForSingleObject(f->event, 200);
+    completed = f->fence->GetCompletedValue();
   }
-  if (f->fence->GetCompletedValue() < f->alloc_value[frame]) {
+  if (completed == UINT64_MAX || completed < f->alloc_value[frame]) {
     Line("the GPU is over 200 ms behind: a frame without inputs");
     return false;
   }
   const bool reset = in.reset || (in.tag == nullptr && (!g_options.set || !g_options.on));
   ID3D12GraphicsCommandList* const list = f->list.Get();
-  f->alloc[frame]->Reset();
-  list->Reset(f->alloc[frame].Get(), nullptr);
+  if (FAILED(f->alloc[frame]->Reset()) || FAILED(list->Reset(f->alloc[frame].Get(), nullptr))) return false;
   // The depth everything below reads and DLSS-G gets.
   ID3D12Resource* depth = in.depth;
   if (fit_depth) {
@@ -1953,11 +2060,19 @@ bool FeedFrame(const FrameFeed& in) {
       f->view.Record(list, frame, static_cast<debugview::Kind>(in.view), tag_motion, depth, partial ? in.x : 0, partial ? in.y : 0, partial ? in.width : 0, partial ? in.height : 0,
                      in.depth_inverted, in.scale, in.back_buffer, static_cast<D3D12_RESOURCE_STATES>(in.back_buffer_state));
   }
-  list->Close();
+  if (FAILED(list->Close())) {
+    Line("could not close the feeder command list: a frame without inputs");
+    return false;
+  }
   ID3D12CommandList* const lists[] = {list};
   in.queue->ExecuteCommandLists(1, lists);
-  in.queue->Signal(f->fence.Get(), ++f->value);
-  f->alloc_value[frame] = f->value;
+  const UINT64 next_value = f->value + 1;
+  if (SUCCEEDED(in.queue->Signal(f->fence.Get(), next_value))) {
+    f->value = next_value;
+    f->alloc_value[frame] = next_value;
+  } else {
+    Line("could not signal the feeder fence after submitting frame inputs");
+  }
   ++f->count;
   double ms = 0;
   if (composing && f->compose.TakeAverageMs(600, ms)) Line("compose pass: %.2f ms on the GPU", ms);
@@ -1979,27 +2094,64 @@ bool FeedFrame(const FrameFeed& in) {
 }
 }  // namespace
 
+namespace {
+int GuardedShutdown(sl::Result (*fn)()) {
+  __try {
+    return static_cast<int>(fn());
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return -1;
+  }
+}
+}  // namespace
+
+void OnDestroySwapchain(void* native_swap_chain) {
+  if (native_swap_chain == nullptr) return;
+  AcquireSRWLockExclusive(&g_create_lock);
+  if (g_game_swap_chain.load() == native_swap_chain) g_game_swap_chain = nullptr;
+  if (g_native_swap_chain.load() == native_swap_chain) {
+    g_native_swap_chain = nullptr;
+    g_shown_queue = nullptr;
+  }
+  if (g_made_swap_chain == native_swap_chain) {
+    g_made_swap_chain = nullptr;
+    g_made_queue = nullptr;
+    g_made_table = nullptr;
+  }
+  ReleaseSRWLockExclusive(&g_create_lock);
+}
+
 void Stop(bool process_exiting) {
-  if (!process_exiting && g_table != nullptr) {
-    WriteSlot(g_table, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(g_real_create));
-    WriteSlot(g_table, SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(g_real_for_hwnd));
-    g_table = nullptr;
+  if (!process_exiting) {
+    AcquireSRWLockExclusive(&g_create_lock);
+    g_shown_picture = nullptr;
+    if (g_table != nullptr) {
+      WriteSlotIfOurs(g_table, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(&HookCreateSwapChain), reinterpret_cast<void*>(g_real_create));
+      WriteSlotIfOurs(g_table, SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(&HookCreateForHwnd), reinterpret_cast<void*>(g_real_for_hwnd));
+      g_table = nullptr;
+    }
     if (g_native_table != nullptr) {
-      WriteSlot(g_native_table, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(g_native_create));
-      WriteSlot(g_native_table, SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(g_native_for_hwnd));
+      WriteSlotIfOurs(g_native_table, SLOT_CREATE_SWAP_CHAIN, reinterpret_cast<void*>(&HookNativeCreate), reinterpret_cast<void*>(g_native_create));
+      WriteSlotIfOurs(g_native_table, SLOT_CREATE_FOR_HWND, reinterpret_cast<void*>(&HookNativeForHwnd), reinterpret_cast<void*>(g_native_for_hwnd));
       g_native_table = nullptr;
     }
     if (g_present_table != nullptr) {
-      WriteSlot(g_present_table, SLOT_PRESENT, reinterpret_cast<void*>(g_real_present));
-      WriteSlot(g_present_table, SLOT_PRESENT1, reinterpret_cast<void*>(g_real_present1));
+      WriteSlotIfOurs(g_present_table, SLOT_PRESENT, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void*>(g_real_present));
+      WriteSlotIfOurs(g_present_table, SLOT_PRESENT1, reinterpret_cast<void*>(&HookPresent1), reinterpret_cast<void*>(g_real_present1));
       g_present_table = nullptr;
     }
-    g_shown_picture = nullptr;
     if (g_shown_table != nullptr) {
-      WriteSlot(g_shown_table, SLOT_PRESENT, reinterpret_cast<void*>(g_shown_real_present));
-      WriteSlot(g_shown_table, SLOT_PRESENT1, reinterpret_cast<void*>(g_shown_real_present1));
+      WriteSlotIfOurs(g_shown_table, SLOT_PRESENT, reinterpret_cast<void*>(&HookShownPresent), reinterpret_cast<void*>(g_shown_real_present));
+      WriteSlotIfOurs(g_shown_table, SLOT_PRESENT1, reinterpret_cast<void*>(&HookShownPresent1), reinterpret_cast<void*>(g_shown_real_present1));
       g_shown_table = nullptr;
     }
+    g_game_swap_chain = nullptr;
+    g_native_swap_chain = nullptr;
+    g_made_swap_chain = nullptr;
+    g_made_queue = nullptr;
+    g_shown_queue = nullptr;
+    g_made_table = nullptr;
+    ReleaseSRWLockExclusive(&g_create_lock);
+    DrainInFlight();
     g_feeder.reset();
     g_old_feeders.clear();
   } else {
@@ -2015,9 +2167,11 @@ bool NeedsExitShutdown() { return g_sl_started.load() && g_sl_shutdown != nullpt
 
 void ShutdownForExit() {
   if (!g_sl_started.load() || g_sl_shutdown == nullptr || g_shut.exchange(true)) return;
+  g_shown_picture = nullptr;
+  DrainInFlight();
   Line("the game is exiting: shutting HSF's Streamline down while its threads still run");
-  const sl::Result result = g_sl_shutdown();
-  Line("slShutdown: %d", static_cast<int>(result));
+  const int result = GuardedShutdown(g_sl_shutdown);
+  Line("slShutdown: %d", result);
   SetEnvironmentVariableW(L"HSF_SL_BRING_UP", nullptr);
   g_sl_dlssg_state = nullptr;
 }

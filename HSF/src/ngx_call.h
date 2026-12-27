@@ -30,12 +30,24 @@ struct Created {
 // are kept when this call has none.
 inline bool ReadCreate(const Parameter* parameters, int feature, Created& into) {
   if (parameters == nullptr || (feature != FEATURE_SUPER_SAMPLING && feature != FEATURE_RAY_RECONSTRUCTION)) return false;
+  const uint32_t w = ReadUint(parameters, "Width");
+  const uint32_t h = ReadUint(parameters, "Height");
+  const uint32_t ow = ReadUint(parameters, "OutWidth");
+  const uint32_t oh = ReadUint(parameters, "OutHeight");
+  const uint64_t new_out = static_cast<uint64_t>(ow) * oh;
+  const uint64_t old_out = static_cast<uint64_t>(into.out_width) * into.out_height;
+  // Ignore small secondary contexts (e.g. reflection/PIP targets) so they do not clobber main DLSS metadata.
+  if (old_out != 0 && new_out != 0 && new_out * 2 < old_out) return false;
   int flags = 0;
   if (parameters->Get("DLSS.Feature.Create.Flags", &flags) == NGX_SUCCESS) into.flags = flags;
-  into.width = ReadUint(parameters, "Width");
-  into.height = ReadUint(parameters, "Height");
-  into.out_width = ReadUint(parameters, "OutWidth");
-  into.out_height = ReadUint(parameters, "OutHeight");
+  if (w != 0 && h != 0) {
+    into.width = w;
+    into.height = h;
+  }
+  if (ow != 0 && oh != 0) {
+    into.out_width = ow;
+    into.out_height = oh;
+  }
   return true;
 }
 
@@ -87,7 +99,7 @@ inline DlssCall Read(const Parameter* parameters, const Created& created, uint32
   }
   c.x = ReadUint(parameters, "DLSS.Input.MV.Subrect.Base.X");
   c.y = ReadUint(parameters, "DLSS.Input.MV.Subrect.Base.Y");
-  if (c.x + c.width > motion_width || c.y + c.height > motion_height) c.x = c.y = 0;
+  if (static_cast<uint64_t>(c.x) + c.width > motion_width || static_cast<uint64_t>(c.y) + c.height > motion_height) c.x = c.y = 0;
 
   c.to_pixels[0] = ReadFloat(parameters, "MV.Scale.X", 1.f);
   c.to_pixels[1] = ReadFloat(parameters, "MV.Scale.Y", 1.f);
@@ -108,7 +120,7 @@ inline DepthPart ReadDepthPart(const Parameter* parameters, const DlssCall& c, u
   d.height = c.render_height <= depth_height ? c.render_height : depth_height;
   d.x = ReadUint(parameters, "DLSS.Input.Depth.Subrect.Base.X");
   d.y = ReadUint(parameters, "DLSS.Input.Depth.Subrect.Base.Y");
-  if (d.x + d.width > depth_width || d.y + d.height > depth_height) d.x = d.y = 0;
+  if (static_cast<uint64_t>(d.x) + d.width > depth_width || static_cast<uint64_t>(d.y) + d.height > depth_height) d.x = d.y = 0;
   return d;
 }
 
@@ -118,7 +130,8 @@ inline DepthPart ReadDepthPart(const Parameter* parameters, const DlssCall& c, u
 struct MainCall {
   uint64_t largest_area = 0, largest_at = 0;
   bool Take(uint64_t area, uint64_t now) {
-    if (now - largest_at > 240) largest_area = 0;
+    if (area == 0) return false;
+    if (now < largest_at || now - largest_at > 240) largest_area = 0;
     if (area * 2 < largest_area) return false;
     if (area >= largest_area) {
       largest_area = area;

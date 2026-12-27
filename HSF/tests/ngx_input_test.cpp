@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 
+#include "../src/ngx_call.h"
 #include "../src/ngx_input.h"
 
 #pragma comment(lib, "advapi32.lib")  // RegGetValueW
@@ -356,6 +357,35 @@ int main() {
   gpu.Run();
   hsf::ngx::Latest(&frame);
   Check(frame.serial == last, "depth in a format that cannot be read is refused");
+
+  // Subrect uint32 overflow, zero area in MainCall, and small secondary ReadCreate metadata guards.
+  {
+    Block ov;
+    ov.uints["DLSS.Input.MV.Subrect.Base.X"] = 0xFFFFFFFFu;
+    ov.uints["DLSS.Render.Subrect.Dimensions.Width"] = 640;
+    ov.uints["DLSS.Render.Subrect.Dimensions.Height"] = 360;
+    hsf::ngx::call::Created created;
+    created.flags = 0;
+    created.width = 640;
+    created.height = 360;
+    created.out_width = 1920;
+    created.out_height = 1080;
+    const hsf::ngx::call::DlssCall c = hsf::ngx::call::Read(&ov, created, 1920, 1080);
+    Check(c.x == 0, "subrect x overflow clamps to 0");
+    ov.uints["DLSS.Input.Depth.Subrect.Base.X"] = 0xFFFFFFFFu;
+    const hsf::ngx::call::DepthPart d = hsf::ngx::call::ReadDepthPart(&ov, c, 1920, 1080);
+    Check(d.x == 0, "depth subrect x overflow clamps to 0");
+    hsf::ngx::call::MainCall main_call;
+    Check(!main_call.Take(0, 1), "zero-area call is rejected");
+    Block small_create;
+    small_create.uints["Width"] = 128;
+    small_create.uints["Height"] = 128;
+    small_create.uints["OutWidth"] = 256;
+    small_create.uints["OutHeight"] = 256;
+    small_create.uints["DLSS.Feature.Create.Flags"] = 1 << 1;
+    Check(!hsf::ngx::call::ReadCreate(&small_create, hsf::ngx::call::FEATURE_SUPER_SAMPLING, created) && created.out_width == 1920,
+          "small secondary CreateFeature does not overwrite main metadata");
+  }
 
   Check(gpu.device->GetDeviceRemovedReason() == S_OK, "the device is fine");
   hsf::ngx::Stop(false);

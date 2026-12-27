@@ -8,8 +8,10 @@
 
 #include <intrin.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <iterator>
 #include <vector>
 
 #include "hook_patch.h"
@@ -77,7 +79,49 @@ api::device* g_device = nullptr;
 Functions g_vk;
 // Each call writes the next copy of a ring, so a copy the bridge reads is not written again for RING - 1 more calls. In an emulator the
 // command buffers with the calls are recorded on one thread and the frames presented on another, often a frame apart.
-constexpr int RING = 3;
+constexpr int RING = 6;
+std::atomic<int> g_in_flight{0};
+
+struct InFlightGuard {
+  InFlightGuard() { g_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+  ~InFlightGuard() { g_in_flight.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+// Track which NGX handles belong to upscalers so frame generation calls sharing the same parameter block are skipped.
+struct HandleKindVk {
+  const void* handle = nullptr;
+  bool upscaler = false;
+};
+SRWLOCK g_kinds_lock = SRWLOCK_INIT;
+HandleKindVk g_kinds[64];
+int g_kinds_next = 0;
+
+void RememberKindVk(const void* handle, bool upscaler) {
+  if (handle == nullptr) return;
+  AcquireSRWLockExclusive(&g_kinds_lock);
+  HandleKindVk* slot = nullptr;
+  for (HandleKindVk& k : g_kinds)
+    if (k.handle == handle) slot = &k;
+  if (slot == nullptr) {
+    slot = &g_kinds[g_kinds_next];
+    g_kinds_next = (g_kinds_next + 1) % static_cast<int>(std::size(g_kinds));
+  }
+  *slot = {handle, upscaler};
+  ReleaseSRWLockExclusive(&g_kinds_lock);
+}
+
+bool IsUpscalerVk(const void* handle, const Parameter* parameters) {
+  int known = -1;
+  AcquireSRWLockShared(&g_kinds_lock);
+  for (const HandleKindVk& k : g_kinds)
+    if (handle != nullptr && k.handle == handle) known = k.upscaler ? 1 : 0;
+  ReleaseSRWLockShared(&g_kinds_lock);
+  if (known >= 0) return known != 0;
+  unsigned int enabled = 0;
+  const bool upscaler = parameters == nullptr || parameters->Get("DLSSG.EnableInterp", &enabled) != NGX_SUCCESS;
+  RememberKindVk(handle, upscaler);
+  return upscaler;
+}
 Copies g_ring[RING];
 bool g_written[RING] = {};  // the copy holds a call's data and sits in SHADER_READ_ONLY_OPTIMAL
 int g_write = 0;
@@ -296,8 +340,9 @@ void Record(VkCommandBuffer cmd, const Copies& copies, bool copy_written, const 
 
 // Before the call goes on (see HookEvaluate): the part in use of the vectors and depth copied on its command buffer, and what HSF reads of the call
 // in `out`. False when the call is not taken: nothing is recorded then. Logs every change of what is copied.
-bool Take(VkCommandBuffer cmd, const Parameter* parameters, FrameVk& out) {
+bool Take(VkCommandBuffer cmd, const void* handle, const Parameter* parameters, FrameVk& out) {
   if (cmd == VK_NULL_HANDLE || parameters == nullptr) return false;
+  if (!IsUpscalerVk(handle, parameters)) return false;
   // Only the upscalers have vectors under this name, so frame generation or anything else on this call never gets here.
   const ImageViewInfoVk* const motion = Image(parameters, "MotionVectors");
   if (motion == nullptr) return false;
@@ -341,7 +386,7 @@ bool Take(VkCommandBuffer cmd, const Parameter* parameters, FrameVk& out) {
     }
     g_write = 0;
   }
-  while (!g_old.empty() && g_serial - g_old.front().serial > 16) {
+  while (!g_old.empty() && g_serial >= g_old.front().serial && g_serial - g_old.front().serial > 16) {
     Release(g_old.front().copies);
     g_old.erase(g_old.begin());
   }
@@ -394,8 +439,9 @@ void Publish(VkCommandBuffer cmd, const FrameVk& f) {
   g_pending.push_back({cmd, f});
 }
 
-void NoteCreate(const Parameter* parameters, int feature, int result, void* caller) {
+void NoteCreate(const Parameter* parameters, int feature, int result, void* caller, const void* handle) {
   if (result != NGX_SUCCESS) return;
+  RememberKindVk(handle, feature == call::FEATURE_SUPER_SAMPLING || feature == call::FEATURE_RAY_RECONSTRUCTION);
   NoteMade(feature, MADE_VULKAN, caller);  // for the menu's MOD STACK
   Lock lock;
   if (call::ReadCreate(parameters, feature, g_created))
@@ -404,27 +450,31 @@ void NoteCreate(const Parameter* parameters, int feature, int result, void* call
 }
 
 int __cdecl HookCreate(VkCommandBuffer cmd, int feature, const Parameter* parameters, void** handle) {
+  InFlightGuard in_flight;
   const int result = g_real_create(cmd, feature, parameters, handle);
-  NoteCreate(parameters, feature, result, _ReturnAddress());
+  NoteCreate(parameters, feature, result, _ReturnAddress(), handle != nullptr ? *handle : nullptr);
   return result;
 }
 int __cdecl HookCreate1(VkDevice device, VkCommandBuffer cmd, int feature, const Parameter* parameters, void** handle) {
+  InFlightGuard in_flight;
   const int result = g_real_create1(device, cmd, feature, parameters, handle);
-  NoteCreate(parameters, feature, result, _ReturnAddress());
+  NoteCreate(parameters, feature, result, _ReturnAddress(), handle != nullptr ? *handle : nullptr);
   return result;
 }
 // The copies are recorded BEFORE the call goes on, for the same reason as on Direct3D 12 (ngx_input.cpp HookEvaluate): another mod's DLSS under
 // this hook can leave the game's images in another layout, or with other contents. The copy is handed over only if the call worked.
 int __cdecl HookEvaluate(VkCommandBuffer cmd, const void* handle, const Parameter* parameters, void* callback) {
+  InFlightGuard in_flight;
   FrameVk f;
-  const bool taken = Take(cmd, parameters, f);
+  const bool taken = Take(cmd, handle, parameters, f);
   const int result = g_real_evaluate(cmd, handle, parameters, callback);
   if (taken && result == NGX_SUCCESS) Publish(cmd, f);
   return result;
 }
 int __cdecl HookEvaluateC(VkCommandBuffer cmd, const void* handle, const Parameter* parameters, void* callback) {
+  InFlightGuard in_flight;
   FrameVk f;
-  const bool taken = Take(cmd, parameters, f);
+  const bool taken = Take(cmd, handle, parameters, f);
   const int result = g_real_evaluate_c(cmd, handle, parameters, callback);
   if (taken && result == NGX_SUCCESS) Publish(cmd, f);
   return result;
@@ -537,7 +587,10 @@ void RescanVk() {
   g_tried = false;
 }
 
-void UnhookVk() { g_hooks.RemoveAll(nullptr); }
+void UnhookVk() {
+  g_hooks.RemoveAll(nullptr);
+  for (int i = 0; i < 200 && g_in_flight.load(std::memory_order_acquire) > 0; ++i) Sleep(1);
+}
 
 void StopVk(bool release) {
   Lock lock;
