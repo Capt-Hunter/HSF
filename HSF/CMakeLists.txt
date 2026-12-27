@@ -206,6 +206,8 @@ add_executable(gpu_reserve_test tests/gpu_reserve_test.cpp)
 add_executable(safe_read_test tests/safe_read_test.cpp)
 # Offline test of the count of frames that got their own data (build\<arch>\feed_watch_test.exe).
 add_executable(feed_watch_test tests/feed_watch_test.cpp)
+# Offline test of which of the game's Streamline frames is being drawn (build\<arch>\frame_pick_test.exe).
+add_executable(frame_pick_test tests/frame_pick_test.cpp)
 # Offline test of XeMFG's advice, tensor cores or shaders (build\<arch>\tensor_choice_test.exe).
 add_executable(tensor_choice_test tests/tensor_choice_test.cpp)
 # Offline test of the LaunchPad tune button's choices (build\<arch>\launchpad_tune_test.exe).

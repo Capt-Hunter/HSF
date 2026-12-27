@@ -114,6 +114,8 @@ void NoteChecksProblem(const char* problem);
 // The picture before the game's HUD, for DLSS-G. `command_list` is the game's, open, with `back_buffer` in render target state: Streamline copies it there and then.
 // Does nothing, and answers false, while HSF is not generating.
 bool TagHudless(void* command_list, void* back_buffer, uint32_t width, uint32_t height);
+// The game hands DLSS-G a HUD-free picture of its own right now: HSF's would only replace it.
+bool GameTagsHudless();
 // No HUD-free picture for this frame: DLSS-G goes back to working without one, rather than using an old one.
 void ClearHudless();
 // One line in HSF's Streamline log.

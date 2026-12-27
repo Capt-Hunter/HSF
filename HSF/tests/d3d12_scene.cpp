@@ -17,6 +17,7 @@
 // --draw-hud: the HUD is alpha-blended draws on the back buffer, and Streamline gets no hudless picture, as in a game whose own frame generation is off.
 // --merge-hud: the HUD's layer is blended onto the picture, which a last draw then puts on the back buffer (AC Shadows); decoy textures look like a layer and a picture, on every
 //   other frame after the real ones.
+// --hudless-too: with --draw-hud, Streamline does get the hudless picture, as while the game's own frame generation is on.
 // --layer-hud: as --draw-hud, but the HUD goes to a layer of its own, cleared to transparent, which one full-screen draw merges with the picture (Witcher 3).
 // --turn N: the camera turns N degrees a second past coloured columns that stand still in the world, and the constants carry it (for Reflex 2's warp). Without boxes.
 // --sway: with --turn, the camera turns for a second, rests, turns back, rests, and then flicks 35 degrees to the side in 40 ms and back, over and over.
@@ -28,6 +29,7 @@
 // --no-fg: Streamline runs, DLSS-G stays off.
 // --bare-sl: as an Unreal game with its own frame generation off: frame tokens, Reflex and markers, but no tags, constants or DLSS-G options. A second thread, the game thread, asks for
 //   the next frame's token while this one renders. --no-markers: without the markers too.
+// --token-early N, --token-late N: every Nth frame the thread that draws asks for the next frame's token before this frame's HUD, or for this frame's own only after it.
 // tests\shown_addon.cpp saves what then reaches the screen.
 // Once a second it logs what DLSS-G says. Exit code 0 when it ran to the end, 3 when it could not start.
 #include <windows.h>
@@ -106,6 +108,8 @@ struct Options {
   double late = 0.0;
   bool no_fg = false;
   bool bare_sl = false, no_markers = false;
+  bool hudless_too = false;
+  int token_early = 0, token_late = 0;  // --token-early / --token-late: with --bare-sl, every Nth frame
   bool mirrored_depth = false;  // the depth texture has near at 1 while the projection sent has it at 0 (AC Shadows)
   enum class Dlss { kNone, kSl, kNgx } dlss = Dlss::kNone;
 };
@@ -143,6 +147,9 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--no-fg") o.no_fg = true;
     else if (a == L"--bare-sl") o.bare_sl = o.no_fg = true;
     else if (a == L"--no-markers") o.no_markers = true;
+    else if (a == L"--hudless-too") o.hudless_too = true;
+    else if (a == L"--token-early" && more) o.token_early = std::max(0, _wtoi(argv[++i]));
+    else if (a == L"--token-late" && more) o.token_late = std::max(0, _wtoi(argv[++i]));
     else if (a == L"--mirrored-depth") o.mirrored_depth = true;
     else if (a == L"--dlss" && more) {
       const std::wstring how = argv[++i];
@@ -188,6 +195,7 @@ bool Export(HMODULE module, T*& out, const char* name) {
 struct GameThread {
   HANDLE go = CreateEventW(nullptr, FALSE, FALSE, nullptr), done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   uint32_t index = 0;
+  sl::FrameToken* asked = nullptr;
   bool started = false;
   void Next(uint32_t next) {
     if (!started) {
@@ -196,6 +204,7 @@ struct GameThread {
         while (WaitForSingleObject(go, INFINITE) == WAIT_OBJECT_0) {
           sl::FrameToken* token = nullptr;
           g_sl.new_token(token, &index);
+          asked = token;
           SetEvent(done);
         }
       }).detach();
@@ -837,9 +846,12 @@ int wmain(int argc, wchar_t** argv) {
     if (waitable != nullptr) WaitForSingleObjectEx(waitable, 1000, TRUE);
 
     sl::FrameToken* token = nullptr;
+    bool late_token = false;
     if (g_sl.started) {
       const uint32_t index = static_cast<uint32_t>(count);
-      g_sl.new_token(token, &index);
+      late_token = o.bare_sl && o.token_late != 0 && index % static_cast<uint32_t>(o.token_late) == 0 && g_game_thread.asked != nullptr;
+      if (late_token) token = g_game_thread.asked;  // the game thread asked for it a frame ago
+      else g_sl.new_token(token, &index);
       if (g_sl.reflex_sleep != nullptr) g_sl.reflex_sleep(*token);
       if (o.bare_sl) g_game_thread.Next(index + 1);
       // The camera of this frame is the one after the sleep, as in a game: what the simulation marker stands for.
@@ -941,7 +953,7 @@ int wmain(int argc, wchar_t** argv) {
                                       sl::ResourceTag(&hudless_res, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent),
                                       sl::ResourceTag(&input_res, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent),
                                       sl::ResourceTag(&output_res, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent)};
-      const uint32_t tag_count = o.draw_hud ? 2u : o.dlss == Options::Dlss::kSl ? 5u : 3u;
+      const uint32_t tag_count = o.draw_hud && !o.hudless_too ? 2u : o.dlss == Options::Dlss::kSl ? 5u : 3u;
       const sl::Result tagged = g_sl.tag(*token, viewport, o.no_depth_tag ? tags + 1 : tags, o.no_depth_tag ? tag_count - 1 : tag_count, reinterpret_cast<sl::CommandBuffer*>(list.Get()));
       if (count < 3) Line("slSetTagForFrame: %d", static_cast<int>(tagged));
       sl::Constants c{};
@@ -1062,6 +1074,11 @@ int wmain(int argc, wchar_t** argv) {
       const float transparent[4] = {};
       list->ClearRenderTargetView(rtv(BUFFERS + 3), transparent, 0, nullptr);
     }
+    if (o.bare_sl && o.token_early != 0 && g_sl.started && count % o.token_early == 0) {
+      sl::FrameToken* next = nullptr;
+      const uint32_t index = static_cast<uint32_t>(count) + 1;
+      g_sl.new_token(next, &index);
+    }
     // The HUD: on the screen only.
     const D3D12_RECT hud{16, 16, 16 + hud_box, 16 + hud_box / 3};
     const float hud_colour[4] = {0.9f * bright, 0.9f * bright, 0.2f * bright, 1.0f};
@@ -1128,6 +1145,10 @@ int wmain(int argc, wchar_t** argv) {
       list->ClearRenderTargetView(rtv(i), hud_colour, 1, &hud);
     }
 
+    if (late_token) {
+      const uint32_t index = static_cast<uint32_t>(count);
+      g_sl.new_token(token, &index);
+    }
     const D3D12_RESOURCE_BARRIER to_present = Transition(back[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     list->ResourceBarrier(1, &to_present);
     list->Close();

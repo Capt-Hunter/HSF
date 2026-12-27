@@ -2111,6 +2111,7 @@ void SlhDraw(command_list* cmd_list, uint32_t vertices) {
   }
   if (!copy) return;
   g_slh_found.fetch_add(1, std::memory_order_relaxed);
+  if (!g_reflex2 && hsf::slgame::GameTagsHudless()) return;  // the game's own is better; Reflex 2 needs HSF's, for its pair (SlhAfterHud)
   if (t.render_pass) {
     g_slh_in_render_pass.fetch_add(1, std::memory_order_relaxed);
   } else if (g_slh_tagging.load(std::memory_order_relaxed) && hsf::slgame::TagHudless(reinterpret_cast<void*>(cmd_list->get_native()), reinterpret_cast<void*>(t.target), g_slh_width.load(std::memory_order_relaxed), g_slh_height.load(std::memory_order_relaxed))) {

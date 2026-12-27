@@ -4,6 +4,7 @@
 #include "xmx.h"
 #include "hsf_log.h"
 #include "version.h"
+#include "frame_pick.h"
 #include "motion_timing.h"
 
 #include "hook_patch.h"
@@ -501,6 +502,9 @@ struct TokenAsked {
 };
 constexpr size_t TOKEN_THREADS = 4;
 TokenAsked g_tokens_asked[TOKEN_THREADS] = {};  // under g_lock
+FramePick g_frame_pick;  // under g_lock; for HSF's HUD-free picture, which goes on while the game draws
+// When the game last tagged a HUD-free picture of its own (most do only while their own frame generation is on).
+std::atomic<ULONGLONG> g_last_game_hudless{0};
 // The lowest is the first guess. If DLSS-G shows nothing with it, the state poll switches to the highest, and back (an RHI thread a frame behind would make the lowest wrong).
 std::atomic<bool> g_token_pick_highest{false};
 // When HSF last sent its own constants and Streamline took them.
@@ -622,6 +626,16 @@ void NoteGameVectors(const sl::FrameToken* frame, uint32_t viewport, const sl::R
   }
 }
 
+// The game hands DLSS-G its own picture without the HUD.
+void NoteGameHudless(const sl::ResourceTag* tags, uint32_t count) {
+  for (uint32_t i = 0; i < count && tags != nullptr; ++i) {
+    sl::BufferType type = 0;
+    sl::Resource* resource = nullptr;
+    if (SafeCopy(&type, &tags[i].type, sizeof(type)) && type == sl::kBufferTypeHUDLessColor && SafeCopy(&resource, &tags[i].resource, sizeof(resource)) && resource != nullptr)
+      g_last_game_hudless.store(GetTickCount64(), std::memory_order_relaxed);
+  }
+}
+
 // The game's own data, from its evaluates or from its own tags, came recently and in a run.
 bool GameDataFlowing(ULONGLONG now, ULONGLONG gone_ms) {
   return (now - g_last_evaluate.load(std::memory_order_relaxed) <= gone_ms && g_evaluate_streak.load(std::memory_order_relaxed) >= EVALUATE_STREAK_TO_START) ||
@@ -638,6 +652,7 @@ sl::Result HookSetTag(const sl::ViewportHandle& viewport, const sl::ResourceTag*
     const uint32_t vp = SafeViewport(&viewport);
     for (uint32_t i = 0; i < count && tags != nullptr; ++i) SeeTag(KIND_SET_TAG, vp, &tags[i], cmd != nullptr);
     NoteGameVectors(nullptr, vp, tags, count);
+    NoteGameHudless(tags, count);
     Summary();
   }
   const sl::Result result = g_real_set_tag(viewport, tags, count, cmd);
@@ -655,6 +670,7 @@ sl::Result HookTagForFrame(const sl::FrameToken& frame, const sl::ViewportHandle
     const uint32_t vp = SafeViewport(&viewport);
     for (uint32_t i = 0; i < count && tags != nullptr; ++i) SeeTag(KIND_TAG_FOR_FRAME, vp, &tags[i], cmd != nullptr);
     NoteGameVectors(&frame, vp, tags, count);
+    NoteGameHudless(tags, count);
     Summary();
   }
   const sl::Result result = g_real_tag_for_frame(frame, viewport, tags, count, cmd);
@@ -990,6 +1006,7 @@ sl::Result HookGetToken(sl::FrameToken*& token, const uint32_t* frame_index) {
     const uint32_t index = SafeToken(token);
     SeeToken(index);
     NoteTokenAsked(token, index);
+    g_frame_pick.Asked(token, index);
   }
   if (g_tracing) Line("slGetNewFrameToken -> %u%s", token != nullptr ? SafeToken(token) : UINT32_MAX, frame_index != nullptr ? " (game gave the index)" : "");
   NoteResult("slGetNewFrameToken", result);
@@ -1139,7 +1156,10 @@ sl::Result HookReflexOptions(const sl::ReflexOptions& options) {
 sl::Result HookMarker(sl::PCLMarker marker, const sl::FrameToken& token) {
   InFlight in_flight;
   if (marker == sl::PCLMarker::ePresentStart) {
-    if (const PresentHook hook = g_present_hook.load(std::memory_order_acquire)) hook(&token, SafeToken(&token));
+    const uint32_t index = SafeToken(&token);
+    if (const PresentHook hook = g_present_hook.load(std::memory_order_acquire)) hook(&token, index);
+    Lock lock;
+    g_frame_pick.Presented(index, GetTickCount64());
   }
   return g_real_marker(marker, token);
 }
@@ -1841,6 +1861,8 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_game_dlss_on.store(false);
   for (TokenAsked& t : g_tokens_asked) t = {};
   g_token_pick_highest.store(false);
+  g_frame_pick.Reset();
+  g_last_game_hudless.store(0);
   g_own_constants_last.store(0);
   g_count_direct.store(-1);
   g_options_echo.store(false);
@@ -2389,7 +2411,21 @@ sl::Result SendOwnTag(const sl::FrameToken* frame, sl::ResourceTag& tag, sl::Com
   if (result == sl::Result::eErrorInvalidIntegration && g_real_set_tag != nullptr) result = g_real_set_tag(viewport, &tag, 1, cmd);
   return result;
 }
-sl::Result SendHudlessTag(sl::ResourceTag& tag, sl::CommandBuffer* cmd) { return SendOwnTag(g_last_frame.load(std::memory_order_relaxed), tag, cmd); }
+// The frame the game is drawing: known from its evaluates or its own tags; else from its presents (frame_pick.h); else NoteTokenAsked's guess. The guess alone was one frame off
+// whenever the thread that draws asked for its token early or late, and that frame then had no HUD-free picture (Gothic 1 Remake: about one in ten, each shown again by XeMFG).
+const sl::FrameToken* FrameBeingDrawn() {
+  const sl::FrameToken* const last = g_last_frame.load(std::memory_order_relaxed);
+  const ULONGLONG now = GetTickCount64();
+  if (now - g_last_evaluate.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS || now - g_last_game_vectors.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS) return last;
+  uint32_t index = 0;
+  const sl::FrameToken* drawn = nullptr;
+  {
+    Lock lock;
+    drawn = static_cast<const sl::FrameToken*>(g_frame_pick.Drawn(now, &index));
+  }
+  return drawn != nullptr && SafeToken(drawn) == index ? drawn : last;  // Streamline uses its tokens again
+}
+sl::Result SendHudlessTag(sl::ResourceTag& tag, sl::CommandBuffer* cmd) { return SendOwnTag(FrameBeingDrawn(), tag, cmd); }
 void NoteHudlessResult(sl::Result result) {
   if (result == sl::Result::eOk) return;
   static std::atomic<uint32_t> s_lines{0};
@@ -2545,7 +2581,7 @@ bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* mot
 bool TagAtPresent(const void* token, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
   InFlight in_flight;
   if (token == nullptr || !TagFrame(static_cast<const sl::FrameToken*>(token), nullptr, depth, depth_state, motion, motion_state, extent, scale, dilated, depth_inverted)) return false;
-  // The frame is known now, so the guess at it (NoteTokenAsked) goes back to its first choice, the render thread's, which HSF's HUD-free picture still uses.
+  // The frame is known now, so the guess at it (NoteTokenAsked) goes back to its first choice, the render thread's, the last resort of HSF's HUD-free picture.
   g_token_pick_highest.store(false, std::memory_order_relaxed);
   if (g_tagged_at_present.exchange(GetTickCount64(), std::memory_order_relaxed) == 0) {
     Lock lock;
@@ -2570,8 +2606,11 @@ bool TagHudless(void* command_list, void* back_buffer, uint32_t width, uint32_t 
   return result == sl::Result::eOk;
 }
 
+bool GameTagsHudless() { return GetTickCount64() - g_last_game_hudless.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS; }
+
 void ClearHudless() {
   InFlight in_flight;
+  if (GameTagsHudless()) return;  // it would take away the game's own
   sl::ResourceTag tag(nullptr, sl::kBufferTypeHUDLessColor, sl::eValidUntilPresent);
   NoteHudlessResult(SendHudlessTag(tag, nullptr));
 }
