@@ -211,13 +211,25 @@ bool Create(Remote& r, ID3D11Device* game_device, HWND window, UINT width, UINT 
   r.height = height;
   r.format = format;
   ComPtr<ID3D11DeviceContext> immediate;
-  if (FAILED(hr = game_device->QueryInterface(IID_PPV_ARGS(&r.device11)))) return fail("the game's device has no ID3D11Device5 (fences)");
+  // A proxy device (XXMI's 3dmigoto fork) answers E_NOINTERFACE to ID3D11Device2-5; unwrap it and ask the original device instead.
+  ComPtr<ID3D11Device> device = game_device;
+  if (FAILED(game_device->QueryInterface(IID_PPV_ARGS(&r.device11)))) {
+    static constexpr GUID IID_UnwrappedObject = {0x7F2C9A11, 0x3B4E, 0x4D6A, {0x81, 0x2F, 0x5E, 0x9C, 0xD3, 0x7A, 0x1B, 0x42}};
+    ComPtr<IUnknown> unwrapped;
+    ComPtr<ID3D11Device> original;
+    if (SUCCEEDED(game_device->QueryInterface(IID_UnwrappedObject, &unwrapped)) && SUCCEEDED(unwrapped.As(&original)) &&
+        SUCCEEDED(original->QueryInterface(IID_PPV_ARGS(&r.device11)))) {
+      device = original;
+      Log("the game's device is a proxy: unwrapped it and got ID3D11Device5 (fences) from the original device");
+    } else
+      return fail("the game's device has no ID3D11Device5 (fences)");
+  }
   r.device11->GetImmediateContext(&immediate);
   if (FAILED(hr = immediate.As(&r.context11))) return fail("the game's context has no ID3D11DeviceContext4 (fences)");
   ComPtr<IDXGIDevice> dxgi_device;
   ComPtr<IDXGIAdapter> adapter;
   DXGI_ADAPTER_DESC adesc{};
-  if (FAILED(hr = game_device->QueryInterface(IID_PPV_ARGS(&dxgi_device))) || FAILED(hr = dxgi_device->GetAdapter(&adapter)) ||
+  if (FAILED(hr = device->QueryInterface(IID_PPV_ARGS(&dxgi_device))) || FAILED(hr = dxgi_device->GetAdapter(&adapter)) ||
       FAILED(hr = adapter->GetDesc(&adesc)))
     return fail("the game's adapter");
 
