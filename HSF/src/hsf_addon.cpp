@@ -8754,7 +8754,7 @@ void DrawPanel(effect_runtime* runtime) {
   FgEngineState& engine = FgEngine();
   const hsf::xmx::Status xmx = XmxNow();
   const bool recommend = engine.pick == 0;  // the RECOMMENDED sign goes away once XeMFG is picked
-  if (recommend) ui::SignSpace();
+  ui::SignSpace();  // always there, so the rows stay where they are when the engine changes
   ui::RowLabel("FG ENGINE", c::GREEN);
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", FgEngineReport(engine, xmx).c_str());
   {
@@ -8789,21 +8789,23 @@ void DrawPanel(effect_runtime* runtime) {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", FgEngineReport(engine, xmx).c_str());
   }
 
-  // ---- What XeMFG's network runs on (xmx_tensor.h). Only while XeMFG runs.
-  if (engine.running && !XmxFellBack(engine, xmx)) {
+  // ---- What XeMFG's network runs on (xmx_tensor.h). With DLSS-G the row stays, dim, so the rows below never move; a pick is kept for XeMFG.
+  {
     using Status = hsf::xmx::Status;
-    ui::RowLabel("XEMFG RUNS ON", c::GREEN);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", RunsOnReport(xmx).c_str());
+    const bool xemfg_runs = engine.running && !XmxFellBack(engine, xmx);
+    ui::RowLabel("XEMFG RUNS ON", xemfg_runs ? c::GREEN : c::DIM);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", xemfg_runs ? RunsOnReport(xmx).c_str() : "Used when FG ENGINE is XEMFG. A pick here is kept until then.");
     static const char* const PARTS[] = {"TENSOR", "SHADERS"};
     static const char* const TIPS[] = {"The AI part of your RTX card (the tensor cores), which DLSS uses too.\nThe default. HSF never switches away from it by itself.",
                                        "The normal part of your card, which also draws the game."};
     int box = hsf::xmx::RUNS_ON_TENSOR - g_xemfg_runs_on;  // TENSOR is 1, SHADERS 0
     if (ui::Choice("##runson", PARTS, 2, &box, 0, TIPS)) PickXemfgRunsOn(hsf::xmx::RUNS_ON_TENSOR - box);
-    if (xmx.tensor == Status::TENSOR_OFF) ui::RightNote("> SHADERS, HOVER FOR WHY", c::AMBER);
+    if (!xemfg_runs) ui::RightNote("> FOR XEMFG", c::DIM);
+    else if (xmx.tensor == Status::TENSOR_OFF) ui::RightNote("> SHADERS, HOVER FOR WHY", c::AMBER);
     else if (xmx.tensor == Status::TENSOR_SHADERS) ui::RightNote("> SHADERS", c::GREEN);
     else if (xmx.tensor != Status::TENSOR_WAITING) ui::RightNote("> TENSOR CORES", c::GREEN);
     // Advice only: HSF never switches by itself.
-    if (xmx.tensor == Status::TENSOR_SLOWER) {
+    if (xemfg_runs && xmx.tensor == Status::TENSOR_SLOWER) {
       ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
       ui::Caps("SHADERS MIGHT BE FASTER ON YOUR CARD", c::AMBER, 0.75f);
       if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", RunsOnReport(xmx).c_str());
@@ -9957,11 +9959,10 @@ void DrawOverlay(bool advanced) {
     extra[0] = '\0';
     if (v.max_frames != 0) std::snprintf(extra, sizeof(extra), "MAX %uX", v.max_frames + 1);
     line(x, w, y1, "MODE", c::DIM, value, v.generating ? c::TEXT : c::AMBER, extra);
-    // XeMFG asked for (HSF.ini FgEngine): which engine really runs, amber when it fell back.
-    if (fg_engine.running) {
-      if (XmxFellBack(fg_engine, xmx)) line(x, w, y1, "ENGINE", c::DIM, "DLSS-G (XEMFG FAILED)", c::AMBER);
-      else line(x, w, y1, "ENGINE", c::DIM, "XEMFG", xmx.preflight ? c::TEXT : c::AMBER, "EXP");
-    }
+    // Which engine really runs, amber when XeMFG fell back. Always one line, so the overlay keeps its size when the engine changes.
+    if (!fg_engine.running) line(x, w, y1, "ENGINE", c::DIM, "DLSS-G", c::TEXT);
+    else if (XmxFellBack(fg_engine, xmx)) line(x, w, y1, "ENGINE", c::DIM, "DLSS-G (XEMFG FAILED)", c::AMBER);
+    else line(x, w, y1, "ENGINE", c::DIM, "XEMFG", xmx.preflight ? c::TEXT : c::AMBER, "EXP");
     const char* route = v.route;
     if (std::strncmp(route, "IN GAME // ", 11) == 0) route += 11;
     line(x, w, y1, "ROUTE", c::DIM, route, c::TEXT);
