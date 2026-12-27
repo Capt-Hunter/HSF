@@ -380,6 +380,10 @@ bool NameIs(const Image& image, const uint8_t* slot, ptrdiff_t at, const char* e
 LogFunction g_log = nullptr;
 std::atomic<bool> g_started{false}, g_wanted{false}, g_stood_aside{false};
 std::atomic<int> g_files{0}, g_gates{0}, g_motions{0}, g_converted{0}, g_refused{0};
+// Files whose motion program HSF does not know: opened for XeMFG only (the driver's own old copy counted apart), or left shut because DLSS-G was the engine.
+std::atomic<int> g_xemfg_only{0}, g_xemfg_only_driver{0}, g_shut{0};
+bool FromDriver(const std::string& file) { return file.find("\\DriverStore\\") != std::string::npos; }
+void CountXemfgOnly(const std::string& file) { (FromDriver(file) ? g_xemfg_only_driver : g_xemfg_only).fetch_add(1); }
 std::atomic<const char*> g_trouble{nullptr};
 std::atomic<bool> g_late{false};
 int g_pretend = 0;
@@ -456,7 +460,7 @@ void UnlockOlder(HMODULE module, const std::string& file) {
     if (why.empty()) why = known ? "its code could not be changed" : "it is a version HSF does not know";
     SetMinimum(module, ARCH_NONE);
     // The driver brings an old DLSS-G of its own, which NGX looks at and leaves for a newer one: no reason to worry the player.
-    if (file.find("\\DriverStore\\") == std::string::npos) g_refused.fetch_add(1);
+    if (!FromDriver(file)) g_refused.fetch_add(1);
     Keep(file + ": NOT converted for " + card + ", " + why + ". Frame generation stays off with this file");
     return;
   }
@@ -465,6 +469,7 @@ void UnlockOlder(HMODULE module, const std::string& file) {
   Keep(file + ": " + std::to_string(programs) + " GPU programs rewritten for " + card + " in " + std::to_string(GetTickCount64() - start) +
        " ms, the driver compiles them; lowest card lowered in " + std::to_string(places) + " places");
   if (!fixed && !g_xemfg) {
+    g_shut.fetch_add(1);
     Keep(file + ": 2x only, " + motion);
     return;
   }
@@ -474,6 +479,7 @@ void UnlockOlder(HMODULE module, const std::string& file) {
   }
   g_gates.fetch_add(1);
   if (fixed) g_motions.fetch_add(1);
+  else CountXemfgOnly(file);
   Keep(file + ": " + gates);
   Keep(fixed ? motion : motion + " (XeMFG does not use it)");
 }
@@ -512,11 +518,13 @@ void Unlock(HMODULE module) {
     return;
   }
   if (!fixed && !g_xemfg) {
+    g_shut.fetch_add(1);
     Keep(file + ": NOT unlocked, " + motion + ". 2x works as before");
     return;
   }
   const bool opened = OpenGates(module, &gates);
   if (opened) g_gates.fetch_add(1);
+  if (opened && !fixed) CountXemfgOnly(file);
   if (!opened) {
     Keep(file + ": NOT unlocked, " + gates + ". 2x works as before");
     return;
@@ -924,6 +932,9 @@ void Stop() {
   g_cookie = nullptr;
   g_hooks.RemoveAll(nullptr);
 }
+
+bool NeedsXemfg() { return g_wanted && (g_xemfg_only > 0 || (g_xemfg_only_driver > 0 && g_motions == 0)); }
+bool ShutForXemfg() { return g_wanted && g_shut > 0 && g_gates == 0; }
 
 Status Snapshot() {
   Status s;

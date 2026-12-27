@@ -1459,7 +1459,7 @@ std::atomic<uint32_t> g_game_color_space{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 void OnPresentColorSpace(command_queue*, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
 #ifdef HSF_SL_GAME
   // Accept newly discovered XeFG generator copies on the frame thread.
-  hsf::xmx::Poll();
+  if (g_sl_drive || g_sl_bring) hsf::xmx::Poll();
   hsf::unlock::Poll();
   LoadEarlierNextTime();
 #endif
@@ -8250,11 +8250,11 @@ void OpenDiscordForum() {
   }).detach();
 }
 
-// ---- FG ENGINE (HSF.ini FgEngine, xmx.h): DLSS-G or the EXPERIMENTAL XeMFG. The engine is read once at start, so the row's pick applies on the
-// next launch; `running` is what this run started with. HSF.ini is written only by this row, so its first read is this run's engine.
+// ---- FG ENGINE (HSF.ini FgEngine, xmx.h): DLSS-G or the EXPERIMENTAL XeMFG. A pick applies at once where the hook is on NGX (xmx.h
+// Status::live), else when the game starts again; `running` is the engine in use now.
 struct FgEngineState {
   bool read = false;
-  bool running = false;  // this run started with FgEngine=xemfg
+  bool running = false;  // XeMFG is the engine now
   int pick = 0;          // the row: 0 DLSS-G, 1 XeMFG
 };
 FgEngineState& FgEngine() {
@@ -8271,10 +8271,22 @@ FgEngineState& FgEngine() {
 
 
 // XeMFG's state where DLSS-G runs: the helper's (D3D11, DX9, 32-bit, Vulkan) once it has written it, else this process's (D3D12 routes).
+// RTX 30 and 20: MFG-Unlocker runs its own frame generation and sets the multiplier itself, so HSF's choice does nothing there.
+bool ModSetsMultiplier(const OlderCardMod& older) { return older.live && (older.family == 2 || older.family == 4); }
+
 hsf::xmx::Status XmxNow() {
-  if (hsf::dlssg::Running() && g_dlssg_stats.xmx_known) return g_dlssg_stats.xmx;
+  // There MFG-Unlocker also turns frame generation off when something hooks NGX in front of it, as a live switch does.
+  const bool mod_minds = ModSetsMultiplier(OlderCardModNow());
+  if (hsf::dlssg::Running() && g_dlssg_stats.xmx_known) {
+    hsf::xmx::Status status = g_dlssg_stats.xmx;
+    if (mod_minds) status.live = false;
+    return status;
+  }
 #ifdef HSF_SL_GAME
-  return hsf::xmx::Snapshot();
+  hsf::xmx::Status status = hsf::xmx::Snapshot();
+  if (hsf::unlock::NeedsXemfg() || mod_minds) status.live = false;
+  status.more_after_restart = hsf::unlock::ShutForXemfg();
+  return status;
 #else
   return {};
 #endif
@@ -8304,8 +8316,8 @@ const char* FgEngineName(const FgEngineState& engine, const hsf::xmx::Status& xm
 
 // FG ENGINE's hover text: XeMFG's whole state, in sentences.
 std::string FgEngineReport(const FgEngineState& engine, const hsf::xmx::Status& xmx) {
-  std::string text = "Who makes the generated frames.\nDLSS-G: NVIDIA's own. The default.\nXEMFG: Intel's XeSS frame generation, run inside DLSS-G. Recommended.\n"
-                     "A change applies when the game starts again.";
+  std::string text = "Who makes the generated frames.\nDLSS-G: NVIDIA's own. The default.\nXEMFG: Intel's XeSS frame generation, run inside DLSS-G. Recommended.\n";
+  text += xmx.live ? "A change applies at once. The first switch to XEMFG can stop the picture for a moment." : "In this game a change applies when the game starts again.";
   if (!engine.running) {
     if (engine.pick == 1) text += "\n\nXeMFG starts at the next launch. The Intel files and 3x to 6x are checked then.";
     return text;
@@ -8317,7 +8329,8 @@ std::string FgEngineReport(const FgEngineState& engine, const hsf::xmx::Status& 
     return text;
   }
   text += "\nIntel files: found (libxess_fg.dll 1.3.1.78, libxell.dll).";
-  if (!xmx.published) text += "\n3x to 6x: looked for when the first frame is generated.";
+  if (xmx.more_after_restart) text += "\n2x only until you restart the game: this DLSS-G file is opened for 3x to 6x only when the game starts with XEMFG picked.";
+  else if (!xmx.published) text += "\n3x to 6x: looked for when the first frame is generated.";
   else if (xmx.max_frames > 1) text += std::string("\n3x to ") + std::to_string(xmx.max_frames + 1) + "x: programs from " + xmx.model + ".";
   else text += std::string("\n2x only: ") + xmx.model + ".\nHSF makes 3x to 6x itself. When it cannot, MFG-Unlocker or the RenoDX MFG unlock add-on in the game's folder helps.";
   if (xmx.failure[0] != '\0') text += std::string(xmx.hooked == 0 ? "\nNot running, plain DLSS-G: " : "\nStopped: ") + xmx.failure + ".";
@@ -8351,6 +8364,7 @@ std::string FgEngineProblem(const FgEngineState& engine, const hsf::xmx::Status&
   if (!engine.running || engine.pick != 1) return {};
   if (!xmx.preflight) return "INTEL FILES: " + MenuShort(xmx.failure[0] != '\0' ? xmx.failure : "not checked yet", 60);
   if (xmx.failure[0] != '\0') return (xmx.hooked == 0 ? "PLAIN DLSS-G: " : "STOPPED: ") + MenuShort(xmx.failure, 60);
+  if (xmx.more_after_restart) return "2X ONLY: RESTART THE GAME FOR 3X TO 6X";
   if (xmx.published && xmx.max_frames == 1) return "2X ONLY: " + MenuShort(xmx.model, 60);
   return {};
 }
@@ -8366,8 +8380,6 @@ constexpr hsf::ui::Preset COLOUR_PRESETS[] = {
 static_assert(std::size(COLOUR_PRESETS) == hsf::monitor::COLOUR_COUNT && COLOUR_PRESETS[0].panel_rgb == hsf::ui::DEFAULT_PANEL_RGB &&
               COLOUR_PRESETS[0].accent_rgb == hsf::ui::DEFAULT_ACCENT_RGB);
 
-// RTX 30 and 20: MFG-Unlocker runs its own frame generation and sets the multiplier itself, so HSF's choice does nothing there.
-bool ModSetsMultiplier(const OlderCardMod& older) { return older.live && (older.family == 2 || older.family == 4); }
 // XeMFG running on Intel's own 2x model: 3X and up would only show the real frame again.
 bool XemfgAt2x(const hsf::xmx::Status& xmx) { return FgEngine().running && hsf::xmx::FramesToAsk(5, xmx) == 1; }
 // The multiplier's boxes that cannot be picked here (bit 0 is 2X): above what DLSS-G says this machine can do, once it has said.
@@ -8377,11 +8389,21 @@ uint32_t MultipliersOff(uint32_t max_frames, const hsf::xmx::Status& xmx) {
     if (i + 1 > max_frames) off |= 1u << i;
   return XemfgAt2x(xmx) ? off | 0x1Eu : off;
 }
-// A pick of the FG ENGINE row. Written at once; it applies when the game starts again.
+// A pick of the FG ENGINE row, or of HSF Monitor. Written at once, and applied at once where that is possible: in the helper, and in this process.
 void PickFgEngine(int pick) {
   FgEngine().pick = pick;
   WritePrivateProfileStringW(L"HSF", L"FgEngine", pick == 1 ? L"xemfg" : L"dlssg", g_ini_path);
-  Log(pick == 1 ? "FG ENGINE set to XEMFG (FgEngine=xemfg), from the next launch" : "FG ENGINE set to DLSS-G (FgEngine=dlssg), from the next launch");
+  // Back to the engine in use: nothing to change. A helper that is not running yet starts with the pick.
+  bool now = XmxNow().live || FgEngine().running == (pick == 1);
+  if (now) {
+    hsf::dlssg::SetFgEngine(pick == 1);
+#ifdef HSF_SL_GAME
+    // Only where DLSS-G runs in this process: on the helper's routes the game's own NGX is left alone.
+    if (g_sl_drive || g_sl_bring) now = hsf::xmx::SetWanted(pick == 1);
+#endif
+  }
+  if (now) FgEngine().running = pick == 1;
+  Log((std::string(pick == 1 ? "FG ENGINE set to XEMFG (FgEngine=xemfg)" : "FG ENGINE set to DLSS-G (FgEngine=dlssg)") + (now ? ", at once" : ", from the next launch")).c_str());
 }
 
 // A pick of the XEMFG RUNS ON row (xmx.h SetRunsOn). Applies at once, in this process or in the helper.
@@ -8529,7 +8551,7 @@ void DrawPanel(effect_runtime* runtime) {
   }
 
   // ---- FG engine: DLSS-G (NVIDIA's own) or XeMFG (Intel's XeSS frame generation run inside DLSS-G, xmx.h). A pick is written to
-  // HSF.ini and applies when the game starts again. The row stays one line: its note says the engine in use, hovering it gives XeMFG's full
+  // HSF.ini and applies at once where it can (PickFgEngine). The row stays one line: its note says the engine in use, hovering it gives XeMFG's full
   // state (FgEngineReport), and one amber line shows under it only when something is wrong (FgEngineProblem).
   FgEngineState& engine = FgEngine();
   const hsf::xmx::Status xmx = XmxNow();
@@ -8543,7 +8565,7 @@ void DrawPanel(effect_runtime* runtime) {
                                        "Recommended. Intel's XeSS frame generation, run inside DLSS-G.\n"
                                        "Needs libxess_fg.dll 1.3.1.78 and libxell.dll in HSF_streamline,\n"
                                        "which come with HSF.\n"
-                                       "Applies when the game starts again."};
+                                       "The first switch to it can stop the picture for a moment."};
     int pick = engine.pick;
     if (ui::Choice("##fgengine", ENGINES, 2, &pick, 0, TIPS) && pick != engine.pick) PickFgEngine(pick);
     if (recommend) ui::SignAbove("RECOMMENDED", c::GREEN);
@@ -10323,10 +10345,11 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         hsf::hsflog::Open((log_path + L"HSF.log").c_str());
       }
 #ifdef HSF_SL_GAME
-      // FgEngine (EXPERIMENTAL XeMFG, xmx.h): read once, a change needs a restart. The Intel files are looked for in HSF_streamline, then next to HSF.ini.
+      // FgEngine (EXPERIMENTAL XeMFG, xmx.h): the engine to start with. The Intel files are looked for in HSF_streamline, then next to HSF.ini.
       if (g_ini_path[0] != L'\0') {
         std::wstring folder = g_ini_path;
         folder.resize(folder.find_last_of(L'\\'));
+        hsf::xmx::SetHandleFeature(&hsf::ngx::FeatureOf);
         hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(), &Log);
       }
 #endif

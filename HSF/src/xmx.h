@@ -6,8 +6,9 @@
 // xmx_generator.hpp, xmx_policy.hpp and tag_states.hpp. The licence is in third_party/mfgadaunlock/LICENSE and THIRD_PARTY_NOTICES.md.
 //
 // libxess_fg.dll 1.3.1.78 and libxell.dll sit in HSF_streamline (or next to HSF.ini, the game's folder). Anything
-// missing or of another build: no hook, plain DLSS-G, and Snapshot says why. Hooking nvngx_dlssg.dll ends NVIDIA's own generation in that
-// process, so the hook goes in only after the preflight, and from then on a frame XeFG cannot make repeats the real one: never black.
+// missing or of another build: no hook, plain DLSS-G, and Snapshot says why. The hook is on NVIDIA's NGX (_nvngx.dll), so NVIDIA's own generation keeps
+// working and the engine can change while the game runs; when XeFG cannot work, DLSS-G makes the frames. Only where NGX cannot be hooked does the hook go into
+// nvngx_dlssg.dll, as before: that ends NVIDIA's own generation in that process, and a frame XeFG cannot make then repeats the real one: never black.
 #pragma once
 
 #include <windows.h>
@@ -19,7 +20,7 @@ namespace hsf::xmx {
 
 using LogFunction = void (*)(const char* text);
 
-// Once per process; later calls change nothing (the engine changes on a restart). wanted: HSF.ini FgEngine=xemfg. intel_folder: the game's folder
+// Once per process; later calls change nothing (SetWanted changes the engine). wanted: HSF.ini FgEngine=xemfg. intel_folder: the game's folder
 // (next to HSF.ini). libxess_fg.dll and libxell.dll are looked for in its HSF_streamline first, then in it.
 // HSF.ini XemfgTensor (xmx_tensor.h) is read here.
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log);
@@ -30,6 +31,12 @@ inline int RunsOnFromIni(const wchar_t* ini_path) {
   return GetPrivateProfileIntW(L"HSF", L"XemfgTensor", RUNS_ON_TENSOR, ini_path) == RUNS_ON_SHADERS ? RUNS_ON_SHADERS : RUNS_ON_TENSOR;
 }
 void SetRunsOn(int runs_on);
+// The menu's FG ENGINE while the game runs: true for XeMFG. Applies at the next real frame. False when it cannot be changed in this process
+// (Status::live false and XeMFG already in). The first switch to XeMFG loads Intel's files and sets it up, which takes a moment.
+bool SetWanted(bool wanted);
+// For a feature made before XeMFG's hooks: which NGX feature the handle is, -1 not known (ngx_input.h FeatureOf). Null where nothing else watches NGX.
+using HandleFeatureFunction = int (*)(const void* handle);
+void SetHandleFeature(HandleFeatureFunction feature);
 // From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Accepts generator copies found in the background. Does nothing unless Configure asked for XeMFG and the preflight passed.
 void Poll();
 // Unsubscribe before the add-on unloads.
@@ -41,7 +48,9 @@ bool WantedFromIni(const wchar_t* ini_path);
 struct Status {
   bool wanted = false;      // FgEngine=xemfg
   bool preflight = false;   // the Intel files are there and of the supported build
-  int hooked = 0;           // nvngx_dlssg.dll copies hooked: NVIDIA's generation is gone in this process once this is above 0
+  int hooked = 0;           // above 0: XeMFG is wanted and in place. 0 while DLSS-G makes the frames, also because XeMFG failed (`failure`)
+  bool live = true;         // the engine can be switched while the game runs (the hook is on NGX, or not in yet)
+  bool more_after_restart = false;  // 3x to 6x need a restart with XeMFG picked (mfg_unlock.h ShutForXemfg); filled in by who shows or sends the status
   bool generating = false;  // XeFG made a frame in the last 2 s
   uint32_t max_frames = 1;  // generated frames per real frame this model makes (1 = 2x, Intel's own model)
   bool published = false;   // the model was set up (at XeFG's first context): `model` says how

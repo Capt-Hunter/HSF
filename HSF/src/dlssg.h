@@ -118,6 +118,8 @@ void SetVSync(bool on);
 void SetGSync(bool on);
 // Any thread. What XeMFG's network runs on in the helper: xmx.h SetRunsOn (dlssg_link.h, version 18).
 void SetXemfgRunsOn(int runs_on);
+// The menu's FG ENGINE (xmx.h SetWanted): the running helper changes at its next real frame, the next one starts with it.
+void SetFgEngine(bool xemfg);
 // Any thread. Reflex's FPS cap (frames on screen per second, real + generated, as DLSS-G counts them; 0 = no cap) and boost. Applied on
 // the game thread's next FrameStart.
 void SetReflex(uint32_t fps_cap, bool boost);

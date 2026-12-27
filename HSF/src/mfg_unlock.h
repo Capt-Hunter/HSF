@@ -69,6 +69,12 @@ struct Status {
   int converted = 0;       // RTX 30 or 20: copies whose programs are rewritten
 };
 Status Snapshot();
+// RTX 40, 30 and 20: a DLSS-G file whose motion program HSF does not know was opened up for XeMFG only. NVIDIA's own frames would all be the same halfway
+// picture at 3x and up, so going back to DLSS-G needs a restart.
+// The driver's own old copy does not count when another file is fine: NGX leaves it for the newer one.
+bool NeedsXemfg();
+// The same kind of file in a run that started with DLSS-G: it was left at 2x. XeMFG picked while the game runs gets 3x to 6x only after a restart.
+bool ShutForXemfg();
 
 // ---- Public for the test ----
 Card CardFromDeviceId(uint32_t device_id);

@@ -291,6 +291,7 @@ class HelperHost final : public core::Host {
   void AfterPresent(UINT64 id) override {
     g_presented = true;
     hsf::xmx::SetRunsOn(g_b->tensor_runs_on);
+    if (const int32_t engine = g_b->fg_engine; engine != 0) hsf::xmx::SetWanted(engine == 2);
     // XeMFG's status for the add-on's menu, once a second (link version 15).
     static ULONGLONG xmx_written = 0;
     if (const ULONGLONG now = GetTickCount64(); now - xmx_written >= 1000) {
@@ -303,7 +304,8 @@ class HelperHost final : public core::Host {
       g_b->tensor_us[0] = static_cast<int32_t>(s.shader_ms * 1000.f);
       g_b->tensor_us[1] = static_cast<int32_t>(s.tensor_ms * 1000.f);
       g_b->xmx_max_frames = static_cast<int32_t>(s.max_frames);
-      g_b->xmx_flags = (s.wanted ? 1 : 0) | (s.preflight ? 2 : 0) | (s.hooked > 0 ? 4 : 0) | (s.generating ? 8 : 0) | (s.published ? 16 : 0) | 32;
+      g_b->xmx_flags = (s.wanted ? 1 : 0) | (s.preflight ? 2 : 0) | (s.hooked > 0 ? 4 : 0) | (s.generating ? 8 : 0) | (s.published ? 16 : 0) | 32 | (s.live && !hsf::unlock::NeedsXemfg() ? 64 : 0) |
+                       (hsf::unlock::ShutForXemfg() ? 128 : 0);
     }
     NoteLatency(InterlockedExchange64(&g_b->slot_start[id % RING], 0));
   }
