@@ -13,7 +13,8 @@ Start with the menu's status box. It names the route and gives the reason under 
 | D3D12: "HSF's D3D12 routes are off in HSF.ini" | `SlBringIn=0` or `InGameDlssg=0` set by hand | Remove the key. HSF picks the route again at the next launch. |
 | "This game's own Streamline has no DLSS-G", or "The game's DLSS-G is not found yet" that never goes away with DLSS on | The game starts Streamline for Reflex only, without DLSS-G (an Unreal game with NVIDIA's Streamline plugin and DLSS-G left out) | ADVANCED > GAME'S STREAMLINE > USE HSF'S STREAMLINE on, then restart the game. Turning it off goes back. |
 | "This game's Streamline is too old for HSF (1.x)" | The game ships Streamline 1.x (Returnal) | Not supported in version 1. Use the game's own frame generation. |
-| Red box "THIS GAME HAS ITS OWN FRAME GENERATION" | In-game route | Turn the game's own FG off in its settings, then press OK. |
+| Red box "THIS GAME HAS ITS OWN FRAME GENERATION" | In-game route | Advice, not an error. Turn the game's own DLSS Frame Generation on and its fps limit off, then press OK. With no such setting on your card, just press OK. |
+| Low real fps with the game's own frame generation on | The game's fps limit counts generated frames too (60 at 4X is 15 real) | Turn the game's fps limit off and use HSF's FPS CAP. |
 | Orange box "5X AND 6X ARE NOT RECOMMENDED WITH FLOW" | D3D12 game with DLSS, flow at 5x or 6x | Set MOTION to DLSS, or go to 4X or below. |
 | MULTIPLIER boxes crossed out above 2X | DLSS-G reports only 2x on this card | RTX 40: HSF unlocks 3x to 6x itself (EXPERIMENTAL); look for "MFG unlock" in `HSF.log` to see why it did not. RTX 30 and 20: the same line says whether the file was rewritten for the card, or why not. RTX 50 has 6x. |
 | RTX 30 or 20: the menu asks for one restart | The game starts its Streamline before ReShade loads HSF, and Streamline turned the card down | Restart the game once. HSF has put itself first in `ReShade.ini` (`LoadFromDllMain`). |
@@ -76,7 +77,7 @@ Notes from testing that matter for set-up:
 | Final Fantasy VII Remake (DX12; `-dx11` for D3D11) | No Streamline of its own: the bring-in route. Lumenite works as the source. Other mods in `_mods_off`. In D3D11 (`-dx11`) with Luma, HSF uses Luma's DLSS data (works at 6x). Its exit-time access violation in the NVIDIA driver after Alt+F4 is not an HSF crash. |
 | RE Village (DX12) | Bring-in route. Uplift and DFC NR work too (DFC needs its "Present with frame generation" on). |
 | Jusant (DX12) | NGX route, with motion from the game's DLSS. `SlLog=0`. |
-| AC Shadows, The Witcher 3 (DX12) | In-game route. Turn their own FG off. AC Shadows crashes once on its first launch with HSF (the NGX hook, since 0.9.9); CRASH PROTECTION then turns NGX MOTION off, and it runs. FLOW works in The Witcher 3. In AC Shadows FLOW works with TAA (DLSS off); with DLSS on it shakes (low base rate) and the GPU hung twice, so use MOTION AUTO or DLSS there. |
+| AC Shadows, The Witcher 3 (DX12) | In-game route. Tested with their own FG off. AC Shadows crashes once on its first launch with HSF (the NGX hook, since 0.9.9); CRASH PROTECTION then turns NGX MOTION off, and it runs. FLOW works in The Witcher 3. In AC Shadows FLOW works with TAA (DLSS off); with DLSS on it shakes (low base rate) and the GPU hung twice, so use MOTION AUTO or DLSS there. |
 | Crimson Desert (DX12) | Fails. Since its 4 Nov update the game refuses ReShade and crashes even without HSF. RTSS also crashes it at start. HSF's swap-chain flag fix (`KeepDxgiFlags`) is in, but not proven there. |
 | Returnal (DX12) | Streamline 1.x: HSF stays idle. |
 | Sekiro, Mirror's Edge Catalyst (DX11) | Need LaunchPad. Use a recent NR mod build. |

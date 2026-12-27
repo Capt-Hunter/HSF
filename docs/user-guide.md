@@ -70,7 +70,9 @@ Without a flow source on a DirectX 11 game, HSF says "no motion vectors".
 
 ### 4.3 Game settings
 
-- Turn **off** the game's own frame generation. On the in-game route the menu shows a red box, **THIS GAME HAS ITS OWN FRAME GENERATION**, until you press OK.
+- **DirectX 12 games with their own DLSS Frame Generation:** turn it **on**. The game then gives HSF its camera and its picture without the HUD, which look better than what HSF works out by itself. HSF's MULTIPLIER still decides how many frames are made. The menu shows a red box about this, **THIS GAME HAS ITS OWN FRAME GENERATION**, until you press OK. If the setting is missing or greyed out on your card, leave it: HSF works either way.
+- With it on, turn **off** the game's own fps limit. It counts generated frames too: a limit of 60 at 4X leaves only 15 real frames. Use HSF's FPS CAP instead, which also counts frames shown.
+- Every other frame generation in the game (FSR, XeSS), and any on DirectX 9, 11, Vulkan or OpenGL: turn it **off**.
 - Use windowed or borderless mode on DirectX 11.
 - VSync on or off both work. A frame cap gives smoother generation (see FPS CAP).
 

@@ -48,7 +48,7 @@ HSF sets LaunchPad up for frame generation by itself (the LAUNCHPAD row's AUTO, 
 
 | Game | What happens | Install notes |
 |---|---|---|
-| DirectX 12 | DLSS-G runs inside the game, on the game's own Streamline or on HSF's | HSF sets itself up during the first run and writes the route into `HSF.ini`; only a few games ask for one restart. An installer has nothing to do for this. Turn off the game's own frame generation. |
+| DirectX 12 | DLSS-G runs inside the game, on the game's own Streamline or on HSF's | HSF sets itself up during the first run and writes the route into `HSF.ini`; only a few games ask for one restart. An installer has nothing to do for this. If the game has its own DLSS Frame Generation, turn it on and the game's fps limit off; HSF still sets the multiplier. |
 | DirectX 11, 32-bit or 64-bit | DLSS-G runs in `hsf-dlssg-helper64.exe`, over the game's window | Windowed or borderless. |
 | DirectX 9, 32-bit or 64-bit | a bridge to Direct3D 11, then as DirectX 11 | ReShade as `d3d9.dll`. |
 | Vulkan (tested in 64-bit games) | a bridge to Direct3D 11, then as DirectX 11 | ReShade's Vulkan layer. A DXGI copy of ReShade (`dxgi.dll`) in the same folder keeps the Vulkan layer out, and then HSF does not load. |

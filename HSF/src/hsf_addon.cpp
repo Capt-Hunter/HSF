@@ -401,7 +401,7 @@ wchar_t g_sl_folder[MAX_PATH] = L"";
 bool g_logged = false;
 bool g_menu_open = false;
 bool g_borderless = true;  // HSF.ini Borderless: DX9 games asking for exclusive fullscreen get a borderless window instead (OnCreateSwapchain)
-bool g_game_fg_ok = false;  // HSF.ini GameFgWarningOk: the player pressed OK on the "turn off the game's frame generation" box, so it stays gone in this game
+bool g_game_fg_ok = false;  // HSF.ini GameFgWarningOk: the player pressed OK on the "this game has its own frame generation" box, so it stays gone in this game
 bool g_force_borderless = false;  // HSF.ini ForceBorderless (menu, ADVANCED > WINDOW): a game that chose windowed mode is made borderless fullscreen, live, in every API
 // The borderless crash rule. Some games crash when their window changes size (Dead Space 2, windowed 2560x1440 on a 3440x1440 monitor). With
 // ForceBorderless saved, every launch resized the window and crashed again, and the game could not be started. A crash in the game's exe within
@@ -8724,12 +8724,14 @@ void DrawPanel(effect_runtime* runtime) {
   const StackScan& stack = StackNow();
   // A game with its own DLSS frame generation (HSF drives the game's own Streamline). HSF can't reliably tell whether the game's FG setting is on (Shadows sets it before
   // HSF's hook is in), so this is advice on every such game until the player presses OK, which HSF.ini keeps for this game.
+  // On is better: the game then hands over its own camera and its picture without the HUD, and HSF's multiplier still wins. But the game's own fps limit then counts generated
+  // frames too (HookReflexOptions leaves it as it is). Off works as well, with what HSF finds by itself.
   // Not with REFLEX 2 on: the game's own frame generation makes it hand over its picture without the HUD, which keeps the HUD still.
   if (now.drive && !g_game_fg_ok && !g_reflex2) {
-    if (ui::AlertBox("##gamefgok", "THIS GAME HAS ITS OWN FRAME GENERATION", "TURN IT OFF IN THE GAME'S SETTINGS TO USE HSF", "OK")) {
+    if (ui::AlertBox("##gamefgok", "THIS GAME HAS ITS OWN FRAME GENERATION", "TURN ON ITS DLSS FG, TURN OFF ITS FPS LIMIT. HSF SETS THE MULTIPLIER", "OK")) {
       g_game_fg_ok = true;
       WritePrivateProfileStringW(L"HSF", L"GameFgWarningOk", L"1", g_ini_path);
-      Log("menu: the player pressed OK on the game's own frame generation warning (GameFgWarningOk=1)");
+      Log("menu: the player pressed OK on the game's own frame generation advice (GameFgWarningOk=1)");
     }
   }
 
