@@ -574,7 +574,7 @@ void KeyChip(const char* text) {
   DrawCaps(draw, ImVec2(min.x + pad, y + (h - size) * 0.5f), text, colour::RED, size);
 }
 
-void SignSpace() { ImGui::Dummy(ImVec2(1.f, Font() * 0.7f)); }
+void GroupSpace() { ImGui::Dummy(ImVec2(1.f, Font() * 0.7f)); }
 
 void SignAbove(const char* text, ImU32 colour) {
   ImDrawList* const draw = ImGui::GetWindowDrawList();

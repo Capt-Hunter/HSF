@@ -8767,7 +8767,7 @@ void DrawPanel(effect_runtime* runtime) {
   FgEngineState& engine = FgEngine();
   const hsf::xmx::Status xmx = XmxNow();
   const bool recommend = engine.pick == 0;  // the RECOMMENDED sign goes away once XeMFG is picked
-  ui::SignSpace();  // always there, so the rows stay where they are when the engine changes
+  ui::GroupSpace();  // between the menu's groups; always there, so no row moves. The RECOMMENDED sign stands in this one
   ui::RowLabel("FG ENGINE", c::GREEN);
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", FgEngineReport(engine, xmx).c_str());
   {
@@ -8826,6 +8826,7 @@ void DrawPanel(effect_runtime* runtime) {
   }
 
   // ---- Multiplier: only what DLSS-G says this machine can do, once it has said.
+  ui::GroupSpace();
   ui::RowLabel("MULTIPLIER", c::RED);
   const OlderCardMod& older = OlderCardModNow();
   // Show MFG-Unlocker's number and where to change it.
@@ -8893,6 +8894,7 @@ void DrawPanel(effect_runtime* runtime) {
 #endif
 
   // ---- Motion: the game's own data when it sends it, else optical flow. D3D11 games always use flow (and depth when found).
+  ui::GroupSpace();
   ui::RowLabel("MOTION", c::BLUE);
 #ifdef HSF_SL_GAME
   if (now.d3d12 || g_dlss_seen || luma || DlssOnly(g_seen.api)) {  // the last: AUTO SWITCH off must have its button, to turn it on again
@@ -9051,6 +9053,7 @@ void DrawPanel(effect_runtime* runtime) {
 
   // ---- Reflex. The game's own Streamline runs the game's Reflex: HSF only adds boost there. Reflex 2 (NVIDIA's Frame Warp) is a switch of its own, so it goes
   // with or without boost.
+  ui::GroupSpace();
   ui::RowLabel("REFLEX", c::PURPLE);
   static const char* const REFLEX[] = {"OFF", "ON", "ON+BOOST"};
   int reflex = now.drive ? (g_reflex_boost ? 2 : 1) : !g_reflex_sleep ? 0 : g_reflex_boost ? 2 : 1;
@@ -9203,6 +9206,7 @@ void DrawPanel(effect_runtime* runtime) {
   }
 
   // ---- The overlay on screen: off, mini, simple or advanced.
+  ui::GroupSpace();
   ui::RowLabel("OVERLAY", c::AMBER);
   if (OverlayChoice("##overlay")) changed = true;
   if (g_osd_key != 0) {
