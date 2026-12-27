@@ -147,6 +147,27 @@ int main() {
     Check(g.Cap() == 0 || g.Cap() > 300, "quiet scene: the frames come back");
   }
 
+  {
+    // Cyberpunk 2077: a stutter while the level loads sets a cap of 107 (35 for the game at 3x), then the card has room for 150.
+    Governor g;
+    Card card;
+    card.most = 112;
+    double clock = 100;
+    Run(g, card, clock, 12, 3, 0);
+    const uint32_t loading = g.Cap();
+    card.most = 150;
+    int seconds = 0;
+    while (seconds < 300 && g.Cap() != 0 && g.Cap() < 135) {
+      Run(g, card, clock, 1, 3, 0);
+      ++seconds;
+    }
+    std::printf("      cap %u from the loading screen, 90%% of the card's best after %d s\n", loading, seconds);
+    Check(loading != 0 && loading < 112, "loading stutter: a low cap");
+    Check(seconds <= 30, "then the card has room: the frames are back within 30 s");
+    Run(g, card, clock, 300, 3, 0);
+    Check(g.Cap() != 0 && g.Cap() < card.most * 0.97f + 1, "and the bigger steps do not bring the stutter back for good");
+  }
+
   Check(LoadReader::Busiest({{L"pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 40}, {L"pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 35},
                              {L"pid_2_luid_0x0_0x1_phys_0_eng_1_engtype_Compute", 50}}) == 75.f,
         "load: per engine summed over processes, the busiest engine");

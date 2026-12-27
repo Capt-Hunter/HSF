@@ -62,6 +62,10 @@ class Governor {
   static constexpr double UP_MAX_S = 80;
   static constexpr float DOWN = 0.95f;     // a step down: 5% fewer frames
   static constexpr float UP = 1.03f;       // a step up: 3% more
+  // With clear room on the card the cap itself holds the game back (one stutter while a level loads is enough to set a low one): bigger steps, sooner.
+  static constexpr float ROOM_LOAD = 90;   // clear room: under this load
+  static constexpr float ROOM_UP = 1.10f;  // at most 10% more a step
+  static constexpr float ROOM_WAIT = 0.4f; // after this share of the usual wait
   static constexpr uint32_t BASE_FLOOR = 30;  // the reserve never takes the game's own frame rate under this
 
   // Feeds one reading. Returns true when the cap changed.
@@ -115,10 +119,11 @@ class Governor {
       good_ += dt;
       bad_ = 0;
       full_ = false;
-      if (cap_ != 0 && good_ >= up_wait_) {
+      const bool room = in.load > 0 && in.load < ROOM_LOAD;
+      if (cap_ != 0 && good_ >= (room ? up_wait_ * ROOM_WAIT : up_wait_)) {
         good_ = 0;
         raised_ = true;
-        const uint32_t next = std::max(cap_ + 1, static_cast<uint32_t>(std::ceil(static_cast<float>(cap_) * UP)));
+        const uint32_t next = std::max(cap_ + 1, static_cast<uint32_t>(std::ceil(static_cast<float>(cap_) * (room ? std::clamp(FULL_LOAD / in.load, UP, ROOM_UP) : UP))));
         // Back to the player's cap once it is reached; with no cap of the player's, let go once the game no longer reaches this one
         // (something else holds it back, so the cap does nothing).
         if ((in.user_cap != 0 && next >= in.user_cap) || (in.user_cap == 0 && in.out_fps > 1.f && in.out_fps < static_cast<float>(cap_) * 0.9f)) cap_ = 0;
