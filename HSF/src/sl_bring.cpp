@@ -38,6 +38,7 @@
 #include "frame_checks.h"
 #include "hook_patch.h"
 #include "nvof_flow.h"
+#include "safe_read.h"
 
 namespace hsf::slbring {
 namespace {
@@ -417,20 +418,6 @@ Kind KindAt(uintptr_t address) {
   }
   ReleaseSRWLockExclusive(&g_range_lock);
   return kind;
-}
-
-// Whether `address` follows a call instruction: E8 rel32, or FF /2 through a register or memory.
-bool AfterCall(uintptr_t address) {
-  const auto* const p = reinterpret_cast<const uint8_t*>(address);
-  __try {
-    if (p[-5] == 0xE8) return true;
-    if (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10) return true;  // call [rip+disp32] or [reg+disp32]
-    if (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10) return true;  // call [reg+disp8]
-    if (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10) return true;  // call reg or [reg]
-    if (p[-7] == 0xFF && (p[-6] & 0x38) == 0x10) return true;  // call [reg+index*scale+disp32]
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-  }
-  return false;
 }
 
 // Whether DLSS-G is among the callers of this call. The unwinder stops at NVAPI's frames, so after the walk the stack itself is read: a value inside DLSS-G's code that follows a call

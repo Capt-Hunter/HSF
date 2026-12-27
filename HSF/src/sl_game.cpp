@@ -7,6 +7,7 @@
 #include "motion_timing.h"
 
 #include "hook_patch.h"
+#include "safe_read.h"
 #include "safe_try.h"
 
 #include <windows.h>
@@ -38,6 +39,7 @@ namespace {
 
 // No C++ objects in these: they use structured exceptions.
 bool SafeCopy(void* to, const void* from, size_t bytes) {
+  if (RunsOff(from, bytes)) return false;  // the bigger reads below can pass the end of the stack
   __try {
     std::memcpy(to, from, bytes);
     return true;

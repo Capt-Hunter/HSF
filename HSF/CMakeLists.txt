@@ -195,6 +195,8 @@ add_executable(hud_test tests/hud_test.cpp src/hud.cpp)
 target_link_libraries(hud_test PRIVATE d3d11 d3dcompiler)
 # Offline test of the GPU reserve: its governor, and one live reading of the card's load (build\<arch>\gpu_reserve_test.exe).
 add_executable(gpu_reserve_test tests/gpu_reserve_test.cpp)
+# Offline test of reading memory without a fault: return addresses on the stack, copies past its end (build\<arch>\safe_read_test.exe).
+add_executable(safe_read_test tests/safe_read_test.cpp)
 # Offline test of XeMFG's advice, tensor cores or shaders (build\<arch>\tensor_choice_test.exe).
 add_executable(tensor_choice_test tests/tensor_choice_test.cpp)
 # Offline test of the LaunchPad tune button's choices (build\<arch>\launchpad_tune_test.exe).
