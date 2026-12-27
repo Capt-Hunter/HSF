@@ -95,6 +95,7 @@ struct Options {
   std::wstring log;
   bool shared_ngx = false;
   bool draw_hud = false;
+  UINT hud_vertices = 6;  // --hud-vertices: a real game's HUD draw has many, a full-screen pass 3 to 6
   bool layer_hud = false;
   bool merge_hud = false;
   float turn = 0.0f;  // degrees a second
@@ -130,6 +131,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--log" && more) o.log = argv[++i];
     else if (a == L"--shared-ngx") o.shared_ngx = true;
     else if (a == L"--draw-hud") o.draw_hud = true;
+    else if (a == L"--hud-vertices" && more) o.hud_vertices = std::max(6, _wtoi(argv[++i]));
     else if (a == L"--layer-hud") o.draw_hud = o.layer_hud = true;
     else if (a == L"--merge-hud") o.draw_hud = o.layer_hud = o.merge_hud = true;
     else if (a == L"--sway") o.sway = true;
@@ -592,7 +594,7 @@ int wmain(int argc, wchar_t** argv) {
         "#define ROOT \"RootConstants(num32BitConstants=8,b0)\"\n"
         "cbuffer C:register(b0){float4 box;float4 colour;};"
         "[RootSignature(ROOT)] float4 vs(uint i:SV_VertexID):SV_Position{const uint2 c[6]={{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};"
-        "return float4(lerp(box.xy,box.zw,float2(c[i])),0,1);}"
+        "return float4(lerp(box.xy,box.zw,float2(c[i%6])),0,1);}"
         "[RootSignature(ROOT)] float4 ps():SV_Target{return colour;}";
     ComPtr<ID3DBlob> vs, ps, errors;
     if (FAILED(D3DCompile(HLSL, sizeof(HLSL) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_1", 0, 0, &vs, &errors)) ||
@@ -1077,7 +1079,7 @@ int wmain(int argc, wchar_t** argv) {
       list->SetPipelineState(hud_pipeline.Get());
       list->SetGraphicsRoot32BitConstants(0, 8, constants, 0);
       list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-      list->DrawInstanced(6, 1, 0, 0);
+      list->DrawInstanced(o.hud_vertices, 1, 0, 0);
       if (o.merge_hud) {
         const auto decoys = [&] {
           const D3D12_RESOURCE_BARRIER in[] = {Transition(decoy_picture.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET), Transition(decoy_layer.Get(), READ, D3D12_RESOURCE_STATE_RENDER_TARGET)};

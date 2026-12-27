@@ -230,7 +230,7 @@ NUMBERS picks how the big numbers look in the menu, the overlays and HSF Monitor
 
 - **MINI** (the default): the frames on screen (FG), the game's own frames (BASE) and the frame graph. LINE puts them on one line; STACKED puts the graph under the numbers. While nothing is generated, FG says OFF: grey, or red when HSF has a problem. The menu then says which.
 - **SIMPLE**: a see-through panel in the style of RTSS. It shows FPS out, base FPS, latency (DirectX 11 helper route only), frame time and p99, and a pacing verdict: SMOOTH, UNEVEN (p99 over 1.3x the median) or HITCHING (a frame over 2x the median, in the last 120 frames). It also has an RTSS-style line graph: white frames, red hitches, green latency and the cap as an amber dashed line.
-- **ADVANCED**: a solid panel with generation (mode, route, motion, depth, HUD, MFG-Unlocker), Reflex, FPS cap, latency parts from the driver report, and base frames (frame time, p1/p99, 1% low, hitches, pacing).
+- **ADVANCED**: a solid panel with generation (mode, route, motion, depth, HUD), Reflex, FPS cap, latency parts from the driver report, and base frames (frame time, p1/p99, 1% low, hitches, pacing). MOTION says where the motion comes from: the game's DLSS data, or FLOW + LAUNCHPAD (or LUMENITE, NVOF) when there is none.
 
 ### 6.1 HSF Monitor, the pop-out window
 

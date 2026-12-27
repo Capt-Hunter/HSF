@@ -538,7 +538,9 @@ hsf::frame_checks::GameChecks* g_sl_game_checks = nullptr;  // kept behind g_sl_
 SRWLOCK g_sl_checks_lock = SRWLOCK_INIT;
 
 void SlhMarkVectors();
+std::atomic<ULONGLONG> g_slh_vectors_at{0};  // the game's own vectors last came, through its Streamline
 void SlVectors(void* command_list, void* motion, uint32_t state, const uint32_t extent[4], const float scale[2]) {
+  g_slh_vectors_at.store(GetTickCount64(), std::memory_order_relaxed);
   SlhMarkVectors();
   AcquireSRWLockShared(&g_sl_checks_lock);
   if (g_sl_game_checks != nullptr) g_sl_game_checks->NoteVectors(static_cast<ID3D12GraphicsCommandList*>(command_list), static_cast<ID3D12Resource*>(motion), state, extent, scale);
@@ -3790,6 +3792,8 @@ void OnGamePresent(const void* token, uint32_t index) {
     }
   }
   g_feed_watch.PresentStart(index, have ? f.serial : 0, now);
+  // The HUD finder counts the game's frames by its vectors. With its own frame generation off a game may send Streamline none: the finder then found the HUD once and stood still.
+  if (g_slh_on.load(std::memory_order_relaxed) && GetTickCount64() - g_slh_vectors_at.load(std::memory_order_relaxed) > hsf::motiontiming::EVALUATE_GONE_MS) SlhMarkVectors();
 }
 bool FeedsAtPresent() { return GetTickCount64() - g_feed_direct_at.load(std::memory_order_acquire) <= hsf::motiontiming::OPTICAL_GONE_MS; }
 void ReportFeed() {
@@ -3901,10 +3905,19 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
   hsf::slbring::Frame(feed);
 }
 
+// Flow in use, with who makes it: "FLOW" alone read as if LaunchPad was not there.
+const char* FlowSourceLabel() {
+  if (NvofOn()) return "FLOW + NVOF";
+  if (!g_seen.have_motion) return "NO FLOW EFFECT";  // none loaded, or one that gives no texture (it did not compile)
+  if (g_seen.source == SOURCE_LAUNCHPAD) return "FLOW + LAUNCHPAD";
+  if (g_seen.source == SOURCE_LUMENITE) return "FLOW + LUMENITE";
+  return "FLOW";
+}
+
 // What feeds DLSS-G's motion now, for the menu, the overlay and the finder. Flow is never shown as the game's data.
 const char* MotionSourceLabel(bool d3d12) {
   if (g_waiting_dlss) return "WAITING FOR DLSS DATA";
-  if (!g_using_dlss) return "FLOW, NO GAME DATA";
+  if (!g_using_dlss) return FlowSourceLabel();
   if (g_sl_drive && g_sl_game_data) return "GAME DATA (STREAMLINE)";
   if (!d3d12 && LumaLoaded()) return "LUMA (DLSS)";
   return "GAME DLSS (NGX)";
@@ -9966,7 +9979,7 @@ void DrawOverlay(bool advanced) {
     const char* route = v.route;
     if (std::strncmp(route, "IN GAME // ", 11) == 0) route += 11;
     line(x, w, y1, "ROUTE", c::DIM, route, c::TEXT);
-    const char* motion_source = "FLOW, NO GAME DATA";
+    const char* motion_source = "FLOW";
 #ifdef HSF_SL_GAME
     motion_source = MotionSourceLabel(v.d3d12);
 #endif
@@ -9974,27 +9987,6 @@ void DrawOverlay(bool advanced) {
     if (!v.d3d12) line(x, w, y1, "DEPTH", c::DIM, DepthSent() ? "FOUND" : "NONE (FLAT)", DepthSent() ? c::TEXT : c::AMBER);
     if (const HudSetting hud = HudSettingNow(v); hud.setting != nullptr)
       line(x, w, y1, "HUD", c::DIM, *hud.setting ? "PROTECTED" : "NOT PROTECTED", *hud.setting ? c::TEXT : c::DIM);
-    const OlderCardMod& older = OlderCardModNow();
-    // XeMFG took its 3x-6x programs from MFG-Unlocker's file (not from the RenoDX unlock add-on).
-    std::string model_lower = xmx.model;
-    for (char& ch : model_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    const bool xmx_uses_mod = fg_engine.running && xmx.hooked > 0 && xmx.published && xmx.max_frames > 1 && model_lower.find("renodx") == std::string::npos &&
-                              model_lower.rfind("hsf itself", 0) != 0;
-    if (older.live && older.family != 5) {
-      if (older.safe_max != 0) std::snprintf(value, sizeof(value), "UP TO %uX", older.safe_max);
-      else std::snprintf(value, sizeof(value), "LOADED");
-      line(x, w, y1, "MFG-UNLOCKER", c::DIM, value, c::AMBER);
-    } else if (older.live || xmx_uses_mod) {
-      // RTX 50 has MFG of its own, so MFG-Unlocker unlocks nothing there; it is loaded all the same, and XeMFG may run on its programs.
-      line(x, w, y1, "MFG-UNLOCKER", c::DIM, xmx_uses_mod ? "LOADED // XEMFG 3X-6X" : "LOADED // NOT NEEDED ON RTX 50", c::TEXT);
-#ifdef HSF_SL_GAME
-    } else if (hsf::unlock::Snapshot().wanted) {
-      // HSF's own unlock (mfg_unlock.h), in this process or the helper: what DLSS-G offers says whether it took.
-      line(x, w, y1, "MFG UNLOCK", c::DIM, hsf::unlock::Snapshot().older ? "BUILT IN // EXPERIMENTAL" : v.max_frames > 1 ? "BUILT IN" : "BUILT IN // 2X SO FAR", v.max_frames > 1 ? c::TEXT : c::AMBER);
-#endif
-    } else {
-      line(x, w, y1, "MFG-UNLOCKER", c::DIM, "NOT IN USE", c::DIM);
-    }
 
     section(x, y1, "REFLEX");
     const char* reflex_mode = v.drive ? (g_reflex_boost ? "GAME + BOOST" : "GAME") : !g_reflex_sleep ? "OFF" : g_reflex_boost ? "ON + BOOST" : "ON";
@@ -10263,7 +10255,7 @@ void OnMonitorFrame(effect_runtime* runtime) {
   strncpy_s(m.api, v.api, _TRUNCATE);
   strncpy_s(m.route, v.route, _TRUNCATE);
   strncpy_s(m.engine, FgEngineName(FgEngine(), XmxNow()), _TRUNCATE);
-  const char* motion = "FLOW, NO GAME DATA";
+  const char* motion = "FLOW";
 #ifdef HSF_SL_GAME
   motion = MotionSourceLabel(v.d3d12);
 #endif
