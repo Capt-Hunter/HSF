@@ -119,6 +119,31 @@ bool CodeStillThere(const void* address) {
   return VirtualQuery(address, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 }
 
+bool LeadsTo(const void* code, const void* to) {
+  const uint8_t* at = static_cast<const uint8_t*>(code);
+  for (int i = 0; i < 16; ++i) {
+    if (at == to) return true;
+    uint8_t head[6];
+    if (at == nullptr || !SafeCopy(head, at, sizeof(head))) return false;
+    if (head[0] == 0xEB) {
+      at += 2 + static_cast<int8_t>(head[1]);
+    } else if (head[0] == 0xE9) {
+      int32_t displacement;
+      std::memcpy(&displacement, head + 1, 4);
+      at += 5 + static_cast<intptr_t>(displacement);
+#if defined(_M_X64)
+    } else if (head[0] == 0xFF && head[1] == 0x25) {
+      int32_t displacement;
+      std::memcpy(&displacement, head + 2, 4);
+      if (!SafeCopy(&at, at + 6 + displacement, sizeof(at))) return false;
+#endif
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
 // All 8 bytes in one write, so a thread entering the function sees the old start or the new one, never half of each. A function that is not 8-byte aligned (only with the
 // full decoder, H3) cannot be written in one go: the bytes are copied, as MinHook does, and a thread entering at that very moment could see half of each.
 static bool WriteFirstBytes(uint8_t* target, const uint8_t bytes[8]) {
@@ -153,10 +178,11 @@ static bool WriteFirstBytes(uint8_t* target, const uint8_t bytes[8]) {
 // survives the reload, so each hook leaves there where its relay is. Remove points the relay at the trampoline; the next load finds it and points it at the new hook again.
 static void RelayName(const Hook& hook, wchar_t* name, size_t size) { std::swprintf(name, size, L"HSF_HOOK_%hs", hook.name); }
 
+// With the process id: a game that starts itself again hands its environment on, and there the same addresses can hold something else.
 static void PublishRelay(const Hook& hook) {
   wchar_t name[64], value[96];
   RelayName(hook, name, 64);
-  std::swprintf(value, 96, L"%p %p %p", static_cast<void*>(hook.target), static_cast<void*>(hook.relay), static_cast<void*>(hook.trampoline));
+  std::swprintf(value, 96, L"%p %p %p %lu", static_cast<void*>(hook.target), static_cast<void*>(hook.relay), static_cast<void*>(hook.trampoline), GetCurrentProcessId());
   SetEnvironmentVariableW(name, value);
 }
 
@@ -215,7 +241,8 @@ static bool Adopt(Hook& hook, uint8_t* target, Lines& out) {
   RelayName(hook, name, 64);
   if (GetEnvironmentVariableW(name, value, 96) == 0) return false;
   void *old_target = nullptr, *relay = nullptr, *trampoline = nullptr;
-  if (swscanf_s(value, L"%p %p %p", &old_target, &relay, &trampoline) != 3 || old_target != target) return false;
+  unsigned long process = 0;
+  if (swscanf_s(value, L"%p %p %p %lu", &old_target, &relay, &trampoline, &process) != 4 || process != GetCurrentProcessId() || old_target != target) return false;
   uint8_t head[6];
   if (!CodeStillThere(relay) || !CodeStillThere(trampoline) || !SafeCopy(head, relay, sizeof(head))) return false;
   if (head[0] != 0xFF || head[1] != 0x25 || head[2] != 0 || head[3] != 0 || head[4] != 0 || head[5] != 0) return false;
@@ -280,6 +307,49 @@ static bool ChainHotPatch(Hook& hook, uint8_t* target, const char* bytes_text, L
   return true;
 }
 
+// Every function a Hook of this load has patched, as the Hook was right after. A Hook knows only its last one. Under g_lock.
+static Hook g_sites[64];
+static const void* g_site_modules[64];  // the module each is in, or null
+
+static void NoteSite(const Hook& hook) {
+  Hook* to = nullptr;
+  for (Hook& site : g_sites) {
+    if (site.target == hook.target && site.hook == hook.hook) {
+      to = &site;
+      break;
+    }
+    if (site.target == nullptr && to == nullptr) to = &site;
+  }
+  if (to == nullptr) return;
+  *to = hook;
+  MEMORY_BASIC_INFORMATION mbi{};
+  g_site_modules[to - g_sites] = VirtualQuery(hook.target, &mbi, sizeof(mbi)) != 0 && mbi.Type == MEM_IMAGE ? mbi.AllocationBase : nullptr;
+}
+
+// target already leads to this hook: nothing to patch. True when that settled it.
+static bool AlreadyLeads(Hook& hook, uint8_t* target, Lines& out) {
+  uint8_t head = 0;
+  if (!SafeCopy(&head, target, 1)) return false;
+  for (const Hook& site : g_sites) {
+    if (site.target != target || site.hook != hook.hook || std::strcmp(site.name, hook.name) != 0) continue;
+    // Still HSF's jump, or another tool's on top of it, which leads through HSF's relay. Any other start: the function's own bytes are back, so it is hooked anew.
+    if (head != 0xE9 && head != 0xEB && head != 0xFF) return false;
+    void** const real = hook.real;
+    hook = site;
+    hook.real = real;
+    *hook.real = hook.trampoline;
+    Say(out, "hook %s: back at %p, which HSF has hooked already", hook.name, target);
+    return true;
+  }
+  if (!LeadsTo(target, hook.hook)) return false;
+  static const uint8_t* s_said = nullptr;
+  if (s_said != target) {
+    s_said = target;
+    Say(out, "hook %s: %p already leads to HSF, left as it is", hook.name, target);
+  }
+  return true;
+}
+
 // Under g_lock. A function already hooked by someone else starts with a jump. If that jump leads through HSF's own relay (an earlier load of HSF, under someone
 // else's hook), the relay is taken back. Otherwise HSF hooks on top: the jump is moved into the trampoline, so HSF runs first and then their hook (RenoDX DLSS on NGX in Jusant).
 static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
@@ -287,6 +357,7 @@ static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
   char bytes_text[64] = "";
   uint8_t first[32] = {};
   if (!SafeCopy(first, target, sizeof(first))) return false;
+  if (AlreadyLeads(hook, target, out)) return true;
   if (first[0] == 0xE9 && Adopt(hook, target, out)) return true;
   for (int i = 0; i < 12; ++i) std::snprintf(bytes_text + i * 3, 4, "%02x ", first[i]);
   if (first[0] == 0xEB && first[1] == 0xF9) return ChainHotPatch(hook, target, bytes_text, out);
@@ -389,7 +460,7 @@ static bool InstallLocked(Hook& hook, uint8_t* target, Lines& out) {
   return true;
 }
 
-static void RemoveLocked(Hook& hook, Lines& out) {
+static void RemoveOneLocked(Hook& hook, Lines& out) {
   if (!hook.installed) return;
   hook.installed = false;
   if (!CodeStillThere(hook.target)) return;
@@ -424,6 +495,22 @@ static void RemoveLocked(Hook& hook, Lines& out) {
   SetEnvironmentVariableW(name, nullptr);
 }
 
+static void RemoveLocked(Hook& hook, Lines& out) {
+  // The functions this hook was moved over before the one it is on now.
+  for (Hook& site : g_sites) {
+    if (site.target == nullptr || site.hook != hook.hook || std::strcmp(site.name, hook.name) != 0) continue;
+    if (hook.installed && site.target != hook.target) RemoveOneLocked(site, out);
+    site = Hook{};
+  }
+  RemoveOneLocked(hook, out);
+}
+
+void ForgetModule(const void* base) {
+  PatchLock lock;
+  for (size_t i = 0; i < std::size(g_sites); ++i)
+    if (g_sites[i].target != nullptr && g_site_modules[i] == base) g_sites[i] = Hook{};
+}
+
 uint8_t* NearSlot(const uint8_t* target) {
   PatchLock lock;
   return NearSlotLocked(target);
@@ -434,7 +521,9 @@ bool Install(Hook& hook, uint8_t* target, Log log) {
   bool installed;
   {
     PatchLock lock;
+    const uint8_t* const before = hook.installed ? hook.target : nullptr;
     installed = InstallLocked(hook, target, lines);
+    if (installed && hook.installed && hook.target == target && before != target) NoteSite(hook);
   }
   Flush(lines, log);
   return installed;
@@ -470,7 +559,7 @@ bool HookSet::Add(const char* name, void* target, void* hook_function, void** re
       free_hook->hook = hook_function;
       free_hook->real = real;
       installed = InstallLocked(*free_hook, static_cast<uint8_t*>(target), lines);
-      if (!installed) *free_hook = Hook{};
+      if (!installed || !free_hook->installed) *free_hook = Hook{};
     }
   }
   Flush(lines, log);

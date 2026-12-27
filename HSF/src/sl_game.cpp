@@ -400,6 +400,9 @@ SetDlssgOptionsFn g_real_dlssg_options = nullptr;
 // HSF's own options go in through slDLSSGSetOptions' entry, so other tools hooked there (ReLimiter reads the mode from each call) see what DLSS-G really gets.
 // Set on HSF's thread for that call only: HookDlssgOptions then passes it straight on.
 thread_local bool t_own_options_call = false;
+// How many of HSF's options hooks this thread is inside. More than one: the "real" function came back to HSF. OptionsLock cannot be taken twice, so without this count
+// the thread waits for itself for good (Cyberpunk 2077's black screen).
+thread_local int t_options_depth = 0;
 // The game sent options HSF overrides (its mode or frame count differ from HSF's): tools hooked on the entry saw the game's, so DriveFrame sends HSF's again.
 std::atomic<bool> g_options_echo{false};
 SetReflexOptionsFn g_real_reflex_options = nullptr;
@@ -1044,6 +1047,20 @@ sl::Result HookDlssOptions(const sl::ViewportHandle& viewport, const sl::DLSSOpt
 
 sl::Result HookDlssgOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
   InFlight in_flight;
+  struct Depth {
+    Depth() { ++t_options_depth; }
+    ~Depth() { --t_options_depth; }
+  } depth;
+  if (t_options_depth > 1) {
+    // Another tool's hook under HSF's may call the function again itself: that call goes on as it is. Going round again and again is a loop, and it ends here.
+    if (t_options_depth <= 4) return g_real_dlssg_options(viewport, options);
+    static std::atomic<bool> s_said{false};
+    if (!s_said.exchange(true)) {
+      Lock lock;
+      Line("DLSS-G's options call leads back to HSF itself (%p): the loop is cut, so DLSS-G does not get these options", reinterpret_cast<void*>(g_real_dlssg_options));
+    }
+    return sl::Result::eOk;
+  }
   if (t_own_options_call) return g_real_dlssg_options(viewport, options);
   alignas(16) unsigned char bytes[OPTIONS_BYTES] = {};
   // Much more than the struct, in case it is newer than the SDK's. If that runs off the end of the stack, the SDK's size.
@@ -1487,8 +1504,8 @@ void* HandOutOptions(void* real) {
   }
   g_options_stub = stub;
   g_plugin_route.store(true);
-  wchar_t value[64];
-  std::swprintf(value, 64, L"%p %p %p", static_cast<void*>(stub), real, static_cast<void*>(relay));
+  wchar_t value[96];
+  std::swprintf(value, 96, L"%p %p %p %lu", static_cast<void*>(stub), real, static_cast<void*>(relay), GetCurrentProcessId());
   SetEnvironmentVariableW(STUB_VARIABLE, value);
   Line("DLSS-G's slDLSSGSetOptions (%p) handed to Streamline as HSF's (%p, %s) through the plugin hook: DLSS-G's code is not patched", real, static_cast<void*>(stub),
        stub != relay ? "a stub in DLSS-G's module, then HSF's relay" : "HSF's relay");
@@ -1506,13 +1523,13 @@ void* PluginFunction(int copy, const char* name) {
 
 // An earlier load of HSF handed out the stub: Streamline still calls it, so point it at this load's hook.
 void AdoptOptionsStub() {
-  wchar_t value[64] = L"";
-  if (GetEnvironmentVariableW(STUB_VARIABLE, value, 64) == 0) return;
+  wchar_t value[96] = L"";
+  if (GetEnvironmentVariableW(STUB_VARIABLE, value, 96) == 0) return;
   void *stub = nullptr, *real = nullptr, *relay = nullptr;
   uint8_t head[6];
-  const int fields = swscanf_s(value, L"%p %p %p", &stub, &real, &relay);
-  if (fields == 2) relay = stub;  // a build of HSF that handed out the relay itself
-  if (fields < 2 || !CodeStillThere(stub) || !CodeStillThere(real) || !CodeStillThere(relay) || !SafeCopy(head, relay, sizeof(head))) return;
+  unsigned long process = 0;  // another process's (a game that started itself again): not this one's addresses
+  if (swscanf_s(value, L"%p %p %p %lu", &stub, &real, &relay, &process) != 4 || process != GetCurrentProcessId()) return;
+  if (!CodeStillThere(stub) || !CodeStillThere(real) || !CodeStillThere(relay) || !SafeCopy(head, relay, sizeof(head))) return;
   if (head[0] != 0xFF || head[1] != 0x25 || head[2] != 0 || head[3] != 0 || head[4] != 0 || head[5] != 0) return;
   g_real_dlssg_options = reinterpret_cast<SetDlssgOptionsFn>(real);
   std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1601,6 +1618,7 @@ void ScanPlugins() {
     if (still) continue;
     Line("DLSS-G's plugin copy %d (%p) was unloaded: dropped", i, static_cast<void*>(g_plugin_module[i]));
     if (g_plugin_route.load() && g_real_dlssg_options != nullptr && !CodeStillThere(reinterpret_cast<const void*>(g_real_dlssg_options))) g_plugin_route.store(false);
+    hookpatch::ForgetModule(g_plugin_module[i]);
     g_plugin_module[i] = nullptr;
     g_plugin_real[i] = nullptr;
     g_plugin_hooks[i].installed = false;

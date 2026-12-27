@@ -45,9 +45,18 @@ uint8_t* ModuleCave(const void* inside, size_t bytes);
 // Writes bytes into code that may be read-only (a module's own pages), then flushes the instruction cache.
 bool WriteCode(uint8_t* at, const void* bytes, size_t size);
 
+// Whether code at this address leads to `to` through nothing but jumps (e9, eb, ff 25), as HSF's own patches, relays and stubs do.
+bool LeadsTo(const void* code, const void* to);
+
+// The module at this address was unloaded: a function hooked there is no longer HSF's, and another module may load at the same place.
+void ForgetModule(const void* base);
+
 // Hooks target with hook.hook; *hook.real gets what calls the original. Messages go to log (may be null). The caller keeps hook; the patcher's lock guards its patching.
 bool Install(Hook& hook, uint8_t* target, Log log);
-// Puts the function's bytes back, or, if someone hooked on top, points HSF's relay at the trampoline.
+// One Hook may be moved from function to function (another copy of DLSS-G's plugin, and back). Each stays hooked, and one named again only gets its own trampoline back
+// in *hook.real: patching it a second time would make HSF's own jump the "real function", and HSF would call itself for good. Code that leads to hook.hook without a patch
+// of this load (HSF's own stub) is left alone, and *hook.real stays.
+// Puts the function's bytes back, or, if someone hooked on top, points HSF's relay at the trampoline. Every function this Hook was moved over, not only the last.
 void Remove(Hook& hook, Log log);
 
 // One caller's hooks (the NGX readers on D3D12, D3D11 and Vulkan each have one). RemoveAll removes only this set's hooks. Safe from any thread.

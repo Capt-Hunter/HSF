@@ -13,7 +13,9 @@
 #include <sl_dlss.h>
 #include <sl_reflex.h>
 
+#include <atomic>
 #include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -528,6 +530,39 @@ void TestDrive(sl::Result (*set_loaded)(sl::Feature, bool), EvaluateFn evaluate,
   hsf::slgame::Poll();
   Check(g_fake_mode == sl::DLSSGMode::eOn && g_fake_frames == 2, "restart: generation goes on as in the first run");
   hsf::slgame::Stop(false);
+
+  // A function whose own code goes on into HSF's hook again, in a way no patcher can see beforehand: the calls must come back, not wait for each other for good.
+  // On a thread of its own, so a deadlock fails the test instead of stopping it.
+  {
+    uint8_t* const entry = MakeStub();
+    hsf::slgame::Start(log, true);
+    hsf::slgame::SetGeneration(true, 2);
+    Check(hsf::slgame::HookFeatureFunctionForTest("slDLSSGSetOptions", entry), "loop: HSF hooks the entry");
+    std::memcpy(entry + 0x100, &entry, sizeof(entry));  // where the function goes on: back to its own start
+    static std::atomic<bool> s_back{false};
+    std::thread caller([entry] {
+      sl::DLSSGOptions g{};
+      g.mode = sl::DLSSGMode::eOff;
+      reinterpret_cast<SetDlssgOptionsFn>(entry)(sl::ViewportHandle(0), g);
+      s_back = true;
+    });
+    for (int i = 0; i < 100 && !s_back; ++i) Sleep(20);
+    Check(s_back, "loop: the game's call comes back");
+    if (!s_back) {
+      caller.detach();
+      std::printf("deadlock: the rest of the test cannot run\n");
+      std::fflush(stdout);
+      TerminateProcess(GetCurrentProcess(), 1);
+    }
+    caller.join();
+    const void* const fake = reinterpret_cast<const void*>(&FakeSetOptions);
+    std::memcpy(entry + 0x100, &fake, sizeof(fake));
+    const uint32_t before = g_fake_calls;
+    sl::DLSSGOptions g{};
+    reinterpret_cast<SetDlssgOptionsFn>(entry)(viewport, g);
+    Check(g_fake_calls == before + 1, "loop: once the way is clear, DLSS-G gets the options again");
+    hsf::slgame::Stop(false);
+  }
 
   // ReLimiter: a tool on the entry ahead of HSF must read what DLSS-G gets. HSF's own calls go in through the entry, the game's struct carries HSF's mode and
   // frame count, and where that struct cannot be written HSF sends its own again, at most every ECHO_GAP_MS.

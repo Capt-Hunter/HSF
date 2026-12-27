@@ -156,12 +156,67 @@ void TestModuleCave() {
   Check(ModuleCave(&on_stack, 14) == nullptr, "cave: memory in no module has none");
 }
 
+// One Hook, several functions: Streamline can name another copy's function and then the first again, and a function can lead to HSF through a stub of HSF's own.
+// Hooking such a function a second time used to save HSF's own jump as "the real function": HSF then called itself for good (Cyberpunk 2077's black screen).
+IntFn g_real_e = nullptr;
+int g_depth_e = 0;
+int HookE() {
+  if (g_depth_e > 3) return -10000;  // in a loop
+  ++g_depth_e;
+  const int result = g_real_e() + 10;
+  --g_depth_e;
+  return result;
+}
+
+// mov [rsp+8], rbx; mov eax, value; ret
+uint8_t* MakeReturn(uint8_t* at, uint8_t value) {
+  const uint8_t code[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0xB8, value, 0, 0, 0, 0xC3};
+  std::memcpy(at, code, sizeof(code));
+  return at;
+}
+
+void TestNoLoop() {
+  using namespace hsf::hookpatch;
+  auto* const page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+  uint8_t* const one = MakeReturn(page, 1);
+  uint8_t* const two = MakeReturn(page + 64, 2);
+  const auto call_one = reinterpret_cast<IntFn>(one);
+  const auto call_two = reinterpret_cast<IntFn>(two);
+  Hook hook{"no_loop", reinterpret_cast<void*>(&HookE), reinterpret_cast<void**>(&g_real_e)};
+  Check(Install(hook, one, nullptr) && call_one() == 11, "loop: the first function is hooked (11)");
+  Check(Install(hook, two, nullptr) && call_two() == 12, "loop: the second function is hooked (12)");
+  Check(Install(hook, one, nullptr) && call_one() == 11, "loop: back to the first, still 11, HSF does not call itself");
+  Check(Install(hook, two, nullptr) && call_two() == 12, "loop: and to the second again (12)");
+
+  // A tool's own jump on top of the first function, then Streamline names it again.
+  const bool on_top = MH_Initialize() == MH_OK && MH_CreateHook(one, reinterpret_cast<void*>(&ToolHook), reinterpret_cast<void**>(&g_tool_real)) == MH_OK && MH_EnableHook(one) == MH_OK;
+  Check(on_top && Install(hook, one, nullptr) && call_one() == 111, "loop: under another tool's hook, named again (111)");
+  MH_DisableHook(one);
+  MH_RemoveHook(one);
+  MH_Uninitialize();
+
+  // A stub that jumps to a relay that jumps to HSF's hook: HSF's own way in, not a function to hook.
+  uint8_t* const relay = page + 256;
+  uint8_t* const stub = page + 320;
+  WriteAbsoluteJump(relay, reinterpret_cast<const void*>(&HookE));
+  WriteAbsoluteJump(stub, relay);
+  uint8_t before[14];
+  std::memcpy(before, stub, sizeof(before));
+  Check(Install(hook, stub, nullptr) && std::memcmp(before, stub, sizeof(before)) == 0, "loop: HSF's own stub is left as it is");
+  Check(reinterpret_cast<IntFn>(stub)() == 11, "loop: a call through it reaches the function once (11)");
+  Check(LeadsTo(stub, reinterpret_cast<const void*>(&HookE)) && !LeadsTo(reinterpret_cast<const void*>(g_real_e), reinterpret_cast<const void*>(&HookE)), "loop: what HSF calls as the real function does not lead back to HSF");
+
+  Remove(hook, nullptr);
+  Check(call_one() == 1 && call_two() == 2, "loop: after the unload both functions have their own bytes back");
+}
+
 }  // namespace
 
 int main() {
   TestDecoder();
   TestHooks();
   TestModuleCave();
+  TestNoLoop();
   std::printf(g_failures == 0 ? "all passed\n" : "%d FAILED\n", g_failures);
   return g_failures == 0 ? 0 : 1;
 }
