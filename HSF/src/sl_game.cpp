@@ -1968,6 +1968,15 @@ static void DriveFrame() {
 
   sl::Result result = sl::Result::eOk;
   uint32_t optimal_width = 0, optimal_height = 0;
+  const bool turns = on != g_generating.load(std::memory_order_relaxed);
+  // Said before the call too: in Crimson Desert the log ended right here, and nothing told whether DLSS-G ever came back.
+  static uint32_t s_turn_lines = 0;
+  if (turns && s_turn_lines < 40) {
+    ++s_turn_lines;
+    Lock lock;
+    Line("HSF asks DLSS-G to turn %s now", on ? "ON" : "off");
+  }
+  const ULONGLONG asked_at = GetTickCount64();
   {
     OptionsLock options_lock;
     const Hook& options_hook = FeatureHook("slDLSSGSetOptions");
@@ -1997,6 +2006,10 @@ static void DriveFrame() {
     } else {
       result = send(viewport, options);
     }
+  }
+  if (const ULONGLONG took = GetTickCount64() - asked_at; took >= 500) {
+    Lock lock;
+    Line("DLSS-G took %llu ms to turn %s", took, on ? "ON" : "off");
   }
   static uint32_t s_echo_lines = 0;
   if (echo && ++s_echo_lines > 20) return;  // a game that sends options every frame would fill the log

@@ -158,6 +158,7 @@ DLSS-G needs Direct3D 12 and 64-bit code. So for D3D11 games (and DX9 games afte
 
 ### 4.2 The game side on D3D11 (`hsf_addon.cpp`)
 
+- ReShade calls `finish_effects` only when it runs an effect. With none for 2 s (`TrackEffects`), HSF takes the frame at ReShade's present instead on Direct3D 11, 12 and Vulkan: it still picks the D3D12 route, uses the game's own DLSS data, and never reads the effects' old textures. HSF.log says so.
 - At ReShade's `finish_effects`, HSF looks up the flow source's texture by name (`SOURCES[]`), the depth that `HSF.fx` binds, and a clean copy of the frame from before overlays.
 - HSF hooks the native DXGI `Present`. There it hands the finished frame, flow and depth to the helper.
 - `depth.cpp` copies the game's depth buffer on the game's own device, once a frame, into an R32_FLOAT texture at the flow's size. Game depth buffers usually cannot be shared directly (R24G8, multisampled). A few times a second it reads a copy back, without ever waiting, to find out whether depth is reversed, upside down or flat.
