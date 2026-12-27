@@ -236,6 +236,13 @@ const Step STEPS[] = {
      "OFF: HSF uses only what the game sends its Streamline. Games that send their own\n"
      "motion lose nothing; others fall back to HSF's flow.\n\n"
      "Applies after a game restart."},
+    {"T3_feed_at_present", "FEED TIMING",
+     "Games with their own Streamline, with the game's own frame generation off.\n\n"
+     "ON: HSF gives DLSS-G each frame's motion and depth right as the game presents that\n"
+     "frame, so it is always that frame's own.\n\n"
+     "OFF: HSF gives them while the frame before is on its way to the screen, the older way.\n"
+     "Some frames then get motion that is one frame old.\n\n"
+     "Applies after a game restart."},
     {"R1_reflex2", "REFLEX 2",
      "Games with their own Streamline, with REFLEX 2 on.\n\n"
      "ON: the REFLEX 2 button works. It starts NVIDIA's Frame Warp on the game's own DLSS.\n\n"

@@ -91,6 +91,7 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `xmx_discovery.h`, `xmx_discovery.cpp` | Background generator discovery for the XeMFG add-on and helper. |
 | `xmx_model.h`, `xmx_model.cpp` | XeMFG's 3x to 6x: makes the 54 programs from Intel's own in memory (or finds them in the player's own MFGAdaUnlock add-on or MFG-Unlocker) and sets up the multi-frame model in `libxess_fg.dll`. Ported from MFGAdaUnlock-RenoDx and MFG-Unlocker (MIT). |
 | `xmx_tensor.h`, `xmx_tensor.cpp`, `xmx_tensor.rc`, `xmx_tensor_resource.h` | XeMFG on the tensor cores: XeFG's network programs replaced by CUDA kernels inside XeFG's own command list, with its shaders as the fallback. Ported from MFG-Unlocker (MIT). |
+| `feed_watch.h` | Counts whether each real frame got its own motion and depth, on the in-game route when HSF feeds DLSS-G itself. No Direct3D. |
 | `safe_read.h` | Asks Windows whether memory can be read before reading it, so no fault reaches a game's own crash handler: return addresses on the stack, and copies past its end. |
 | `xmx_tensor_choice.h` | XEMFG RUNS ON's advice: whether shaders would be faster on this card. Nothing switches on it. No Direct3D, so it is tested on its own. |
 | `shaders/xemfg_tensor` | The kernels' source and the compiled file the add-on and the helper carry, made by `tools/build_xmx_tensor.cmd` (needs NVIDIA's CUDA Toolkit 13.2, only after a change). |
@@ -165,6 +166,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | `depth_fit_test.cpp` | the depth fit pass |
 | `helper_exit_test.cpp` | the helper dies with its game (job or watchdog); with `hdr10` / `hdr10bug`, an eye test of HDR10 through the helper |
 | `gpu_reserve_test.cpp` | the GPU reserve's spike count and governor against a simple card model, and one live load reading |
+| `feed_watch_test.cpp` | frames on time, late, missing and repeated |
 | `safe_read_test.cpp` | return addresses and copies next to unreadable memory, with no fault at all |
 | `tensor_choice_test.cpp` | XeMFG's advice on tensor cores or shaders: strong, weak and equal tensor cores, hitches, no times, a new size or multiplier |
 | `lzma_test.cpp`, `lzma_fixture.h` | the LZMA decoder on streams made by Python's `lzma` module |

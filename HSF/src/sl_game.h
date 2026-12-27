@@ -87,6 +87,15 @@ void SetOpticalJitter(const float jitter[2], bool jittered, bool reset);
 // HSF's FPS cap (on screen, 0 = leave the game's own) and Reflex boost, through the game's own Reflex. The cap becomes the game's frame limit for its real frames.
 void SetReflex(uint32_t fps_cap, bool boost);
 
+// Called where the game says a real frame's present starts (its PCL or Reflex marker), on the game's thread, before Streamline hears of it: everything of that frame is on the
+// queue by then, and DLSS-G has not started on it. `token` (sl::FrameToken) goes to TagAtPresent, `index` is its number. The game's marker call is only hooked once this is set.
+using PresentHook = void (*)(const void* token, uint32_t index);
+void SetPresentHook(PresentHook hook);
+// TagOptical for one named frame, from inside the present hook. The textures stay as they are until the present is over, so nothing is copied and no command list is needed.
+bool TagAtPresent(const void* token, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted);
+// The number of the frame TagOptical tags for now, UINT32_MAX with none.
+uint32_t OpticalFrame();
+
 // Called with each frame's vectors on the game's open command list, before they are tagged. Clear it before what it points at goes away; Stop waits for calls in flight.
 using VectorsHook = void (*)(void* command_list, void* motion, uint32_t state, const uint32_t extent[4], const float scale[2]);
 void SetVectorsHook(VectorsHook hook);

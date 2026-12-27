@@ -18,6 +18,7 @@
 #include <sl.h>
 #include <sl_consts.h>
 #include <sl_dlss_g.h>
+#include <sl_pcl.h>
 #include <sl_dlss.h>
 #include <sl_reflex.h>
 
@@ -422,6 +423,12 @@ std::atomic<bool> g_camera_rebuild{false};
 std::atomic<bool> g_cut_check{true}, g_quick_off{false}, g_score_guard{false};
 std::atomic<bool> g_vectors_doubted{false};
 std::atomic<VectorsHook> g_vectors_hook{nullptr};
+// The game's markers, slPCLSetMarker or the older slReflexSetMarker: the same call, with the same number for the start of a present.
+using SetMarkerFn = sl::Result (*)(sl::PCLMarker, const sl::FrameToken&);
+SetMarkerFn g_real_marker = nullptr;
+std::atomic<PresentHook> g_present_hook{nullptr};
+bool g_asked_marker = false;                        // under g_lock
+std::atomic<ULONGLONG> g_tagged_at_present{0};      // when TagAtPresent last worked
 std::atomic<const GameWatch*> g_game_watch{nullptr};
 std::atomic<float> g_mvec_scale_x{0.0f}, g_mvec_scale_y{0.0f};
 // Optical motion: wanted, when TagOptical last ran, and what the constants then get.
@@ -1129,6 +1136,14 @@ sl::Result HookReflexOptions(const sl::ReflexOptions& options) {
 
 // With its FG setting off, a game can unload DLSS-G's plugin before making its swap chain, and then that swap chain is not Streamline's and DLSS-G can never present. So while HSF drives, the
 // plugin stays loaded, and the game's mode off is all that "off" means.
+sl::Result HookMarker(sl::PCLMarker marker, const sl::FrameToken& token) {
+  InFlight in_flight;
+  if (marker == sl::PCLMarker::ePresentStart) {
+    if (const PresentHook hook = g_present_hook.load(std::memory_order_acquire)) hook(&token, SafeToken(&token));
+  }
+  return g_real_marker(marker, token);
+}
+
 sl::Result HookSetFeatureLoaded(sl::Feature feature, bool loaded) {
   InFlight in_flight;
   const bool keep = (g_drive.load(std::memory_order_relaxed) || g_keep_plugin.load(std::memory_order_relaxed)) && feature == sl::kFeatureDLSS_G && !loaded;
@@ -1164,11 +1179,13 @@ Hook g_hooks[] = {
     {"slGetFeatureFunction", reinterpret_cast<void*>(&HookGetFunction), reinterpret_cast<void**>(&g_real_get_function)},
     {"slSetFeatureLoaded", reinterpret_cast<void*>(&HookSetFeatureLoaded), reinterpret_cast<void**>(&g_real_set_loaded)},
 };
+constexpr const char* MARKER = "slPCLSetMarker";  // slReflexSetMarker goes in under this name too
 // Found through slGetFeatureFunction, in other modules.
 Hook g_feature_hooks[] = {
     {"slDLSSSetOptions", reinterpret_cast<void*>(&HookDlssOptions), reinterpret_cast<void**>(&g_real_dlss_options)},
     {"slDLSSGSetOptions", reinterpret_cast<void*>(&HookDlssgOptions), reinterpret_cast<void**>(&g_real_dlssg_options)},
     {"slReflexSetOptions", reinterpret_cast<void*>(&HookReflexOptions), reinterpret_cast<void**>(&g_real_reflex_options)},
+    {MARKER, reinterpret_cast<void*>(&HookMarker), reinterpret_cast<void**>(&g_real_marker)},
 };
 
 // H1: what the plugin hook hands out in place of slDLSSGSetOptions, a stub in DLSS-G's own module that jumps to the relay, a jump to HookDlssgOptions in a code page that
@@ -1198,6 +1215,7 @@ void InstallFeatureHook(const char* name, void* function) {
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(function), &owner)) GetModuleFileNameW(owner, path, MAX_PATH);
     Line("slDLSSGSetOptions %p lives in %p: %ls", function, static_cast<void*>(owner), path);
   }
+  if (std::strcmp(name, MARKER) == 0 && g_present_hook.load(std::memory_order_relaxed) == nullptr) return;  // nobody wants it: the game's call stays as it is
   for (Hook& hook : g_feature_hooks)
     if (std::strcmp(hook.name, name) == 0 && function != nullptr) Install(hook, static_cast<uint8_t*>(function));
 }
@@ -1701,6 +1719,9 @@ void SetScoreGuard(bool on) {
 
 void SetVectorsHook(VectorsHook hook) { g_vectors_hook.store(hook, std::memory_order_release); }
 bool InGameDlssEvaluate() { return t_dlss_evaluates > 0; }
+void SetPresentHook(PresentHook hook) { g_present_hook.store(hook, std::memory_order_release); }
+uint32_t OpticalFrame() { return SafeToken(g_last_frame.load(std::memory_order_relaxed)); }
+
 void SetGameWatch(const GameWatch* watch) { g_game_watch.store(watch, std::memory_order_release); }
 
 void NoteScore(float warp, float none, float better, float worse, float moving, int kind) {
@@ -1841,6 +1862,9 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_picture_cuts_no_reset.store(0);
   g_evaluate_gap_ms.store(0.0f);
   g_vectors_hook.store(nullptr);
+  g_present_hook.store(nullptr);
+  g_asked_marker = false;
+  g_tagged_at_present.store(0);
   g_mv_width.store(0);
   g_mv_height.store(0);
   g_output_width.store(0);
@@ -2233,6 +2257,7 @@ void Poll() {
       ForEachHook([](Hook& hook) { Remove(hook); });
       g_interposer = module;
       g_asked_features = false;
+      g_asked_marker = false;
       g_have_options.store(false);
       g_dlssg_missing_asks.store(0);
       {
@@ -2241,6 +2266,14 @@ void Poll() {
         g_get_dlssg_state = nullptr;
       }
       if (module != nullptr) HookInterposer(module);
+    }
+    if (!g_asked_marker && g_asked_features && g_present_hook.load(std::memory_order_relaxed) != nullptr) {
+      g_asked_marker = true;
+      if (AskFor(sl::kFeaturePCL, MARKER) == nullptr) {
+        // Streamline before 2.4 or so has the marker with Reflex.
+        void* const older = AskFor(sl::kFeatureReflex, "slReflexSetMarker");
+        if (older != nullptr) InstallFeatureHook(MARKER, older);
+      }
     }
     // HSF may have arrived after the game asked for these, so ask too. Only reads a pointer. Waits until frames run, as Streamline must be up, and tries again now and then until DLSS-G answers.
     if (!g_asked_features && g_frames > 30 && g_real_get_function != nullptr && now >= g_next_ask) {
@@ -2319,7 +2352,7 @@ void Poll() {
   // HSF picks the frame itself (no evaluates, no game tags, its own constants). If its tags land and DLSS-G still shows nothing for a few seconds, the frame
   // it picked is not the one being presented: try the other end of the recent tokens. No setting for anyone to change; the log says which one works.
   const ULONGLONG t = GetTickCount64();
-  const bool own_frame = OpticalActive() && t - g_own_constants_last.load(std::memory_order_relaxed) <= 1000;
+  const bool own_frame = OpticalActive() && t - g_tagged_at_present.load(std::memory_order_relaxed) > 1000 && t - g_own_constants_last.load(std::memory_order_relaxed) <= 1000;
   uint32_t& s_idle_polls = g_run.idle_polls;
   bool& s_told_working = g_run.told_working;
   if (own_frame && g_generating.load(std::memory_order_relaxed) && state.numFramesActuallyPresented <= 1) {
@@ -2349,14 +2382,14 @@ void SetFocusHold(bool hold) { g_focus_hold.store(hold, std::memory_order_relaxe
 
 namespace {
 // As TagForGeneration: by frame where the game allows it, or else as the game tags.
-sl::Result SendHudlessTag(sl::ResourceTag& tag, sl::CommandBuffer* cmd) {
+sl::Result SendOwnTag(const sl::FrameToken* frame, sl::ResourceTag& tag, sl::CommandBuffer* cmd) {
   const sl::ViewportHandle viewport(g_viewport.load(std::memory_order_relaxed));
-  const sl::FrameToken* const frame = g_last_frame.load(std::memory_order_relaxed);
   sl::Result result = sl::Result::eErrorInvalidIntegration;
   if (!g_tag_without_frame.load(std::memory_order_relaxed) && g_real_tag_for_frame != nullptr && frame != nullptr) result = g_real_tag_for_frame(*frame, viewport, &tag, 1, cmd);
   if (result == sl::Result::eErrorInvalidIntegration && g_real_set_tag != nullptr) result = g_real_set_tag(viewport, &tag, 1, cmd);
   return result;
 }
+sl::Result SendHudlessTag(sl::ResourceTag& tag, sl::CommandBuffer* cmd) { return SendOwnTag(g_last_frame.load(std::memory_order_relaxed), tag, cmd); }
 void NoteHudlessResult(sl::Result result) {
   if (result == sl::Result::eOk) return;
   static std::atomic<uint32_t> s_lines{0};
@@ -2395,10 +2428,9 @@ void SetReflex(uint32_t fps_cap, bool boost) {
 namespace {
 // The game sends no constants of its own (its DLSS is off: PBZ), so DLSS-G would have none for this frame. HSF's flow is the picture's own motion, camera
 // included, so the camera itself is left as identity, as in slbring's own constants. Never while the game sends its own: two sets in one frame is a Streamline error.
-void SendOwnConstants(const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+void SendOwnConstants(const sl::FrameToken* frame, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
   const ULONGLONG now = GetTickCount64();
   if (now - g_last_game_constants.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS || g_real_constants == nullptr) return;
-  const sl::FrameToken* const frame = g_last_frame.load(std::memory_order_relaxed);
   if (frame == nullptr) return;
   // One set per frame: a second for the same frame is eErrorDuplicatedConstants (27, PBZ while loading, two presents on one token).
   std::atomic<uint32_t>& s_last_index = g_run.own_last_index;
@@ -2455,15 +2487,14 @@ void SendOwnConstants(const uint32_t extent[4], const float scale[2], bool dilat
     Line("the game sends no constants: HSF sends its own for frame %u, viewport %u%s, %s: result %d", SafeToken(frame), static_cast<uint32_t>(viewport), reset ? " (reset)" : "", lens ? "with the lens the game sent last" : "with no camera", static_cast<int>(result));
   }
 }
-}  // namespace
 
-bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
-  InFlight in_flight;
-  if (command_list == nullptr || depth == nullptr || motion == nullptr || !g_optical.load(std::memory_order_relaxed) || g_old_streamline.load(std::memory_order_relaxed)) return false;
+// `command_list` null: the textures are left alone until the present is over (TagAtPresent).
+bool TagFrame(const sl::FrameToken* frame, void* command_list, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+  if (depth == nullptr || motion == nullptr || !g_optical.load(std::memory_order_relaxed) || g_old_streamline.load(std::memory_order_relaxed)) return false;
   g_optical_scale_x.store(scale[0], std::memory_order_relaxed);
   g_optical_scale_y.store(scale[1], std::memory_order_relaxed);
   g_optical_dilated.store(dilated, std::memory_order_relaxed);
-  SendOwnConstants(extent, scale, dilated, depth_inverted);
+  SendOwnConstants(frame, extent, scale, dilated, depth_inverted);
   sl::Extent ext{};
   ext.left = extent[0];
   ext.top = extent[1];
@@ -2479,11 +2510,12 @@ bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* mot
   motion_resource.type = sl::ResourceType::eTex2d;
   motion_resource.native = motion;
   motion_resource.state = motion_state;
-  sl::ResourceTag tags[] = {sl::ResourceTag(&depth_resource, sl::kBufferTypeDepth, sl::eOnlyValidNow, &ext), sl::ResourceTag(&motion_resource, sl::kBufferTypeMotionVectors, sl::eOnlyValidNow, &ext)};
+  const sl::ResourceLifecycle life = command_list != nullptr ? sl::eOnlyValidNow : sl::eValidUntilPresent;
+  sl::ResourceTag tags[] = {sl::ResourceTag(&depth_resource, sl::kBufferTypeDepth, life, &ext), sl::ResourceTag(&motion_resource, sl::kBufferTypeMotionVectors, life, &ext)};
   bool ok = true;
   // One tag per call, as in TagForGeneration.
   for (sl::ResourceTag& tag : tags) {
-    const sl::Result result = SendHudlessTag(tag, static_cast<sl::CommandBuffer*>(command_list));
+    const sl::Result result = SendOwnTag(frame, tag, static_cast<sl::CommandBuffer*>(command_list));
     if (result == sl::Result::eOk) {
       g_tagged.fetch_add(1, std::memory_order_relaxed);
       g_tagged_period.fetch_add(1, std::memory_order_relaxed);
@@ -2501,6 +2533,25 @@ bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* mot
     Line("optical motion: first tags, %ux%u", extent[2], extent[3]);
   }
   return ok;
+}
+}  // namespace
+
+bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+  InFlight in_flight;
+  if (command_list == nullptr) return false;
+  return TagFrame(g_last_frame.load(std::memory_order_relaxed), command_list, depth, depth_state, motion, motion_state, extent, scale, dilated, depth_inverted);
+}
+
+bool TagAtPresent(const void* token, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+  InFlight in_flight;
+  if (token == nullptr || !TagFrame(static_cast<const sl::FrameToken*>(token), nullptr, depth, depth_state, motion, motion_state, extent, scale, dilated, depth_inverted)) return false;
+  // The frame is known now, so the guess at it (NoteTokenAsked) goes back to its first choice, the render thread's, which HSF's HUD-free picture still uses.
+  g_token_pick_highest.store(false, std::memory_order_relaxed);
+  if (g_tagged_at_present.exchange(GetTickCount64(), std::memory_order_relaxed) == 0) {
+    Lock lock;
+    Line("HSF's data now goes to DLSS-G where the game starts each present, for that very frame");
+  }
+  return true;
 }
 
 bool TagHudless(void* command_list, void* back_buffer, uint32_t width, uint32_t height) {
@@ -2602,6 +2653,7 @@ void Stop(bool process_exiting) {
   g_drive.store(false);
   g_keep_plugin.store(false);
   g_vectors_hook.store(nullptr, std::memory_order_release);
+  g_present_hook.store(nullptr, std::memory_order_release);
   UnwatchLoads();
   {
     Lock lock;

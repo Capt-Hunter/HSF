@@ -12,6 +12,7 @@
 
 #include "camera_record.h"
 #include "version.h"
+#include "feed_watch.h"
 #include "motion_timing.h"
 #include "dlssg.h"
 #include "dlssg_link.h"
@@ -3735,11 +3736,78 @@ void DriveMotionChoice() {
   hsf::slgame::SetFlowFill(MotionFrom() != 1 && !g_dlss_wait);
 }
 
+// Feeding DLSS-G where the game starts each present (T3_feed_at_present). ReShade shows HSF only the pictures DLSS-G puts on the screen, on this route. Feeding from there came after
+// frame N's present had begun, so the data had to go in as frame N+1's, and was often still frame N's; and it was sent again for each generated picture (a tester's 3x on an
+// RTX 4080 felt like no frame generation until the game fed DLSS-G itself). The game's own marker names the frame, before DLSS-G starts on it, with that frame's DLSS call already in.
+hsf::FeedWatch g_feed_watch;
+std::atomic<bool> g_feed_direct{false};          // SlOpticalFrame: the game's DLSS data fits as it is, so the marker may hand it over
+std::atomic<ULONGLONG> g_feed_direct_at{0};      // when it last did
+std::atomic<uint32_t> g_feed_direct_failed{0};
+std::atomic<bool> g_feed_changed{false};         // the source changed: the next frame starts generation's history again
+constexpr uint32_t FEED_DIRECT_TRIES = 5;        // refused this often in a row: the older way for this run
+double FeedNowMs() {
+  static const double s_per_ms = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1000.0; }();
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return static_cast<double>(t.QuadPart) / s_per_ms;
+}
+// The part of the game's DLSS data in use, when both textures can go to DLSS-G as they are. False: they need HSF's depth copy or a resize, which need the picture's own turn.
+bool FeedFits(const hsf::ngx::Frame& f, uint32_t extent[4]) {
+  if (f.motion == nullptr || f.depth == nullptr) return false;
+  const D3D12_RESOURCE_DESC m = f.motion->GetDesc(), d = f.depth->GetDesc();
+  if (f.width != 0 && f.height != 0) {
+    if (f.x + f.width > m.Width || f.y + f.height > m.Height || f.x + f.width > d.Width || f.y + f.height > d.Height) return false;
+    extent[0] = f.x;
+    extent[1] = f.y;
+    extent[2] = f.width;
+    extent[3] = f.height;
+    return true;
+  }
+  if (m.Width != d.Width || m.Height != d.Height) return false;
+  extent[0] = extent[1] = 0;
+  extent[2] = static_cast<uint32_t>(m.Width);
+  extent[3] = m.Height;
+  return true;
+}
+// On the game's thread, at its marker for the start of a real frame's present.
+void OnGamePresent(const void* token, uint32_t index) {
+  hsf::ngx::Frame f;
+  const bool have = hsf::ngx::Latest(&f);
+  const double now = FeedNowMs();
+  static std::atomic<uint32_t> s_fed{UINT32_MAX};
+  uint32_t extent[4];
+  if (have && g_feed_direct.load(std::memory_order_acquire) && g_feed_direct_failed.load(std::memory_order_relaxed) < FEED_DIRECT_TRIES && s_fed.load(std::memory_order_relaxed) != index &&
+      FeedFits(f, extent)) {
+    constexpr uint32_t READ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;  // ngx_input.cpp leaves its copies so
+    hsf::slgame::SetOpticalJitter(f.jitter, f.jittered, f.reset || g_feed_changed.exchange(false, std::memory_order_relaxed));
+    if (hsf::slgame::TagAtPresent(token, f.depth, READ, f.motion, READ, extent, f.scale, f.full_res, f.depth_inverted)) {
+      s_fed.store(index, std::memory_order_relaxed);
+      g_feed_direct_failed.store(0, std::memory_order_relaxed);
+      g_feed_direct_at.store(GetTickCount64(), std::memory_order_release);
+      g_feed_watch.Fed(index, f.serial, FeedNowMs() - now);
+    } else if (g_feed_direct_failed.fetch_add(1, std::memory_order_relaxed) + 1 == FEED_DIRECT_TRIES) {
+      hsf::slgame::LogLine("DLSS-G does not take the data at the start of the present: HSF feeds it the older way for this run");
+    }
+  }
+  g_feed_watch.PresentStart(index, have ? f.serial : 0, now);
+}
+bool FeedsAtPresent() { return GetTickCount64() - g_feed_direct_at.load(std::memory_order_acquire) <= hsf::motiontiming::OPTICAL_GONE_MS; }
+void ReportFeed() {
+  static ULONGLONG s_next = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (now < s_next) return;
+  s_next = now + 5000;
+  char text[400];
+  if (g_feed_watch.Report(text, sizeof(text))) hsf::slgame::LogLine(text);
+}
+
 // A Direct3D 12 game with its own Streamline, set to optical motion: this frame's motion and depth go through the game's Streamline, at the same place in the frame as BringFrame.
 // The game's DLSS data through NGX when it is there and fits, HSF's flow otherwise.
 void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
   // DriveMotionChoice, every frame at present, decided which.
+  ReportFeed();
   if (g_sl_game_data || !g_sl_optical) {
+    g_feed_direct.store(false, std::memory_order_release);
     g_sl_ngx_used = false;
     return;
   }
@@ -3747,8 +3815,8 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
   bool use_ngx = false;
   static uint64_t frame_count = 0, ngx_refused_until = 0;
   ++frame_count;
+  hsf::ngx::Frame f;
   if (g_sl_ngx && g_sl_ngx_ok && MotionFrom() != 1 && frame_count >= ngx_refused_until) {
-    hsf::ngx::Frame f;
     if (hsf::ngx::Latest(&f)) use_ngx = NgxFeed(runtime, dev, f, ngx_feed, &Log);
   }
   const bool source_changed = use_ngx != g_sl_ngx_used;
@@ -3760,6 +3828,31 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
     g_sl_ngx_used = used;
   };
   if (use_ngx) {
+    static bool s_marked = false;
+    static const bool s_allowed = hsf::safetry::Allowed("T3_feed_at_present");
+    if (!s_marked) {
+      s_marked = true;
+      if (s_allowed) hsf::safetry::Begin("T3_feed_at_present");
+      hsf::slgame::SetPresentHook(&OnGamePresent);  // without the step it only counts
+    }
+    if (source_changed) g_feed_changed.store(true, std::memory_order_relaxed);
+    uint32_t extent[4];
+    // The debug view is drawn by the feed below, so it keeps the older way.
+    g_feed_direct.store(s_allowed && g_bring_view == 0 && ngx_feed.depth == f.depth && FeedFits(f, extent), std::memory_order_release);
+    if (g_feed_direct.load(std::memory_order_relaxed) && FeedsAtPresent()) {
+      note(true);
+      return;
+    }
+    // The same data for the same frame once is enough: DLSS-G's generated pictures come through here too.
+    static uint64_t s_serial = 0;
+    static uint32_t s_frame = UINT32_MAX;
+    const uint32_t frame = hsf::slgame::OpticalFrame();
+    if (!source_changed && f.serial == s_serial && frame == s_frame && g_bring_view == 0) {
+      g_feed_watch.Skipped();
+      note(true);
+      return;
+    }
+    const double began = FeedNowMs();
     runtime->get_command_queue()->flush_immediate_command_list();
     ngx_feed.device = reinterpret_cast<ID3D12Device*>(dev->get_native());
     ngx_feed.queue = reinterpret_cast<ID3D12CommandQueue*>(runtime->get_command_queue()->get_native());
@@ -3769,6 +3862,9 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
     ngx_feed.tag = &hsf::slgame::TagOptical;
     hsf::slgame::SetOpticalJitter(ngx_feed.jitter, ngx_feed.jittered, ngx_feed.reset || source_changed);
     if (hsf::slbring::Frame(ngx_feed)) {
+      s_serial = f.serial;
+      s_frame = frame;
+      g_feed_watch.Fed(frame, f.serial, FeedNowMs() - began);
       note(true);
       return;
     }
@@ -3776,6 +3872,7 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
     ngx_refused_until = frame_count + hsf::motiontiming::NGX_REFUSED_FRAMES;
     hsf::slgame::LogLine("the game's DLSS data, read through NGX, was refused by the frame feed: flow for the next 120 frames (NGX_REFUSED_FRAMES)");
   }
+  g_feed_direct.store(false, std::memory_order_release);
   note(false);
   const float no_jitter[2] = {0.f, 0.f};
   hsf::slgame::SetOpticalJitter(no_jitter, false, source_changed);

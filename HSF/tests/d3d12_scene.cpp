@@ -26,6 +26,8 @@
 //   camera's position to match (for the rim around a character and the screen's edges).
 // --no-depth-tag: Streamline gets no depth, as in AC Shadows.
 // --no-fg: Streamline runs, DLSS-G stays off.
+// --bare-sl: as an Unreal game with its own frame generation off: frame tokens, Reflex and markers, but no tags, constants or DLSS-G options. A second thread, the game thread, asks for
+//   the next frame's token while this one renders. --no-markers: without the markers too.
 // tests\shown_addon.cpp saves what then reaches the screen.
 // Once a second it logs what DLSS-G says. Exit code 0 when it ran to the end, 3 when it could not start.
 #include <windows.h>
@@ -102,6 +104,7 @@ struct Options {
   bool no_depth_tag = false;
   double late = 0.0;
   bool no_fg = false;
+  bool bare_sl = false, no_markers = false;
   bool mirrored_depth = false;  // the depth texture has near at 1 while the projection sent has it at 0 (AC Shadows)
   enum class Dlss { kNone, kSl, kNgx } dlss = Dlss::kNone;
 };
@@ -136,6 +139,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
     else if (a == L"--late" && i + 1 < argc) o.late = _wtof(argv[++i]);
     else if (a == L"--turn" && more) o.turn = static_cast<float>(_wtof(argv[++i]));
     else if (a == L"--no-fg") o.no_fg = true;
+    else if (a == L"--bare-sl") o.bare_sl = o.no_fg = true;
+    else if (a == L"--no-markers") o.no_markers = true;
     else if (a == L"--mirrored-depth") o.mirrored_depth = true;
     else if (a == L"--dlss" && more) {
       const std::wstring how = argv[++i];
@@ -176,6 +181,28 @@ bool Export(HMODULE module, T*& out, const char* name) {
   if (out == nullptr) Line("export missing: %s", name);
   return out != nullptr;
 }
+
+// The game thread of an Unreal game, for --bare-sl: it asks for the token of the frame after the one being rendered.
+struct GameThread {
+  HANDLE go = CreateEventW(nullptr, FALSE, FALSE, nullptr), done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  uint32_t index = 0;
+  bool started = false;
+  void Next(uint32_t next) {
+    if (!started) {
+      started = true;
+      std::thread([this] {
+        while (WaitForSingleObject(go, INFINITE) == WAIT_OBJECT_0) {
+          sl::FrameToken* token = nullptr;
+          g_sl.new_token(token, &index);
+          SetEvent(done);
+        }
+      }).detach();
+    }
+    index = next;
+    SetEvent(go);
+    WaitForSingleObject(done, 2000);
+  }
+} g_game_thread;
 
 constexpr const char* PROJECT_ID = "0d7c3b1e-5a2f-4c8e-9b6d-3e1f7a9c2b54";  // made-up
 
@@ -458,7 +485,7 @@ int wmain(int argc, wchar_t** argv) {
     FeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", g_sl.dlssg_state);
     FeatureFunction(sl::kFeatureReflex, "slReflexSetOptions", g_sl.reflex_options);
     FeatureFunction(sl::kFeatureReflex, "slReflexSleep", g_sl.reflex_sleep);
-    FeatureFunction(sl::kFeaturePCL, "slPCLSetMarker", g_sl.marker);
+    if (!o.no_markers) FeatureFunction(sl::kFeaturePCL, "slPCLSetMarker", g_sl.marker);
     if (g_sl.reflex_options != nullptr) {
       sl::ReflexOptions reflex{};
       reflex.mode = sl::ReflexMode::eLowLatency;
@@ -812,6 +839,7 @@ int wmain(int argc, wchar_t** argv) {
       const uint32_t index = static_cast<uint32_t>(count);
       g_sl.new_token(token, &index);
       if (g_sl.reflex_sleep != nullptr) g_sl.reflex_sleep(*token);
+      if (o.bare_sl) g_game_thread.Next(index + 1);
       // The camera of this frame is the one after the sleep, as in a game: what the simulation marker stands for.
       QueryPerformanceCounter(&now);
       t = static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart);
@@ -899,7 +927,7 @@ int wmain(int argc, wchar_t** argv) {
                                         Transition(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, READ)};
     list->ResourceBarrier(3, to_read);
 
-    if (g_sl.started && token != nullptr) {
+    if (g_sl.started && token != nullptr && !o.bare_sl) {
       sl::Resource depth_res(sl::ResourceType::eTex2d, depth.Get(), static_cast<uint32_t>(READ));
       sl::Resource motion_res(sl::ResourceType::eTex2d, motion.Get(), static_cast<uint32_t>(READ));
       sl::Resource hudless_res(sl::ResourceType::eTex2d, final_picture, static_cast<uint32_t>(READ));
