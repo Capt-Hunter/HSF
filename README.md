@@ -91,7 +91,7 @@ Download the latest `HSF-<version>.zip` from [Releases](https://github.com/Capt-
 5. Copy `HSF.ini` into `<game>`, replacing any old one.
 6. Start the game, open ReShade and go to the **HSF** tab. Turn FRAME GEN on.
 
-DirectX 12 games ask for one restart the first time, while HSF sets up. Vulkan games need ReShade's Vulkan layer: a `dxgi.dll` copy of ReShade in the same folder keeps HSF out. The [user guide](docs/user-guide.md) covers each game type, the menu and the hotkeys.
+DirectX 12 games work from the first launch; a few ask for one restart while HSF sets up. Vulkan games need ReShade's Vulkan layer: a `dxgi.dll` copy of ReShade in the same folder keeps HSF out. The [user guide](docs/user-guide.md) covers each game type, the menu and the hotkeys.
 
 Making an installer or mod manager? Read [Installing HSF from a tool](docs/installers.md).
 

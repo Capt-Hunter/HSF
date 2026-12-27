@@ -407,6 +407,7 @@ IsSupportedFn g_is_supported = nullptr;
 // ---- Driving DLSS-G ----
 
 std::atomic<bool> g_drive{false};
+std::atomic<bool> g_keep_plugin{false};  // KeepPluginLoaded
 std::atomic<bool> g_allowed{false};
 std::atomic<bool> g_focus_hold{false};  // the game's window is not in front, or only just came back: generation off (SetFocusHold)
 std::atomic<uint32_t> g_want_frames{1};
@@ -1128,7 +1129,7 @@ sl::Result HookReflexOptions(const sl::ReflexOptions& options) {
 // plugin stays loaded, and the game's mode off is all that "off" means.
 sl::Result HookSetFeatureLoaded(sl::Feature feature, bool loaded) {
   InFlight in_flight;
-  const bool keep = g_drive.load(std::memory_order_relaxed) && feature == sl::kFeatureDLSS_G && !loaded;
+  const bool keep = (g_drive.load(std::memory_order_relaxed) || g_keep_plugin.load(std::memory_order_relaxed)) && feature == sl::kFeatureDLSS_G && !loaded;
   {
     Lock lock;
     Line("game's slSetFeatureLoaded %s(%u) %s%s", FeatureName(feature), feature, loaded ? "true" : "false", keep ? ", HSF keeps it loaded" : "");
@@ -1864,6 +1865,17 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   WatchLoads();
 }
 
+void KeepPluginLoaded(bool on) { g_keep_plugin.store(on); }
+
+void StartDriving(bool dynamic_resolution_known) {
+  Lock lock;
+  if (!g_started || g_drive.load()) return;
+  if (dynamic_resolution_known) g_dynamic.store(true);
+  g_next_poll = 0;
+  g_drive.store(true);
+  Line("=== driving DLSS-G inside the game from here on ===");
+}
+
 // Under g_lock, after slGetFeatureFunction answered eErrorFeatureMissing for DLSS-G (its feature context is gone). That comes both when the game left DLSS-G
 // out of its features and when Streamline dropped DLSS-G's plugin as unsupported on this PC (no hardware scheduling, an old driver, a card without DLSS-G).
 // Only the first is the game's doing; for the second HSF's own Streamline would get the same answer. slIsFeatureSupported tells them apart: Streamline reads
@@ -2586,6 +2598,7 @@ void Stop(bool process_exiting) {
     g_generating.store(false);
   }
   g_drive.store(false);
+  g_keep_plugin.store(false);
   g_vectors_hook.store(nullptr, std::memory_order_release);
   UnwatchLoads();
   {

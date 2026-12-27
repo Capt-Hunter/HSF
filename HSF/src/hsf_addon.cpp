@@ -446,6 +446,7 @@ std::atomic<uint32_t> g_d3d12_frames{0};
 bool D3d12Run() { return g_d3d12_frames.load(std::memory_order_relaxed) > g_d3d11_frames.load(std::memory_order_relaxed); }
 
 #ifdef HSF_SL_GAME
+bool g_first_launch = false;  // ArmFirstLaunch got HSF ready to pick this D3D12 game's route while it runs
 bool g_sl_bring = false;  // SlBringIn=1: a D3D12 game with no Streamline gets it from HSF
 // The bring route's Streamline must be shut down before Windows unloads the DLLs at exit (slbring::ShutdownForExit). ExitProcess ends in ntdll's RtlExitUserProcess,
 // which still runs with every thread alive and no loader lock held, so the hook goes there.
@@ -522,6 +523,7 @@ void NTAPI OnExitUserProcess(LONG code) {
 bool g_ngx_input = true;  // NgxInput=0: flow even when the game's DLSS could give its vectors
 bool g_sl_game = false;   // StreamlineProbe=1 or InGameDlssg=1: hooks on the game's own Streamline
 bool g_sl_drive = false;  // InGameDlssg=1: DLSS-G runs inside the game, through the game's Streamline
+bool g_sl_ngx = false;        // the NGX reader runs on this route (NgxInput=1, and the safe try allows it)
 bool g_sl_camera_rebuild = true;  // HSF.ini DlssgRebuildCamera: DLSS-G gets camera matrices rebuilt by HSF, not the game's
 uint32_t g_sl_camera_key = VK_F11;  // HSF.ini DlssgCameraKey: virtual-key code that flips DlssgRebuildCamera in game (0 = none)
 bool g_sl_dynamic_saved = false;  // DlssgDynamicRes=1: this game's vectors have been seen changing size, in this run or an earlier one
@@ -3151,6 +3153,7 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
 }
 
 constexpr uint32_t ROUTE_DECIDE_FRAMES = 300;
+constexpr uint32_t FIRST_LAUNCH_FRAMES = 30;  // before HSF drives the game's Streamline on a first launch
 bool g_route_decided = false;  // PickD3d12Route or LeaveAutoD3d12Route has acted this run; only one of them ever does
 
 #ifdef HSF_SL_GAME
@@ -3176,6 +3179,38 @@ bool RouteOn(Route route) { return route == Route::on || route == Route::by_hsf;
 void WriteRoute(const wchar_t* key, Route route) { WritePrivateProfileStringW(L"HSF", key, route == Route::by_hsf ? L"2" : nullptr, g_ini_path); }
 
 #ifdef HSF_SL_GAME
+// HSF.log next to HSF.ini, open already: the Streamline parts add their lines to it.
+std::wstring HsfLogPath() {
+  std::wstring path = g_ini_path;
+  path.resize(path.find_last_of(L'\\') + 1);
+  return path + L"HSF.log";
+}
+
+bool SkipNgxCopies();
+
+// PickD3d12Route on a first launch, once the game's own Streamline is seen started: HSF drives it from this frame on.
+void StartDriveNow() {
+  hsf::safetry::Begin("F1_first_launch");
+  g_sl_dynamic_saved = GetPrivateProfileIntW(L"HSF", L"DlssgDynamicRes", 0, g_ini_path) != 0;
+  hsf::slgame::Start(HsfLogPath().c_str(), true, g_sl_dynamic_saved);  // does nothing when it only watched until now
+  hsf::slgame::StartDriving(g_sl_dynamic_saved);
+  g_sl_ngx = g_ngx_input && hsf::safetry::Allowed("T2_ngx_game_streamline");
+  hsf::ngx::SetSkipCopies(&SkipNgxCopies);
+  g_sl_game = g_sl_drive = true;
+  Log("route: first launch: a D3D12 game with its own Streamline, which HSF drives from now on");
+}
+
+// Each D3D12 frame on a route picked during this first launch: into HSF.ini once it has held, so the next launch starts on it.
+void KeepFirstLaunchRoute() {
+  static bool s_done = false;
+  if (!g_first_launch || s_done || !D3d12Run() || g_d3d12_frames.load(std::memory_order_relaxed) < ROUTE_DECIDE_FRAMES) return;
+  s_done = true;
+  // The game can start a Streamline of its own after HSF brought one in; from the next launch on HSF drives that one.
+  const bool own = g_sl_drive || GameStreamlineStarted();
+  WriteRoute(own ? L"InGameDlssg" : L"SlBringIn", Route::by_hsf);
+  Log(own ? "route: InGameDlssg=2 written, the next launch starts on the game's own Streamline" : "route: SlBringIn=2 written, the next launch starts with HSF's own Streamline");
+}
+
 // A game that runs DLSS itself, through NGX, about to get HSF's own Streamline: Streamline must be told where its nvngx_dlss.dll is, or the game loses DLSS
 // (see sl_bring's FindGameDlssFolder).
 void KeepGameDlssForBring() {
@@ -3198,6 +3233,10 @@ void PickD3d12Route() {
 #ifdef HSF_SL_GAME
   if (g_route_decided) return;
   const uint32_t d3d12 = g_d3d12_frames.load(std::memory_order_relaxed);
+  if (g_first_launch && d3d12 >= FIRST_LAUNCH_FRAMES && D3d12Run() && GameStreamlineStarted()) {
+    StartDriveNow();
+    return;
+  }
   if (d3d12 < ROUTE_DECIDE_FRAMES || d3d12 <= g_d3d11_frames.load(std::memory_order_relaxed)) return;
   g_route_decided = true;
   if (ReadRoute(L"SlBringIn") == Route::off || ReadRoute(L"InGameDlssg") == Route::off) {
@@ -3301,6 +3340,12 @@ void LeaveAutoD3d12Route() {
   const uint32_t d3d11 = g_d3d11_frames.load(std::memory_order_relaxed);
   if (d3d11 < ROUTE_DECIDE_FRAMES || d3d11 <= g_d3d12_frames.load(std::memory_order_relaxed)) return;
   g_route_decided = true;
+  hsf::slgame::KeepPluginLoaded(false);
+  if (hsf::slbring::GetStats().swap_chains != 0 && ReadRoute(L"SlBringIn") == Route::unset) {
+    // A first launch where a D3D12 window came up in a D3D11 game: not again at every start.
+    hsf::safetry::TurnOff("F1_first_launch");
+    Log("route: this is a D3D11 game that showed a D3D12 window as it started, so HSF no longer brings Streamline in while it starts (FIRST LAUNCH is off)");
+  }
   if (ReadRoute(L"SlBringIn") == Route::by_hsf) {
     WriteRoute(L"SlBringIn", Route::unset);
     Log("route: this run is D3D11, so the D3D12 route HSF set up (SlBringIn=2) is off again from the next launch");
@@ -3639,7 +3684,6 @@ void Reflex2BringFrame(effect_runtime* runtime, device* dev, resource target, D3
 // AUTO: that order. DLSS: 1 and 2, and flow fills the gaps once the game's data has been seen, so generation does not stop in menus. FLOW: flow only.
 // 2 and 3 both go through TagOptical (SlOpticalFrame); with NGX off or failing, the route is as it was before NGX came to it.
 bool g_sl_optical = false;
-bool g_sl_ngx = false;        // the NGX reader runs on this route (NgxInput=1, and the safe try allows it)
 bool g_sl_warp = false;       // Reflex 2 can run on this route. It needs the NGX hooks too, but none of the reader's copies, so it does not depend on g_sl_ngx
 int g_sl_warp_off = hsf::safetry::ON;  // why it cannot: its own safe-try step is off (OFF_AFTER_CRASH, OFF_BY_PLAYER)
 // No copies of a DLSS call that comes out of the game's own Streamline: HSF has its vectors and depth from there already, and one such call in AC Shadows' loading screen
@@ -5559,6 +5603,9 @@ void ProcessMotionFrame(effect_runtime* runtime, resource target, bool at_presen
 
 #ifdef HSF_SL_GAME
   const auto state = at_present ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_RENDER_TARGET;
+  // A first launch where HSF brought its Streamline in with the swap chain: from the first frame on this is the bring route.
+  if (g_first_launch && !g_sl_bring && !g_sl_drive && dev->get_api() == device_api::d3d12 && hsf::slbring::GetStats().swap_chains != 0) g_sl_bring = true;
+  if ((g_sl_bring || g_sl_drive) && dev->get_api() == device_api::d3d12) KeepFirstLaunchRoute();
   if (g_sl_bring && dev->get_api() == device_api::d3d12) {
     BringFrame(runtime, dev, target, state);
     if (g_sl_warp) Reflex2BringFrame(runtime, dev, target, state);
@@ -5680,6 +5727,7 @@ void RunSlChecks(effect_runtime* runtime) {
 
 // Before ReShade's effects and overlays, so those are not turned with the camera.
 void OnReflex2Present(command_queue* queue, swapchain* swap, const rect*, const rect*, uint32_t, const rect*) {
+  if (!g_sl_drive) return;  // a first launch that has not picked this route
   hsf::reflex2::SetEnabled(g_reflex2);
   hsf::reflex2::SetFrameGeneration(g_sl_drive && FgNow());
   hsf::reflex2::OnPresent(queue, swap);
@@ -5747,6 +5795,10 @@ void OnSlBringPresent(effect_runtime* runtime) {
 
 bool g_in_helper = false;  // True inside HSF's own DLSS-G helper process.
 
+#ifdef HSF_SL_GAME
+void ArmFirstLaunch(device* dev);
+#endif
+
 void OnInitDevice([[maybe_unused]] device* dev) {
   // Vulkan probe: the planned bridge hands the game's frames to the helper through images and a fence shared with NT handles, made through
   // ReShade on the game's device. ReShade's layer can do that only when it turned on the external memory and semaphore extensions.
@@ -5767,6 +5819,7 @@ void OnInitDevice([[maybe_unused]] device* dev) {
     if (const char* line = hsf::dxgiguard::Install(reshade::internal::get_reshade_module_handle())) Log(line);
   }
 #ifdef HSF_SL_GAME
+  if (dev->get_api() == device_api::d3d12) ArmFirstLaunch(dev);
   if (g_sl_bring && dev->get_api() == device_api::d3d12) {
     hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
     LeaveFailedBringIn();
@@ -8082,9 +8135,9 @@ void DrawSafeTry() {
                 "Applies after a game restart.");
   if (!hsf::safetry::Enabled()) ui::RightNote("OFF NOW: NOTHING IS TURNED OFF", c::AMBER);
   const hsf::safetry::Step* steps = nullptr;
-  const int count = std::min(hsf::safetry::Steps(&steps), 8);
+  const int count = std::min(hsf::safetry::Steps(&steps), 10);
   // The file, and whether the game started its own Streamline, are read a few times a second at most.
-  static int s_state[8];
+  static int s_state[10];
   static bool s_game_sl = false;
   static ULONGLONG s_read = 0;
   const ULONGLONG now_ms = GetTickCount64();
@@ -8103,6 +8156,7 @@ void DrawSafeTry() {
     if (std::strcmp(path, "H4_unaligned") == 0) return hsf::xmx::Snapshot().wanted;
     if (std::strcmp(path, "U1_older_cards") == 0) return hsf::unlock::Snapshot().older;
     if (std::strcmp(path, "H2_load_notify") == 0) return g_sl_game && g_native9 == nullptr;
+    if (std::strcmp(path, "F1_first_launch") == 0) return g_first_launch;
     return s_game_sl;
 #else
     return false;
@@ -10240,6 +10294,140 @@ void ResetRunState() {
   hsf::dxgiguard::ForgetIfGone();
 }
 
+#ifdef HSF_SL_GAME
+// The ReShade events of each D3D12 route. RegisterEvents takes the ones of the route HSF.ini names, ArmFirstLaunch all of them.
+void RegisterBringEvents() {
+  reshade::register_event<reshade::addon_event::init_effect_runtime>(OnBringRuntimeInit);
+  reshade::register_event<reshade::addon_event::present>(SyncOutputRuntime);
+  reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
+}
+void RegisterWarpEvents() {
+  hsf::reflex2::RegisterEvents();
+  reshade::register_event<reshade::addon_event::init_command_list>(hsf::reflex2::OnInitCommandList);
+  reshade::register_event<reshade::addon_event::destroy_device>(hsf::reflex2::OnDestroyDevice);
+}
+void RegisterHudEvents() {
+  reshade::register_event<reshade::addon_event::init_pipeline>(OnSlhInitPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(OnSlhDestroyPipeline);
+  reshade::register_event<reshade::addon_event::bind_pipeline>(OnSlhBindPipeline);
+  reshade::register_event<reshade::addon_event::begin_render_pass>(OnSlhRenderPass);
+  reshade::register_event<reshade::addon_event::copy_resource>(OnSlhCopyResource);
+  reshade::register_event<reshade::addon_event::copy_texture_region>(OnSlhCopyRegion);
+  reshade::register_event<reshade::addon_event::barrier>(OnSlhBarrier);
+}
+
+// Sets up HSF's own Streamline (sl_bring.h). module: HSF itself. decide: see StartOptions, for a first launch.
+void StartBring(HMODULE module, bool (*decide)()) {
+  wchar_t folder[MAX_PATH];
+  wcscpy_s(folder, g_ini_path);
+  if (wchar_t* const slash = wcsrchr(folder, L'\\')) *slash = L'\0';
+  const std::wstring bring_log = std::wstring(folder) + L"\\HSF.log";  // open already: the bring-in lines join HSF's
+  // HSF's own Streamline if it is there, so that a game with an old copy, or none, gets the version HSF was tested with.
+  const std::wstring own = std::wstring(folder) + L"\\HSF_streamline";
+  const bool have_own = GetFileAttributesW((own + L"\\sl.interposer.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+  hsf::slbring::StartOptions sl_options;
+  sl_options.log = GetPrivateProfileIntW(L"HSF", L"SlLog", 0, g_ini_path) != 0;
+  sl_options.factory_proxy = GetPrivateProfileIntW(L"HSF", L"SlFactoryProxy", 1, g_ini_path) != 0;
+  sl_options.manual_hooking = GetPrivateProfileIntW(L"HSF", L"SlManualHooking", 0, g_ini_path) != 0;
+  sl_options.early_load = GetPrivateProfileIntW(L"HSF", L"SlEarlyLoad", 1, g_ini_path) != 0;
+  // ReLimiter next to HSF: NVIDIA's NGX is loaded now, before ReLimiter starts and looks for it (sl_bring.h).
+  if (GetPrivateProfileIntW(L"HSF", L"SlPreloadNgx", 1, g_ini_path) != 0) {
+    wchar_t addon_folder[MAX_PATH] = L"";
+    GetModuleFileNameW(module, addon_folder, MAX_PATH);
+    if (wchar_t* const slash = wcsrchr(addon_folder, L'\\')) *slash = L'\0';
+    const std::wstring here = addon_folder;
+    sl_options.preload_ngx = GetModuleHandleW(L"relimiter.addon64") != nullptr ||
+                             GetFileAttributesW((here + L"\\relimiter.addon64").c_str()) != INVALID_FILE_ATTRIBUTES ||
+                             GetFileAttributesW((here + L"\\relimiter.addon").c_str()) != INVALID_FILE_ATTRIBUTES;
+  }
+  wchar_t ngx_path[MAX_PATH] = L"";
+  GetPrivateProfileStringW(L"HSF", L"SlNgxPath", L"", ngx_path, MAX_PATH, g_ini_path);
+  sl_options.ngx_path = ngx_path;
+  sl_options.ini_path = g_ini_path;
+  sl_options.route_dlssg = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"SlRouteDlssg", -1, g_ini_path));
+  sl_options.decide = decide;
+  if (decide != nullptr) sl_options.early_load = sl_options.preload_ngx = false;
+  hsf::slbring::Start(bring_log.c_str(), have_own ? own.c_str() : folder, sl_options);
+}
+
+void HookExit() {
+  if (void* const exit_user_process = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlExitUserProcess")))
+    Log(g_exit_hook.Add("RtlExitUserProcess", exit_user_process, reinterpret_cast<void*>(&OnExitUserProcess), reinterpret_cast<void**>(&g_real_exit_user_process), &Log)
+            ? "exit hook in: HSF's Streamline is shut down before the DLLs unload"
+            : "exit hook not in: the game may crash at quit (DLSS-G's fail fast)");
+}
+
+// ---- A D3D12 game's first launch: neither route is in HSF.ini yet. ----
+// HSF gets ready with the first D3D12 device and picks the route while the game starts, so nothing needs a restart:
+//  - no Streamline of the game's in the process when it makes its D3D12 swap chain: HSF brings its own in right there (BringOnFirstLaunch, called by sl_bring).
+//    That is where a later launch gives Streamline the device and the swap chain too;
+//  - the game's own Streamline, started: HSF drives it from the first frames on (StartDriveNow, from PickD3d12Route).
+// HSF.ini gets the route once it has held for ROUTE_DECIDE_FRAMES (KeepFirstLaunchRoute), with the same keys as before. Whatever does not fit goes the older
+// way: PickD3d12Route writes the route and asks for one restart. F1_first_launch in the safe try turns this off for a game that ended during it.
+bool BringOnFirstLaunch() {
+  if (hsf::slgame::AnyCopyLoaded()) {
+    Log("route: first launch: the game has a Streamline of its own, so HSF does not bring one in");
+    return false;
+  }
+  hsf::safetry::Begin("F1_first_launch");
+  Log("route: first launch: a D3D12 swap chain in a game with no Streamline, so HSF brings its own in now");
+  HookExit();
+  return true;
+}
+
+// Mods that decide as they load, right after HSF, how they work with Streamline (sl_bring.h: StartOptions early_load and preload_ngx). Streamline brought in later
+// than that would leave them on the wrong one for this run.
+const wchar_t* ModThatNeedsStreamlineEarly(HMODULE module) {
+  wchar_t folder[MAX_PATH] = L"";
+  GetModuleFileNameW(module, folder, MAX_PATH);
+  if (wchar_t* const slash = wcsrchr(folder, L'\\')) *slash = L'\0';
+  for (const wchar_t* const name : {L"relimiter.addon64", L"relimiter.addon", L"renodx-dlss.addon64"})
+    if (GetModuleHandleW(name) != nullptr || GetFileAttributesW((std::wstring(folder) + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES) return name;
+  return nullptr;
+}
+
+// With the first D3D12 device. Registering events here is safe: they are other events than init_device, or nothing of that kind has run yet.
+void ArmFirstLaunch(device* dev) {
+  static bool s_done = false;
+  if (s_done || g_in_helper || g_sl_bring || g_sl_game || g_ini_path[0] == L'\0') return;
+  s_done = true;
+  if (ReadRoute(L"SlBringIn") != Route::unset || ReadRoute(L"InGameDlssg") != Route::unset) return;
+  if (!hsf::safetry::Allowed("F1_first_launch")) {
+    Log("route: first launch: set up the older way, with one restart (FIRST LAUNCH is off in CRASH PROTECTION)");
+    return;
+  }
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&ArmFirstLaunch), &self)) return;
+  g_first_launch = true;
+  g_ngx_input = GetPrivateProfileIntW(L"HSF", L"NgxInput", 1, g_ini_path) != 0;
+  if (g_ngx_input) hsf::ngx::Start(&Log);
+  g_sl_warp = g_ngx_input && hsf::safetry::Allowed("R1_reflex2");
+  if (g_sl_warp) hsf::reflex2::Start(g_ini_path, g_sl_folder);
+  else if (g_ngx_input) g_sl_warp_off = hsf::safetry::State("R1_reflex2");
+  RegisterBringEvents();
+  reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
+  if (g_sl_warp) {
+    reshade::register_event<reshade::addon_event::present>(OnReflex2Present);
+    RegisterWarpEvents();
+  }
+  RegisterHudEvents();
+  if (hsf::slgame::AnyCopyLoaded()) {
+    // Only watched for now: the game's calls go on unchanged.
+    hsf::slgame::KeepPluginLoaded(true);
+    hsf::slgame::Start(HsfLogPath().c_str(), false);
+    Log("route: first launch: a Streamline is loaded; HSF drives it once the game has started it and shows D3D12 frames");
+  } else if (const wchar_t* const mod = ModThatNeedsStreamlineEarly(self)) {
+    char line[200];
+    std::snprintf(line, sizeof(line), "route: first launch: %ls works out how Streamline runs as it loads, so HSF's comes with the next launch", mod);
+    Log(line);
+  } else {
+    StartBring(self, &BringOnFirstLaunch);
+    hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
+    Log("route: first launch: HSF picks the D3D12 route when the game makes its swap chain");
+  }
+}
+#endif
+
 // Every ReShade event and overlay HSF uses. DllMain calls it on the first load; AddonInit calls it again when ReShade is loaded a second time
 // into the same process, where Windows keeps HSF loaded and skips DllMain.
 void RegisterEvents() {
@@ -10250,33 +10438,17 @@ void RegisterEvents() {
 #ifdef HSF_SL_GAME
   reshade::register_event<reshade::addon_event::reshade_present>(OnMotionPresent);
   if (g_sl_bring) {
-    reshade::register_event<reshade::addon_event::init_effect_runtime>(OnBringRuntimeInit);
-    reshade::register_event<reshade::addon_event::present>(SyncOutputRuntime);
-    reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
-    if (g_sl_warp) {  // the warp itself runs with the frame's feed (Reflex2BringFrame)
-      hsf::reflex2::RegisterEvents();
-      reshade::register_event<reshade::addon_event::init_command_list>(hsf::reflex2::OnInitCommandList);
-      reshade::register_event<reshade::addon_event::destroy_device>(hsf::reflex2::OnDestroyDevice);
-    }
+    RegisterBringEvents();
+    if (g_sl_warp) RegisterWarpEvents();  // the warp itself runs with the frame's feed (Reflex2BringFrame)
   }
   reshade::register_event<reshade::addon_event::execute_command_list>(OnVkSubmit);
   if (g_sl_game) {
     reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
     if (g_sl_warp) {
       reshade::register_event<reshade::addon_event::present>(OnReflex2Present);
-      hsf::reflex2::RegisterEvents();
-      reshade::register_event<reshade::addon_event::init_command_list>(hsf::reflex2::OnInitCommandList);
-      reshade::register_event<reshade::addon_event::destroy_device>(hsf::reflex2::OnDestroyDevice);
+      RegisterWarpEvents();
     }
-    if (g_sl_drive) {
-      reshade::register_event<reshade::addon_event::init_pipeline>(OnSlhInitPipeline);
-      reshade::register_event<reshade::addon_event::destroy_pipeline>(OnSlhDestroyPipeline);
-      reshade::register_event<reshade::addon_event::bind_pipeline>(OnSlhBindPipeline);
-      reshade::register_event<reshade::addon_event::begin_render_pass>(OnSlhRenderPass);
-      reshade::register_event<reshade::addon_event::copy_resource>(OnSlhCopyResource);
-      reshade::register_event<reshade::addon_event::copy_texture_region>(OnSlhCopyRegion);
-      reshade::register_event<reshade::addon_event::barrier>(OnSlhBarrier);
-    }
+    if (g_sl_drive) RegisterHudEvents();
   }
 #endif
   reshade::register_event<reshade::addon_event::reshade_finish_effects>(OnFinishEffects);
@@ -10400,38 +10572,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
       // A native D3D12 game with no Streamline. On its own this only starts Streamline in the game: nothing is generated yet, as nothing feeds DLSS-G.
       g_sl_bring = RouteOn(ReadRoute(L"SlBringIn"));
       if (g_sl_bring) {
-        wchar_t folder[MAX_PATH];
-        wcscpy_s(folder, g_ini_path);
-        if (wchar_t* const slash = wcsrchr(folder, L'\\')) *slash = L'\0';
-        const std::wstring bring_log = std::wstring(folder) + L"\\HSF.log";  // open already: the bring-in lines join HSF's
-        // HSF's own Streamline if it is there, so that a game with an old copy, or none, gets the version HSF was tested with.
-        const std::wstring own = std::wstring(folder) + L"\\HSF_streamline";
-        const bool have_own = GetFileAttributesW((own + L"\\sl.interposer.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
-        hsf::slbring::StartOptions sl_options;
-        sl_options.log = GetPrivateProfileIntW(L"HSF", L"SlLog", 0, g_ini_path) != 0;
-        sl_options.factory_proxy = GetPrivateProfileIntW(L"HSF", L"SlFactoryProxy", 1, g_ini_path) != 0;
-        sl_options.manual_hooking = GetPrivateProfileIntW(L"HSF", L"SlManualHooking", 0, g_ini_path) != 0;
-        sl_options.early_load = GetPrivateProfileIntW(L"HSF", L"SlEarlyLoad", 1, g_ini_path) != 0;
-        // ReLimiter next to HSF: NVIDIA's NGX is loaded now, before ReLimiter starts and looks for it (sl_bring.h).
-        if (GetPrivateProfileIntW(L"HSF", L"SlPreloadNgx", 1, g_ini_path) != 0) {
-          wchar_t addon_folder[MAX_PATH] = L"";
-          GetModuleFileNameW(module, addon_folder, MAX_PATH);
-          if (wchar_t* const slash = wcsrchr(addon_folder, L'\\')) *slash = L'\0';
-          const std::wstring here = addon_folder;
-          sl_options.preload_ngx = GetModuleHandleW(L"relimiter.addon64") != nullptr ||
-                                   GetFileAttributesW((here + L"\\relimiter.addon64").c_str()) != INVALID_FILE_ATTRIBUTES ||
-                                   GetFileAttributesW((here + L"\\relimiter.addon").c_str()) != INVALID_FILE_ATTRIBUTES;
-        }
-        wchar_t ngx_path[MAX_PATH] = L"";
-        GetPrivateProfileStringW(L"HSF", L"SlNgxPath", L"", ngx_path, MAX_PATH, g_ini_path);
-        sl_options.ngx_path = ngx_path;
-        sl_options.ini_path = g_ini_path;
-        sl_options.route_dlssg = static_cast<int>(GetPrivateProfileIntW(L"HSF", L"SlRouteDlssg", -1, g_ini_path));
-        hsf::slbring::Start(bring_log.c_str(), have_own ? own.c_str() : folder, sl_options);
-        if (void* const exit_user_process = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlExitUserProcess")))
-          Log(g_exit_hook.Add("RtlExitUserProcess", exit_user_process, reinterpret_cast<void*>(&OnExitUserProcess), reinterpret_cast<void**>(&g_real_exit_user_process), &Log)
-                  ? "exit hook in: HSF's Streamline is shut down before the DLLs unload"
-                  : "exit hook not in: the game may crash at quit (DLSS-G's fail fast)");
+        StartBring(module, nullptr);
+        HookExit();
         g_ngx_input = GetPrivateProfileIntW(L"HSF", L"NgxInput", 1, g_ini_path) != 0;
         if (g_ngx_input) hsf::ngx::Start(&hsf::slbring::LogLine);
         // Reflex 2 with HSF's own Streamline: the game gives no camera, so HSF makes one from the mouse and its flow (reflex2/flow_camera.h).
@@ -10440,11 +10582,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         else if (g_ngx_input) g_sl_warp_off = hsf::safetry::State("R1_reflex2");
       }
       if (g_sl_game) {
-        wchar_t log_path[MAX_PATH];
-        wcscpy_s(log_path, g_ini_path);
-        if (wchar_t* const slash = wcsrchr(log_path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - log_path), L"HSF.log");  // open already
         g_sl_dynamic_saved = GetPrivateProfileIntW(L"HSF", L"DlssgDynamicRes", 0, g_ini_path) != 0;
-        hsf::slgame::Start(log_path, g_sl_drive, g_sl_dynamic_saved);
+        hsf::slgame::Start(HsfLogPath().c_str(), g_sl_drive, g_sl_dynamic_saved);
         // The game's DLSS read through NGX, for a game that runs DLSS upscaling through NGX and has Streamline only for frame generation. The bring route starts its own.
         if (g_sl_drive && !g_sl_bring) {
           g_ngx_input = GetPrivateProfileIntW(L"HSF", L"NgxInput", 1, g_ini_path) != 0;
@@ -10470,15 +10609,15 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
       hsf::xmx::StopDiscovery();
       hsf::unlock::Stop();
       if (reserved == nullptr) hsf::reflex2::Stop();
-      if (g_sl_game) hsf::slgame::Stop(reserved != nullptr);
-      if ((g_sl_bring && g_ngx_input) || g_sl_ngx || g_sl_warp) hsf::ngx::Stop(reserved != nullptr);
+      if (g_sl_game || g_first_launch) hsf::slgame::Stop(reserved != nullptr);
+      if (((g_sl_bring || g_first_launch) && g_ngx_input) || g_sl_ngx || g_sl_warp) hsf::ngx::Stop(reserved != nullptr);
       hsf::ngx::Stop11(reserved != nullptr);
       if (reserved == nullptr && hsf::ngx::LoadedVk()) {
         hsf::ngx::UnhookVk();  // NGX's Vulkan calls: no hook into a freed HSF
         hsf::ngx::StopVk(false);
       }
-      if (g_sl_bring) hsf::slbring::Stop(reserved != nullptr);
-      if (g_sl_bring && reserved == nullptr) g_exit_hook.RemoveAll(&Log);  // the game goes on: no hook into a freed HSF
+      if (g_sl_bring || g_first_launch) hsf::slbring::Stop(reserved != nullptr);
+      if ((g_sl_bring || g_first_launch) && reserved == nullptr) g_exit_hook.RemoveAll(&Log);  // the game goes on: no hook into a freed HSF
       if (g_sl_game && reserved == nullptr) DropSlChecks();  // at process exit the game's device and this code's order are not ours to rely on
 #else
       (void)reserved;

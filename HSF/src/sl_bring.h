@@ -27,6 +27,10 @@ struct StartOptions {
   std::wstring ngx_path;
   std::wstring ini_path;       // HSF.ini, where the search's answer is saved as SlNgxPath; empty saves nothing
 
+  // The first launch in a game: set, slInit waits for the first swap chain on a D3D12 queue, and this answers then, once, whether HSF brings Streamline in.
+  // Until it says yes nothing changes for the game, so one that only tries a D3D12 device and runs on D3D11 never gets Streamline.
+  bool (*decide)() = nullptr;
+
   int route_dlssg = -1;        // SlRouteDlssg: DLSS-G's own calls on ReShade's device go to the native one. -1 when RenoDX is loaded, 0 never, 1 always
 };
 // folder holds sl.interposer.dll and its plugins. Only loads sl.interposer.dll (no slInit) when early_load is set, so other add-ons that look for Streamline

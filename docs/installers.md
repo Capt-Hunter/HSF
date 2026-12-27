@@ -48,7 +48,7 @@ HSF sets LaunchPad up for frame generation by itself (the LAUNCHPAD row's AUTO, 
 
 | Game | What happens | Install notes |
 |---|---|---|
-| DirectX 12 | DLSS-G runs inside the game, on the game's own Streamline or on HSF's | The first run writes the route into `HSF.ini` and asks for one restart. Turn off the game's own frame generation. |
+| DirectX 12 | DLSS-G runs inside the game, on the game's own Streamline or on HSF's | HSF sets itself up during the first run and writes the route into `HSF.ini`; only a few games ask for one restart. An installer has nothing to do for this. Turn off the game's own frame generation. |
 | DirectX 11, 32-bit or 64-bit | DLSS-G runs in `hsf-dlssg-helper64.exe`, over the game's window | Windowed or borderless. |
 | DirectX 9, 32-bit or 64-bit | a bridge to Direct3D 11, then as DirectX 11 | ReShade as `d3d9.dll`. |
 | Vulkan (tested in 64-bit games) | a bridge to Direct3D 11, then as DirectX 11 | ReShade's Vulkan layer. A DXGI copy of ReShade (`dxgi.dll`) in the same folder keeps the Vulkan layer out, and then HSF does not load. |
@@ -79,7 +79,7 @@ HSF's REFLEX 2 needs NVIDIA's `nvngx_latewarp.dll`. HSF never ships it: the play
 ## 5. Updates
 
 - Replace every file from the zip at once. The add-on and `hsf-dlssg-helper64.exe` talk over a shared block with a version number, and a helper from another release refuses to run.
-- Replace `HSF.ini` with the clean one from the zip. HSF sets itself up again on the first launch, and a DirectX 12 game may ask for one restart.
+- Replace `HSF.ini` with the clean one from the zip. HSF sets itself up again on the first launch, and a few DirectX 12 games may ask for one restart.
 - Install only while the game is closed: a running game locks the add-on file.
 
 ## 6. Uninstall

@@ -34,7 +34,17 @@ DLSS-G only runs on Direct3D 12, only on a real window's swap chain, and only in
 - **Vulkan**: the Vulkan bridge, then the helper route.
 - **OpenGL** (EXPERIMENTAL): the OpenGL bridge, then the helper route.
 
-Both D3D12 routes must start in `DllMain`, before the game makes its device. So on the first D3D12 present with neither route set, `PickD3d12Route` (in `hsf_addon.cpp`) writes the right key to `HSF.ini` and asks for one restart. A key set to 0 by hand is respected. A route is picked only once D3D12 has shown more frames than D3D11 (at least 300), so a launcher or a D3D11 game that makes a D3D12 device on the side is left alone. `LeaveAutoD3d12Route` takes out an HSF-written route when a run is mostly D3D11 (FF7R runs either way). A game Streamline that is loaded but never started gets HSF's own Streamline instead (bring-in).
+**From the second launch on**, `HSF.ini` names the D3D12 route and it starts in `DllMain`.
+
+**On the first launch**, with neither key set, HSF picks the route while the game starts, and no restart is needed (`ArmFirstLaunch` in `hsf_addon.cpp`, with the first D3D12 device):
+
+- No Streamline of the game's in the process: HSF catches swap chain creation, and starts its own Streamline only when the game asks for a swap chain on a D3D12 queue (`StartOptions::decide` in `sl_bring.h`). Streamline gets the device and the swap chain at the same point as on a later launch. A D3D11 game that only tries a D3D12 device never gets Streamline.
+- The game's Streamline is loaded: HSF first only watches (and keeps DLSS-G's plugin loaded), then drives it after 30 D3D12 frames, once the game has started it (`StartDriveNow`).
+- `KeepFirstLaunchRoute` writes the key after 300 frames, the same keys as before.
+
+The older way stays as the fallback: `PickD3d12Route` writes the right key and asks for one restart. It is used when ReLimiter or RenoDX DLSS sits next to HSF in a game without Streamline (both decide how to work with Streamline as they load), when the game's Streamline is loaded but never started, and after a first launch that ended within 30 s (`F1_first_launch` in the safe try, FIRST LAUNCH in CRASH PROTECTION).
+
+A key set to 0 by hand is respected. A route is picked only once D3D12 has shown more frames than D3D11 (at least 300), so a launcher or a D3D11 game that makes a D3D12 device on the side is left alone. `LeaveAutoD3d12Route` takes out an HSF-written route when a run is mostly D3D11 (FF7R runs either way). A game Streamline that is loaded but never started gets HSF's own Streamline instead (bring-in).
 
 ## 3. The D3D12 routes
 

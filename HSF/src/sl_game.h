@@ -19,6 +19,10 @@ void UnhookFunctions();
 // dynamic_resolution_known: an earlier run saw this game's vectors change size, so DLSS-G's dynamic resolution flag is on from the first frame. Otherwise it comes on at the first change
 // seen: Streamline's guide says not to leave it set with fixed-ratio DLSS, as it may cost performance or image quality, so a game cannot just always have it.
 void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known = false);
+// For the first launch in a game, where HSF does not know yet whether it will drive. Watch: after Start with drive off, DLSS-G's plugin stays loaded when the game
+// unloads it (its own FG setting off), as a swap chain made without it can never show generated frames. StartDriving: drive goes on from here, the rest as Start with it.
+void KeepPluginLoaded(bool on);
+void StartDriving(bool dynamic_resolution_known);
 // Call once a frame on the thread that presents: notices the interposer arriving, going away or coming back, and with drive on sets DLSS-G's mode.
 void Poll();
 // RESCAN in the menu: tries the hooks that did not go in again, finds the game's sl.interposer.dll again and asks for DLSS-G's functions again.

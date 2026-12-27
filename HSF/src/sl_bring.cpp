@@ -86,6 +86,7 @@ std::atomic<int> g_init_failed{0};      // what slInit answered when it failed i
 std::atomic<ID3D12Device*> g_device{nullptr};
 ID3D12Device* g_device_set = nullptr;  // the one Streamline was told about
 SRWLOCK g_create_lock = SRWLOCK_INIT;
+bool g_decide_pending = false;  // under g_create_lock: StartOptions.decide has not been asked yet, and Streamline is not started
 IDXGIFactory2* g_sl_factory = nullptr;
 
 // Two places to catch swap chain creation, when a wrapper such as ReShade's sits over DXGI. The order the game ends up with is ReShade, then Streamline, then DXGI. So ReShade presents once per
@@ -101,6 +102,7 @@ CreateForHwndFn g_native_for_hwnd = nullptr;
 thread_local bool t_inside = false;  // inside Streamline's factory: its call down must reach DXGI
 thread_local IUnknown* t_game_queue = nullptr;  // what the game passed, before the wrapper unwrapped it: Streamline needs the game's own queue and device
 thread_local IUnknown* t_native_factory = nullptr;
+thread_local bool t_left_to_game = false;  // the swap chain just made did not go through Streamline
 
 void** g_present_table = nullptr;
 PresentFn g_real_present = nullptr;
@@ -1015,7 +1017,7 @@ IUnknown* RealQueue(IUnknown* queue);
 
 // `swap_chain` is the one the game holds.
 void CatchPresent(IUnknown* swap_chain) {
-  if (swap_chain == nullptr) return;
+  if (swap_chain == nullptr || !g_up.load()) return;  // not up: a first launch where Streamline was not brought in, so this one is the game's alone
   void** const table = *reinterpret_cast<void***>(swap_chain);
   g_game_swap_chain = swap_chain;
   if (g_made_queue != nullptr) hsf::fp16swap::Start(swap_chain, g_made_swap_chain, g_made_queue, RealQueue(g_made_queue), &Line, g_made_table);
@@ -1029,6 +1031,13 @@ void CatchPresent(IUnknown* swap_chain) {
   const bool written = WriteSlot(table, SLOT_PRESENT, reinterpret_cast<void*>(&HookPresent)) && WriteSlot(table, SLOT_PRESENT1, reinterpret_cast<void*>(&HookPresent1));
   Line("following Present on the table %p: %d", table, written ? 1 : 0);
   if (written) g_present_table = table;
+}
+
+// Follows the game's new swap chain, unless it did not go through Streamline: a D3D11 game that showed a D3D12 window first gets no markers for its own frames.
+void FollowOrLeave(IUnknown* swap_chain) {
+  if (!t_left_to_game) return CatchPresent(swap_chain);
+  void* gone = swap_chain;
+  g_game_swap_chain.compare_exchange_strong(gone, nullptr);  // the followed one was freed and this one came at its address
 }
 
 // The queue under a wrapper's. DLSS-G makes the swap chain on a queue of its own, its pacer, on the device it was given, so under ReShade that queue is a proxy, and DXGI must get the real one:
@@ -1213,10 +1222,18 @@ HRESULT ThroughStreamline(IUnknown* factory, IUnknown* queue, UINT game_flags, I
   ID3D12CommandQueue* d3d12_queue = nullptr;
   if (game_queue == nullptr || FAILED(game_queue->QueryInterface(IID_PPV_ARGS(&d3d12_queue)))) {
     Line("swap chain for a device that is not D3D12: left to the game");
+    t_left_to_game = true;
     return direct();
   }
   AcquireSRWLockExclusive(&g_create_lock);
-  IDXGIFactory2* const sl_factory = FactoryForDevice(d3d12_queue);
+  if (g_decide_pending) {
+    g_decide_pending = false;
+    if (g_start_options.decide()) {
+      Line("=== HSF bringing Streamline in on the first launch, from %ls ===", g_folder.c_str());
+      g_up = StartStreamline();
+    }
+  }
+  IDXGIFactory2* const sl_factory = g_up.load() ? FactoryForDevice(d3d12_queue) : nullptr;
   d3d12_queue->Release();
   HRESULT hr = E_FAIL;
   if (sl_factory != nullptr) {
@@ -1230,6 +1247,7 @@ HRESULT ThroughStreamline(IUnknown* factory, IUnknown* queue, UINT game_flags, I
     AfterSwapChain(hr, made != nullptr ? *made : nullptr, game_flags);
   }
   ReleaseSRWLockExclusive(&g_create_lock);
+  t_left_to_game = sl_factory == nullptr;
   return sl_factory != nullptr ? hr : direct();
 }
 
@@ -1356,7 +1374,7 @@ HRESULT STDMETHODCALLTYPE HookCreateForHwnd(IDXGIFactory2* factory, IUnknown* qu
   } else {
     hr = NativeForHwnd(factory, queue, hwnd, desc, fullscreen, output, swap_chain, g_real_for_hwnd);
   }
-  if (SUCCEEDED(hr) && swap_chain != nullptr) CatchPresent(*swap_chain);
+  if (SUCCEEDED(hr) && swap_chain != nullptr) FollowOrLeave(*swap_chain);
   return hr;
 }
 
@@ -1373,7 +1391,7 @@ HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* factory, IUnknown* q
   } else {
     hr = NativeCreate(factory, queue, desc, swap_chain, g_real_create);
   }
-  if (SUCCEEDED(hr) && swap_chain != nullptr) CatchPresent(*swap_chain);
+  if (SUCCEEDED(hr) && swap_chain != nullptr) FollowOrLeave(*swap_chain);
   return hr;
 }
 
@@ -1672,6 +1690,11 @@ void NoteDevice(void* device) {
   g_device = static_cast<ID3D12Device*>(device);
   Line("D3D12 device %p", device);
   if (g_tried.exchange(true)) return;
+  if (g_start_options.decide != nullptr) {
+    g_decide_pending = true;
+    if (!CatchSwapChains()) g_decide_pending = false;
+    return;
+  }
   Line("=== HSF bringing Streamline in, from %ls ===", g_folder.c_str());
   if (!StartStreamline()) return;
   if (!CatchSwapChains()) return;

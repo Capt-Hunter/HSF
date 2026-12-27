@@ -223,6 +223,11 @@ int State(const char* name) {
 
 namespace {
 const Step STEPS[] = {
+    {"F1_first_launch", "FIRST LAUNCH",
+     "DirectX 12 games, the first time HSF runs in them.\n\n"
+     "ON: HSF sets itself up while the game starts, so frame generation works at once.\n\n"
+     "OFF: HSF sets itself up for the next launch and asks for one restart, the older way.\n\n"
+     "Only the first launch uses this."},
     {"T2_ngx_game_streamline", "NGX MOTION",
      "Games with their own Streamline (the in-game route).\n\n"
      "ON: HSF also reads the game's DLSS upscaler calls (NGX) and takes the motion vectors,\n"
