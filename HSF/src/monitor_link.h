@@ -57,7 +57,7 @@ struct Stats {
   float low_fps = 0.f;        // 1% low of `frames`
   uint32_t multiplier_pick = 0, multiplier_off = 0;  // 2 to 6; bit 0 is 2X
   uint32_t multiplier_elsewhere = 0;                 // MFG-Unlocker sets it, not HSF
-  uint32_t engine_pick = 0, engine_running = 0;      // 0 DLSS-G, 1 XeMFG; a pick applies when the game starts again
+  uint32_t engine_pick = 0, engine_running = 0;      // 0 DLSS-G, 1 XeMFG; they differ when a pick waits for a restart
   uint32_t motion_pick = 0, motion_off = 0;          // 0 AUTO, 1 DLSS, 2 FLOW
   uint32_t motion_luma = 0;                          // choice 1 is called LUMA
   uint32_t reflex_pick = 0, reflex_off = 0;          // 0 OFF, 1 ON, 2 ON+BOOST

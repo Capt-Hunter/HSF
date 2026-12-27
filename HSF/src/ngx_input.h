@@ -66,6 +66,8 @@ struct Parameter {
 };
 // What the hook does with a DLSS call (the copy before it goes on, handed over at once). Public for the bench test.
 void Capture(ID3D12GraphicsCommandList* list, const Parameter* parameters);
+// Which NGX feature a handle is (11 frame generation, 1 and 13 DLSS), from the CreateFeature that made it. -1: made before the hooks, so not known for sure.
+int FeatureOf(const void* handle);
 // How many of the D3D12 calls got hooked; what the bench test checks against the real DLL.
 int HookedCalls();
 // How many of those calls the driver's _nvngx.dll has (two on newer drivers), and whether _nvngx.dll has been found yet.

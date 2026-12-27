@@ -90,6 +90,13 @@ else()
   target_link_libraries(mfg_unlock_test PRIVATE hsf_minhook)
   add_executable(xmx_discovery_test tests/xmx_discovery_test.cpp src/xmx_discovery.cpp)
   add_dependencies(xmx_discovery_test fake_interposer)
+  # The live switch's hook on NGX, on a stand-in _nvngx.dll in a folder of its own (nothing else may find it by name). Needs Intel's two DLLs, else it is skipped.
+  add_library(fake_ngx SHARED tests/fake_ngx.cpp)
+  set_target_properties(fake_ngx PROPERTIES OUTPUT_NAME _nvngx RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fake_ngx")
+  add_executable(xmx_live_test tests/xmx_live_test.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/ngx_input.cpp src/depth_fit.cpp src/sl_game.cpp src/hsf_log.cpp src/hook_patch.cpp src/safe_try.cpp)
+  target_include_directories(xmx_live_test SYSTEM PRIVATE "${HSF_STREAMLINE}/include")
+  target_link_libraries(xmx_live_test PRIVATE d3d12 dxgi d3dcompiler hsf_minhook)
+  add_dependencies(xmx_live_test fake_ngx)
   # Offline test of the frame checks, no game needed.
   # A small program with no Streamline of its own: HSF must bring Streamline to it. Needs a folder with Streamline's DLLs and a GPU.
   add_executable(sl_bring_test tests/sl_bring_test.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/hsf_log.cpp src/debug_view.cpp src/depth_fit.cpp src/compose.cpp src/frame_checks.cpp src/nvof_flow.cpp src/hook_patch.cpp src/safe_try.cpp)

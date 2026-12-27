@@ -54,6 +54,11 @@ foreach ($arch in $arches) {
       'sl_bring_test' { "`"$streamline`" `"$logs\${arch}_sl_bring.log`"" }
       default { '' }
     }
+    # Intel's two DLLs are not in the repository: from _intel_xess next to it (a worktree is one folder deeper). Without them the test skips itself.
+    if ($exe.BaseName -eq 'xmx_live_test') {
+      $intel = @("$root\..\_intel_xess", "$root\..\..\_intel_xess") | Where-Object { Test-Path "$_\libxess_fg.dll" } | Select-Object -First 1
+      if ($intel) { $testArgs = "`"$((Resolve-Path $intel).Path)`"" }
+    }
     if ($exe.BaseName -eq 'sl_copies_test') { $testArgs = "`"$logs\${arch}_sl_copies.log`"" }
     if ($exe.BaseName -match '^sl_' -and $exe.BaseName -ne 'sl_copies_test' -and -not (Test-Path "$streamline\sl.interposer.dll")) { Report $name $false "no Streamline in $streamline"; continue }
     $result = RunTest $exe $testArgs $log

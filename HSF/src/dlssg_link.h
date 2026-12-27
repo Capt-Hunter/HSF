@@ -15,7 +15,7 @@
 namespace hsf::dlssg_link {
 
 constexpr uint32_t MAGIC = 0x47534648;  // "HFSG"
-constexpr uint32_t VERSION = 19;  // 19: no crash rule for the tensor cores; 18: XeMFG's tensor cores or shaders, live; 17: the game's V-Sync, G-Sync; 16: XeMFG on the tensor cores; 15: XeMFG status; 14: the game's colour space; 13: overlay window (Vulkan); 12: helper's dxgi.dll not Windows' own (foreign_dxgi); 11: NVIDIA Optical Flow (FIX_NVOF, nvof_state); 10: ReShade menu open (mouse to the helper's window); 2: Reflex on the game's frame (messages, sleep handshake, FPS cap); 3: latency for the overlay; 4: per-frame reset; 5: real depth; 6: compose pass; 7: frame checks; 8: HUD-less image; 9: camera
+constexpr uint32_t VERSION = 20;  // 20: the FG engine, live; 19: no crash rule for the tensor cores; 18: XeMFG's tensor cores or shaders, live; 17: the game's V-Sync, G-Sync; 16: XeMFG on the tensor cores; 15: XeMFG status; 14: the game's colour space; 13: overlay window (Vulkan); 12: helper's dxgi.dll not Windows' own (foreign_dxgi); 11: NVIDIA Optical Flow (FIX_NVOF, nvof_state); 10: ReShade menu open (mouse to the helper's window); 2: Reflex on the game's frame (messages, sleep handshake, FPS cap); 3: latency for the overlay; 4: per-frame reset; 5: real depth; 6: compose pass; 7: frame checks; 8: HUD-less image; 9: camera
 constexpr uint32_t RING = 5;
 constexpr int32_t FIX_COMPOSE = 1, FIX_CHECKS = 2, FIX_CAMERA = 4, FIX_FIT = 8, FIX_RECORD = 16;  // Block::slot_compose. FIX_RECORD: write this frame's camera data to a file (camera_record.h)
 // Version 11: the frame's motion comes from NVIDIA Optical Flow in the helper (nvof_flow.h) in place of the effect's flow, whose texture still gives the size, format and
@@ -128,7 +128,7 @@ struct Block {
   int32_t color_space;
   int32_t pad7;
   // Version 15: helper -> add-on, XeMFG's status in the helper (xmx.h Status), once a second, for the menu. xmx_flags: 1 wanted, 2 preflight
-  // passed, 4 hooked, 8 generating, 16 model published, 32 written; 0 until the helper wrote it. The texts end in a zero.
+  // passed, 4 hooked, 8 generating, 16 model published, 32 written, 64 can be switched live, 128 3x to 6x need a restart; 0 until the helper wrote it. The texts end in a zero.
   volatile int32_t xmx_flags;
   volatile int32_t xmx_max_frames;
   char xmx_failure[160];
@@ -146,7 +146,8 @@ struct Block {
   volatile int32_t tensor_runs_on;
   // Version 18: helper -> add-on, xmx.h Status shader_ms and tensor_ms in microseconds.
   volatile int32_t tensor_us[2];
-  int32_t pad9;
+  // Version 20: add-on -> helper, the menu's FG ENGINE: 1 DLSS-G, 2 XeMFG, 0 as HSF.ini says (xmx.h SetWanted).
+  volatile int32_t fg_engine;
 };
 #pragma pack(pop)
 // Same layout in the 32-bit add-on and the 64-bit helper (checked in both builds).

@@ -391,7 +391,7 @@ State& Get() {
   return *state;
 }
 
-bool g_wanted = false;
+std::atomic<bool> g_wanted{false};
 bool g_configured = false;
 wchar_t g_folder[MAX_PATH] = L"";
 // Where the Intel files are: HSF_streamline when libxess_fg.dll is there, else the game's folder (g_folder). In HSF_streamline they never clash
@@ -408,7 +408,7 @@ std::mutex g_failure_lock;
 std::string g_failure;
 std::string g_model_note;  // under g_failure_lock: Status::model
 std::atomic<bool> g_published{false};
-bool g_preflight_passed = false;
+std::atomic<bool> g_preflight_passed{false};
 
 void Fail(const std::string& reason) {
   {
@@ -447,8 +447,10 @@ DWORD FileTimestamp(const std::wstring& path) {
 bool Exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 // Before any hook: hooking stops NVIDIA's generation, so a mode that cannot run must leave it alone. Reads the files without loading them.
+// Looked at again at each pick of XeMFG until it passes: the player may have put the files there meanwhile.
 bool Preflight() {
-  static const bool passed = [] {
+  if (g_preflight_passed) return true;
+  const bool passed = [] {
     if (!Exists(IntelPath(L"libxess_fg.dll"))) {
       Fail("libxess_fg.dll not found in HSF_streamline or next to HSF.ini");
       return false;
@@ -750,6 +752,10 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
     state.height = output.Height;
     state.format = output.Format;
     state.flags = flags;
+    if (state.refused) {  // a shape in between was refused: this one works
+      state.refused = false;
+      ClearFailure();
+    }
     return true;
   }
   if (state.contexts >= policy::kMaxContexts) {
@@ -933,10 +939,8 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   return true;
 }
 
-// NVIDIA's path cannot take over once hooked, so a failure repeats the real frame: less smooth, never black.
-bool Evaluate(ID3D12GraphicsCommandList* list, const Parameter* params) {
-  if (list == nullptr || params == nullptr) return false;
-  if (Generate(list, params)) return true;
+// The real frame in place of a generated one XeFG could not make: less smooth, never black.
+bool ShowReal(ID3D12GraphicsCommandList* list, const Parameter* params) {
   auto* backbuffer = Resource(params, "DLSSG.Backbuffer");
   auto* interpolated = Resource(params, "DLSSG.OutputInterpolated");
   if (backbuffer == nullptr || interpolated == nullptr) return false;
@@ -944,6 +948,11 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   Copy(list, interpolated, kOutputState, backbuffer, kBackbufferState);
   g_repeated.fetch_add(1, std::memory_order_relaxed);
   return true;
+}
+// For the hook inside DLSS-G's file: NVIDIA's path cannot take over there.
+bool Evaluate(ID3D12GraphicsCommandList* list, const Parameter* params) {
+  if (list == nullptr || params == nullptr) return false;
+  return Generate(list, params) || ShowReal(list, params);
 }
 
 // ---- The hook (xmx_hook.hpp) ----
@@ -1141,6 +1150,186 @@ void Attach(HMODULE module) {
   Line("slot %d %s %s", slot, hooked ? "hooked" : "could not hook", where.c_str());
 }
 
+// ---- The hook on NGX itself, and who makes the frames (the live switch) ----
+// The hooks above are inside nvngx_dlssg.dll, and NVIDIA's generation does not work any more once they are in. These are one step earlier, on the driver's
+// _nvngx.dll, which every frame generation call passes on its way there: NVIDIA's generator is left as it is, so each real frame's call can go to it or to
+// XeFG, and the player can change that while the game runs. The place is where dashdogy's MFG-Unlocker (MIT) switches too ("genswap"). There the frame
+// generation feature is made again for each switch; HSF lets NVIDIA's feature live on beside XeFG, as it always did, and tells it to forget its history when
+// it takes over. So a switch needs nothing from Streamline, the game or the route.
+using CreateFeatureFn = int(__cdecl*)(ID3D12GraphicsCommandList*, int, const Parameter*, void**);
+CreateFeatureFn g_real_runtime_create = nullptr;
+EvaluateFeatureFn g_real_runtime_evaluate = nullptr;
+EvaluateFeatureFn g_real_runtime_evaluate_c = nullptr;
+enum class Runtime { waiting, hooked, impossible };
+std::atomic<Runtime> g_runtime{Runtime::waiting};
+std::atomic<bool> g_broken{false};  // XeFG cannot make frames here (a failure, or a picture it refuses): DLSS-G makes them, whatever is wanted
+
+// Which handles are frame generation's, from CreateFeature. One made before the hooks were in: Streamline gives DLSS and frame generation one parameter
+// block, so a call that has frame generation's entries is only surely one when it has no upscaler's entries.
+constexpr int FEATURE_FRAME_GENERATION = 11;
+struct Handle {
+  const void* handle;
+  bool generation;
+};
+SRWLOCK g_handles_lock = SRWLOCK_INIT;
+Handle g_handles[64];
+int g_handles_next = 0;
+std::atomic<HandleFeatureFunction> g_handle_feature{nullptr};
+std::atomic<uint64_t> g_unsure_since{0};  // calls that could be either come, and none that is surely frame generation has
+std::atomic<bool> g_generation_seen{false};
+void RememberHandle(const void* handle, bool generation) {
+  if (handle == nullptr) return;
+  AcquireSRWLockExclusive(&g_handles_lock);
+  Handle* slot = nullptr;
+  for (Handle& h : g_handles)
+    if (h.handle == handle) slot = &h;
+  // Frame generation is made once and used all game long, so newer features do not push it out (unless there is nothing else).
+  for (size_t tries = 0; slot == nullptr; ++tries) {
+    Handle& oldest = g_handles[g_handles_next];
+    g_handles_next = (g_handles_next + 1) % static_cast<int>(std::size(g_handles));
+    if (!oldest.generation || tries >= std::size(g_handles)) slot = &oldest;
+  }
+  *slot = {handle, generation};
+  ReleaseSRWLockExclusive(&g_handles_lock);
+}
+bool IsGeneration(const void* handle, const Parameter* params) {
+  if (handle == nullptr || params == nullptr) return false;
+  int known = -1;
+  AcquireSRWLockShared(&g_handles_lock);
+  for (const Handle& h : g_handles)
+    if (h.handle == handle) known = h.generation ? 1 : 0;
+  ReleaseSRWLockShared(&g_handles_lock);
+  if (known >= 0) return known != 0;
+  unsigned int enabled = 0;
+  if (params->Get("DLSSG.EnableInterp", &enabled) != NGX_SUCCESS || Resource(params, "DLSSG.OutputInterpolated") == nullptr) return false;
+  const HandleFeatureFunction made = g_handle_feature.load(std::memory_order_acquire);
+  const int feature = made != nullptr ? made(handle) : -1;
+  if (feature >= 0 && feature != FEATURE_FRAME_GENERATION) return false;
+  if (feature < 0 && Resource(params, "MotionVectors") != nullptr) {
+    if (!g_generation_seen && g_unsure_since == 0) {
+      g_unsure_since = GetTickCount64();
+      Line("a call for a feature made before the hooks: DLSS or frame generation, it does not say which. Left alone");
+    }
+    return false;
+  }
+  RememberHandle(handle, true);
+  Line("frame generation was already running: found by its call");
+  return true;
+}
+
+int __cdecl RuntimeCreate(ID3D12GraphicsCommandList* list, int feature, const Parameter* params, void** handle) {
+  const int result = g_real_runtime_create(list, feature, params, handle);
+  if (result == NGX_SUCCESS && handle != nullptr) RememberHandle(*handle, feature == FEATURE_FRAME_GENERATION);
+  return result;
+}
+
+// A frame generation call to NVIDIA. history false: what NVIDIA's generator remembers is from before XeFG's turn, so it starts over.
+int ByNvidia(EvaluateFeatureFn real, ID3D12GraphicsCommandList* list, const void* handle, const Parameter* params, void* callback, bool history) {
+  unsigned int before = 0;
+  if (history || params->Get("DLSSG.Reset", &before) != NGX_SUCCESS || before != 0) return real(list, handle, params, callback);
+  auto* const block = const_cast<Parameter*>(params);
+  block->Set("DLSSG.Reset", 1u);
+  const int result = real(list, handle, params, callback);
+  block->Set("DLSSG.Reset", before);
+  return result;
+}
+
+// One owner for all the generated frames of a real frame, picked at the first of them. Called from the thread that presents.
+int RuntimeCall(EvaluateFeatureFn real, ID3D12GraphicsCommandList* list, const void* handle, const Parameter* params, void* callback) {
+  // Inside a call already: NGX, or a tool between, calls one of the hooked functions again for the same frame. The lock below is held by this very thread then.
+  static thread_local bool inside = false;
+  if (inside || list == nullptr || !IsGeneration(handle, params)) return real(list, handle, params, callback);
+  g_generation_seen.store(true, std::memory_order_relaxed);
+  static std::mutex one;  // only for a game that makes frames on two threads at once
+  std::lock_guard guard(one);
+  struct Inside {
+    Inside() { inside = true; }
+    ~Inside() { inside = false; }
+  } const in_here;
+  static bool by_xefg = false, started = false, nvidia_history = true;
+  auto& state = Get();
+  const bool first = Value<unsigned int>(params, "DLSSG.MultiFrameIndex", 1) <= 1;
+  if (first) {
+    const bool before = by_xefg;
+    by_xefg = g_wanted.load(std::memory_order_acquire);
+    if (by_xefg && !before)
+      for (Copies& frame : state.frames) frame.valid = false;  // from before NVIDIA's turn
+  }
+  bool done = false;
+  if (by_xefg) {
+    if (g_evaluations_logged.fetch_add(1, std::memory_order_relaxed) < 4) LogParameters(params);
+    g_last_evaluate_tick.store(GetTickCount64(), std::memory_order_relaxed);
+    {
+      IntelScope scope;
+      done = Generate(list, params);
+      const bool broken = !done && (state.failed || state.refused);
+      g_broken.store(broken, std::memory_order_relaxed);
+      if (first && broken) by_xefg = false;  // NVIDIA's from this real frame on
+      else if (!done) done = ShowReal(list, params);
+    }
+    Stats();
+  }
+  static bool last = false;
+  if (first && (!started || by_xefg != last)) {
+    started = true;
+    last = by_xefg;
+    if (g_log != nullptr) g_log(by_xefg ? "XeMFG: FG ENGINE now making the frames: XEMFG" : "XeMFG: FG ENGINE now making the frames: DLSS-G");
+  }
+  if (by_xefg) {
+    nvidia_history = false;
+    if (done) return NGX_SUCCESS;
+    return real(list, handle, params, callback);
+  }
+  static bool restart = false;  // the whole of this real frame's calls start over, not only the first
+  if (first) {
+    restart = !nvidia_history;
+    nvidia_history = true;
+  }
+  return ByNvidia(real, list, handle, params, callback, !restart);
+}
+int __cdecl RuntimeEvaluate(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* params, void* callback) {
+  return RuntimeCall(g_real_runtime_evaluate, list, handle, params, callback);
+}
+int __cdecl RuntimeEvaluateC(ID3D12GraphicsCommandList* list, const void* handle, const Parameter* params, void* callback) {
+  return RuntimeCall(g_real_runtime_evaluate_c, list, handle, params, callback);
+}
+
+// From the frame loop, once XeMFG is wanted. The names are XeMFG's own: the NGX readers hook the same functions under theirs, and the patcher tells hooks apart by name.
+void HookRuntime() {
+  HMODULE module = GetModuleHandleW(L"_nvngx.dll");
+  if (module == nullptr) module = GetModuleHandleW(L"nvngx.dll");
+  if (module == nullptr) return;  // DLSS-G cannot run without it, so it is still to come
+  if (const std::string why = LoadOwnIntel(); !why.empty()) {
+    Fail(why + ": plain DLSS-G");
+    g_preflight_passed = false;
+    return;
+  }
+  // HSF stays loaded from here on. ReShade can unload its add-ons while the game goes on, and both NGX's calls and what HSF puts into libxess_fg.dll
+  // (xmx_model.cpp) lead into HSF's code. ReShade gets HSF back through AddonInit.
+  HMODULE pinned = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&HookRuntime), &pinned)) {
+    Fail("HSF could not keep itself loaded: plain DLSS-G");
+    g_preflight_passed = false;
+    return;
+  }
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(module), &pinned);
+  const auto add = [module](const char* name, const char* function, void* hook, void** real) {
+    auto* const entry = reinterpret_cast<uint8_t*>(GetProcAddress(module, function));
+    if (entry == nullptr) return false;
+    return g_hooks.Add(name, entry, hook, real, &HookLog);
+  };
+  // Create first, so no feature is made unseen between the two. In front of MFG-Unlocker's hook on the same functions, not behind it as in Attach: it checks
+  // the code after its own hook and turns frame generation off when that changed. It then counts no calls while XeMFG makes the frames, which only shows in its
+  // status file.
+  const bool create = add("XeMFG_Create", "NVSDK_NGX_D3D12_CreateFeature", reinterpret_cast<void*>(&RuntimeCreate), reinterpret_cast<void**>(&g_real_runtime_create));
+  const bool evaluate = add("XeMFG_Evaluate", "NVSDK_NGX_D3D12_EvaluateFeature", reinterpret_cast<void*>(&RuntimeEvaluate), reinterpret_cast<void**>(&g_real_runtime_evaluate));
+  add("XeMFG_EvaluateC", "NVSDK_NGX_D3D12_EvaluateFeature_C", reinterpret_cast<void*>(&RuntimeEvaluateC), reinterpret_cast<void**>(&g_real_runtime_evaluate_c));
+  g_runtime = evaluate ? Runtime::hooked : Runtime::impossible;
+  Line(evaluate ? "hooked NGX (%s)%s: the engine can be switched while the game runs"
+                : "could not hook NGX (%s)%s: XeMFG goes into DLSS-G's own file, and switching needs a restart",
+       ModulePath(module).c_str(), create ? "" : ", its CreateFeature not");
+}
+
 }  // namespace
 
 bool IsGenerator(HMODULE module);
@@ -1152,6 +1341,32 @@ bool WantedFromIni(const wchar_t* ini_path) {
 }
 
 void SetRunsOn(int runs_on) { tensor::SetMode(runs_on == RUNS_ON_SHADERS ? tensor::SHADERS : tensor::TENSOR); }
+
+namespace {
+// XeMFG is asked for, at the start or by a pick in the menu: the files are checked.
+void GetReady() {
+  static bool cores = false;
+  if (!cores) {
+    cores = true;
+    tensor::Configure(static_cast<tensor::Mode>(RunsOnFromIni((std::wstring(g_folder) + L"\\HSF.ini").c_str())), &Line);
+  }
+  if (!Preflight()) Line("plain DLSS-G for now");
+}
+}  // namespace
+
+void SetHandleFeature(HandleFeatureFunction feature) { g_handle_feature.store(feature, std::memory_order_release); }
+
+bool SetWanted(bool wanted) {
+  if (!g_configured) return false;
+  if (g_wanted == wanted) return true;
+  if (!wanted && g_hooks_installed > 0) return false;  // inside DLSS-G's own file: NVIDIA's generation is gone for this run
+  if (wanted) {
+    if (!g_preflight_passed) ClearFailure();
+    GetReady();
+  }
+  g_wanted.store(wanted, std::memory_order_release);
+  return true;
+}
 
 void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
   static std::mutex configure_lock;
@@ -1166,10 +1381,7 @@ void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
   if (GetFileAttributesW((streamline + L"\\libxess_fg.dll").c_str()) != INVALID_FILE_ATTRIBUTES) wcsncpy_s(g_intel_folder, streamline.c_str(), _TRUNCATE);
   if (!wanted) return;
   Line("FgEngine=xemfg (EXPERIMENTAL): Intel's XeSS frame generation in place of NVIDIA's, inside DLSS-G");
-  tensor::Configure(static_cast<tensor::Mode>(RunsOnFromIni((std::wstring(g_folder) + L"\\HSF.ini").c_str())), &Line);
-  if (!Preflight()) Line("plain DLSS-G for this run");
-  else if (discovery::Start(IsGenerator)) Line("generator discovery: initial scan and DLL load notifications");
-  else Line("generator discovery: DLL load notifications unavailable, using background polling");
+  GetReady();
 }
 
 // The name a DLL gave itself when it was built, from its export directory in memory. The NVIDIA App's DLSS-G override loads NVIDIA's
@@ -1195,7 +1407,17 @@ bool IsGenerator(HMODULE module) {
 }
 
 void Poll() {
-  if (!g_wanted || !g_preflight_passed) return;
+  if (!g_wanted || !g_preflight_passed || g_runtime == Runtime::hooked) return;
+  if (g_runtime == Runtime::waiting) {
+    HookRuntime();
+    return;
+  }
+  // The way before the live switch: a hook in each copy of DLSS-G's file.
+  static bool looking = false;
+  if (!looking) {
+    looking = true;
+    Line(discovery::Start(IsGenerator) ? "generator discovery: initial scan and DLL load notifications" : "generator discovery: DLL load notifications unavailable, using background polling");
+  }
   discovery::Poll(Attach);
 }
 
@@ -1205,9 +1427,10 @@ Status Snapshot() {
   Status s;
   s.wanted = g_wanted;
   s.preflight = g_preflight_passed;
-  s.hooked = g_hooks_installed.load();
+  s.live = g_runtime != Runtime::impossible;
+  s.hooked = !s.wanted ? 0 : g_runtime == Runtime::hooked ? (g_broken.load(std::memory_order_relaxed) ? 0 : 1) : g_hooks_installed.load();
   const uint64_t tick = g_last_generated_tick.load(std::memory_order_relaxed);
-  s.generating = tick != 0 && GetTickCount64() - tick < 2000;
+  s.generating = s.wanted && tick != 0 && GetTickCount64() - tick < 2000;
   s.max_frames = g_max_frames.load(std::memory_order_relaxed);
   s.published = g_published.load();
   std::string failure, model;
@@ -1228,6 +1451,11 @@ Status Snapshot() {
   strncpy_s(s.tensor_why, cores.why, _TRUNCATE);
   // Only with no hook at all is this a failure to start; one hooked copy still generates.
   if (failure.empty() && s.hooked == 0 && g_hooks_failed.load() > 0) failure = "the hook on DLSS-G's generator could not be installed";
+  // The game started frame generation before HSF looked, and its calls cannot be told from DLSS's.
+  if (const uint64_t since = g_unsure_since; failure.empty() && s.hooked != 0 && !g_generation_seen && since != 0 && GetTickCount64() - since > 3000) {
+    failure = "frame generation started before XeMFG was in place, restart the game";
+    s.hooked = 0;
+  }
   strncpy_s(s.failure, failure.c_str(), _TRUNCATE);
   return s;
 }

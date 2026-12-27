@@ -231,21 +231,25 @@ thread_local int t_own_calls = 0;  // OwnCall depth on this thread
 struct HandleKind {
   const void* handle;
   bool upscaler;
+  int feature;  // what CreateFeature made, or 0: a guess from its first call seen
 };
+constexpr int FEATURE_FRAME_GENERATION = 11;
 SRWLOCK g_kinds_lock = SRWLOCK_INIT;
 HandleKind g_kinds[64];
 int g_kinds_next = 0;
-void RememberKind(const void* handle, bool upscaler) {
+void RememberKind(const void* handle, bool upscaler, int feature) {
   if (handle == nullptr) return;
   AcquireSRWLockExclusive(&g_kinds_lock);
   HandleKind* slot = nullptr;
   for (HandleKind& k : g_kinds)
     if (k.handle == handle) slot = &k;
-  if (slot == nullptr) {
-    slot = &g_kinds[g_kinds_next];
+  // Frame generation is made once and used all game long, so newer features do not push it out (unless there is nothing else).
+  for (size_t tries = 0; slot == nullptr; ++tries) {
+    HandleKind& oldest = g_kinds[g_kinds_next];
     g_kinds_next = (g_kinds_next + 1) % static_cast<int>(std::size(g_kinds));
+    if (oldest.feature != FEATURE_FRAME_GENERATION || tries >= std::size(g_kinds)) slot = &oldest;
   }
-  *slot = {handle, upscaler};
+  *slot = {handle, upscaler, feature};
   ReleaseSRWLockExclusive(&g_kinds_lock);
 }
 bool IsUpscaler(const void* handle, const Parameter* parameters) {
@@ -258,7 +262,7 @@ bool IsUpscaler(const void* handle, const Parameter* parameters) {
   // Made before the hooks were in: its first call seen says. Only frame generation puts its own entries in the block.
   unsigned int enabled = 0;
   const bool upscaler = parameters == nullptr || parameters->Get("DLSSG.EnableInterp", &enabled) != NGX_SUCCESS;
-  RememberKind(handle, upscaler);
+  RememberKind(handle, upscaler, 0);
   return upscaler;
 }
 
@@ -266,7 +270,7 @@ int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Param
   if (t_own_calls > 0) {
     std::lock_guard<std::recursive_mutex> alone(g_call_mutex);
     const int result = g_real_create(list, feature, parameters, handle);
-    if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, false);
+    if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, false, feature);
     return result;
   }
   const Watch* const watch = g_watch.load(std::memory_order_acquire);
@@ -277,7 +281,7 @@ int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Param
     result = g_real_create(list, feature, parameters, handle);
   }
   const CreatedFn created = g_created_fn.load(std::memory_order_acquire);
-  if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, feature == 1 || feature == 13);  // super resolution, ray reconstruction
+  if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, feature == 1 || feature == 13, feature);  // super resolution, ray reconstruction
   if (created != nullptr && result == NGX_SUCCESS && handle != nullptr) created(feature, parameters, *handle);
   if (result == NGX_SUCCESS) NoteMade(feature, MADE_D3D12, _ReturnAddress());
   if (result == NGX_SUCCESS) {
@@ -426,6 +430,15 @@ bool Latest(Frame* out) {
   if (!g_have_frame) return false;
   *out = g_frame;
   return true;
+}
+
+int FeatureOf(const void* handle) {
+  int known = -1;
+  AcquireSRWLockShared(&g_kinds_lock);
+  for (const HandleKind& k : g_kinds)
+    if (handle != nullptr && k.handle == handle && k.feature != 0) known = k.feature;
+  ReleaseSRWLockShared(&g_kinds_lock);
+  return known;
 }
 
 void SetCreated(CreatedFn created) { g_created_fn.store(created, std::memory_order_release); }
