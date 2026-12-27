@@ -6981,10 +6981,10 @@ ULONGLONG g_stuck_since = 0;    // frame generation on and not generating since 
 
 HudSetting HudSettingNow(const MenuView& v) {
 #ifdef HSF_SL_GAME
-  if (v.drive) return {&g_sl_hud, "PICTURE FROM BEFORE THE HUD"};
-  if (v.bring) return {&g_checks_enabled, "HUD MASK"};
+  if (v.drive) return {&g_sl_hud, "> PICTURE BEFORE THE HUD"};
+  if (v.bring) return {&g_checks_enabled, "> HUD MASK"};
 #endif
-  if (!v.d3d12 && g_seen.api == device_api::d3d11) return {&g_hud_enabled, "HUD DRAWS KEPT OUT"};
+  if (!v.d3d12 && g_seen.api == device_api::d3d11) return {&g_hud_enabled, "> HUD DRAWS KEPT OUT"};
   return {};
 }
 
@@ -8876,6 +8876,23 @@ void DrawPanel(effect_runtime* runtime) {
     ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
     ui::Caps(text, c::AMBER, 0.75f);
   }
+  // The game's HUD kept out of generation (HudSettingNow). On a route with no such setting the row stays, dim and crossed out, so the rows below never move.
+  {
+    const HudSetting hud = HudSettingNow(now);
+    ui::RowLabel("PROTECT GAME HUD", hud.setting != nullptr ? c::RED : c::DIM);
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("%s", hud.setting != nullptr ? "Keeps the game's HUD out of the generated frames, so it does not smear.\n\nTurn it on if the HUD smears or flickers.\nTurn it off if the picture looks wrong with it."
+                                                     : "HSF cannot keep the HUD out of generation in this game.");
+    if (hud.setting != nullptr) {
+      if (ui::Toggle("##hud", hud.setting)) changed = true;
+      ui::RightNote(*hud.setting ? hud.note : "> OFF", *hud.setting ? c::GREEN : c::DIM);
+    } else {
+      static const char* const NAMES[] = {"ON", "OFF"};
+      int none = -1;
+      ui::Choice("##hud", NAMES, 2, &none, 3u);
+      ui::RightNote("> NOT IN THIS GAME", c::DIM);
+    }
+  }
   // 5X and 6X on flow in a D3D12 game that has DLSS: flow keeps up with the game's motion at 3x but falls apart at 6x by eye, and the game's DLSS data is
   // one click away. Not on D3D11 or DX9, which only have flow and pass the eye test at 6x. Advice, not a block: it goes away on DLSS or 4X and below.
   if (now.d3d12 && g_dlss_seen && !g_using_dlss && !g_waiting_dlss && g_dlssg_frames >= 4)
@@ -9258,11 +9275,6 @@ void DrawPanel(effect_runtime* runtime) {
   // ---- Advanced, first of the sections; MOD STACK follows it.
   static bool advanced = false, debug = false, details = false, overlay = false, keybinds = false, colours = false;
   if (ui::Section("##advanced", "ADVANCED", "", &advanced)) {
-    if (const HudSetting hud = HudSettingNow(now); hud.setting != nullptr) {
-      ui::SettingLabel("PROTECT GAME HUD");
-      if (ui::Toggle("##hud", hud.setting)) changed = true;
-      ui::RightNote(hud.note, c::FAINT);
-    }
     if (!now.d3d12 || g_show_all_switches) {
       ui::SettingLabel("KEEP OVERLAYS OUT");
       if (ui::Toggle("##overlays", &g_keep_overlays_out)) changed = true;
