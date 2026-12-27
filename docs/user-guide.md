@@ -180,6 +180,7 @@ DLSS features are seen only on DirectX 12 and 11 games that call NVIDIA's DLSS d
 | Setting | What it does |
 |---|---|
 | KEEP OVERLAYS OUT | DirectX 9, 11 and Vulkan. DLSS-G gets the frame from before RTSS, Steam, Discord and ReShade drew their overlays (`KeepOverlaysOut`). |
+| USE HSF'S STREAMLINE | DirectX 12. For a game whose own Streamline never brings DLSS-G: some games load Streamline for Reflex only, and HSF says when to try it. On, HSF brings its own Streamline from the next launch; off goes back to the game's. Leave it off if frame generation already works: in some games two Streamlines clash, which can crash the game once before HSF goes back by itself. Crossed out where the game has no Streamline of its own (HSF's is always used there). |
 | DX9 GPU ROUTE | DirectX 9 only. Shows this launch: ON (D3D9EX) means frames reach DLSS-G on the GPU, at almost no cost. OFF means CPU copies. The switch is DX9 9EX in CRASH PROTECTION. |
 | WINDOW | GAME'S OWN / BORDERLESS. DirectX 9, 11 and 12. BORDERLESS makes a game in windowed mode borderless fullscreen while it runs; GAME'S OWN puts it back as it was (the game's own window, whatever mode the game chose) (`ForceBorderless`). A DirectX 9 game that asked for fullscreen is made borderless fullscreen by itself. Some games crash when their window changes size (The Darkness II does). For those, use a tool like Borderless Gaming. |
 | GPU RESERVE | On by default (`GpuReserve`). Only when the card is at 95% load or more AND the game's real frames stutter, HSF lowers the FPS cap a small step at a time until the stutter stops, then slowly gives the frames back. It never goes above your own cap, and never takes the game under 30 fps. The line beside it says WATCHING FOR STUTTER, or ACTING with the cap in use. |
@@ -224,7 +225,6 @@ NUMBERS picks how the big numbers look in the menu, the overlays and HSF Monitor
 | CAMERA MOTION, CAMERA FIT, CAMERA RECORD | DirectX 11. Exact motion for the still world from the game's camera matrices. CAMERA FIT can shake. CAMERA RECORD (F6) records 30 s for offline study. |
 | REBUILD CAMERA, CUT CHECK, QUICK OFF, SCORE GUARD | In-game route only. See [settings.md](settings.md). |
 | STREAMLINE switches | Bring-in route only: SL LOG, SL FACTORY PROXY, SL MANUAL HOOKING, SL EARLY LOAD, NGX INPUT. They apply after a game restart. |
-| USE HSF'S STREAMLINE | In-game route (GAME'S STREAMLINE). For a game whose own Streamline never brings DLSS-G: some games load Streamline for Reflex only. HSF says when to try it. On, HSF brings its own Streamline from the next launch; off goes back. |
 | COPY LOG TO CLIPBOARD | Copies `HSF.log`. Paste it when you report a problem. |
 | ALL DETAILS | Every number HSF knows. |
 
