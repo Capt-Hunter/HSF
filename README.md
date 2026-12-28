@@ -42,6 +42,19 @@ Full patch notes, and those of every older version, are on the [releases page](h
 - **HSF Monitor.** A window for your second screen: FPS, a frame graph, your PC's load and temperatures, HSF's controls, and session recording.
 - **Works with** [ReLimiter](https://github.com/RankFTW/ReLimiter), REFramework, RenoDX, V-Sync and G-Sync.
 
+## How it works
+
+HSF picks a route for each game by itself. The menu shows which one is running.
+
+| Game | Route | Where frame generation runs |
+|---|---|---|
+| DX12, ships Streamline 2.x | **In game**: HSF drives the game's own Streamline | inside the game |
+| DX12, no Streamline | **Bring-in**: HSF loads its own Streamline 2.14 | inside the game |
+| DX11 | **Helper**: frames go to `hsf-dlssg-helper64.exe` | a window over the game |
+| DX9, Vulkan, OpenGL | **Bridge** to DX11, then the helper | a window over the game |
+
+Full details are in [docs/architecture.md](docs/architecture.md).
+
 ## What you need
 
 - **An NVIDIA RTX card and a current driver.** RTX 50 gets up to 6x. HSF unlocks up to 6x on RTX 40, 30 and 20 by itself, though 5x and 6x can be too heavy for RTX 30 and 20.
@@ -71,24 +84,6 @@ The WAITING or PROBLEM line in the HSF tab says why. [Troubleshooting](docs/trou
 - **Players:** [User guide](docs/user-guide.md) · [Troubleshooting](docs/troubleshooting.md) · [Settings](docs/settings.md)
 - **Installers and mod managers:** [Installing HSF from a tool](docs/installers.md)
 - **Developers:** [Architecture](docs/architecture.md) · [Source map](docs/source-map.md) · [Building and testing](docs/building-and-testing.md) · [Contributing](CONTRIBUTING.md)
-
-<details>
-<summary><b>How it works</b>: the route HSF picks for each game</summary>
-
-<br>
-
-The menu shows which one is running.
-
-| Game | Route | Where frame generation runs |
-|---|---|---|
-| DX12, ships Streamline 2.x | **In game**: HSF drives the game's own Streamline | inside the game |
-| DX12, no Streamline | **Bring-in**: HSF loads its own Streamline 2.14 | inside the game |
-| DX11 | **Helper**: frames go to `hsf-dlssg-helper64.exe` | a window over the game |
-| DX9, Vulkan, OpenGL | **Bridge** to DX11, then the helper | a window over the game |
-
-Full details are in [docs/architecture.md](docs/architecture.md).
-
-</details>
 
 ## Credits
 
