@@ -104,8 +104,9 @@ struct Shape {
   ID3D12Device* device = nullptr;
   uint32_t width = 0, height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-  D3D12_COMMAND_LIST_TYPE list = D3D12_COMMAND_LIST_TYPE_DIRECT;
-  bool operator==(const Shape&) const = default;
+  D3D12_COMMAND_LIST_TYPE list = D3D12_COMMAND_LIST_TYPE_DIRECT;  // for the set-up only, not compared
+  // DLSS-G moves between a direct and a compute queue while the game runs. ANR follows by itself, and a new set-up would cost seconds of its frames.
+  bool Fits(const Shape& other) const { return device == other.device && width == other.width && height == other.height && format == other.format; }
 };
 
 struct Dll {
@@ -348,7 +349,7 @@ bool Ready(ID3D12GraphicsCommandList* list, const Parameter* params) {
   const Shape shape{device.Get(), static_cast<uint32_t>(desc.Width), desc.Height, desc.Format, list->GetType()};
   if (stage == Stage::ready) {
     std::lock_guard guard(Get().lock);
-    if (Get().shape == shape) return true;
+    if (Get().shape.Fits(shape)) return true;
   }
   if (!Preflight()) return false;
   if (!safetry::Allowed("A1_anr")) {

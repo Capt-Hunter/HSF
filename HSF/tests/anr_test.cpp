@@ -113,6 +113,11 @@ int main() {
   Check(hsf::anr::Evaluate(list.Get(), &params, true) && count(3) == blank + 1 && params.uints["DLSSG.Reset"] == 0, "after another engine's turn it starts over, and DLSS-G's own Reset is put back");
   Check(hsf::anr::Evaluate(list.Get(), &params, false) && count(3) == blank + 1, "then it goes on");
 
+  ComPtr<ID3D12CommandAllocator> compute_allocator;
+  ComPtr<ID3D12GraphicsCommandList> compute;
+  device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&compute_allocator));
+  device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, compute_allocator.Get(), nullptr, IID_PPV_ARGS(&compute));
+  Check(hsf::anr::Ready(compute.Get(), &params) && hsf::anr::Ready(list.Get(), &params), "DLSS-G on another queue: no new set-up");
   params.output = large.Get();
   Check(!hsf::anr::Ready(list.Get(), &params) && !hsf::anr::Evaluate(list.Get(), &params, false), "a new size: not ANR's until it is set up again");
   Check(Within(10000, [&] { return hsf::anr::Ready(list.Get(), &params); }) && count(0) == 2 && count(1) == 1, "set up again, and the old one let go");
