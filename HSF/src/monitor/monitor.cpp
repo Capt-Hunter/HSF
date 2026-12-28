@@ -724,11 +724,11 @@ void DrawControl(int row, float x, float y, float width) {
       WordBox(L"OFF", left + TextWidth(L"ON", SMALL) + 16.f, y, s.enabled == 0, false, Act::set, Set::enabled, 0);
       break;
     case 2:
-      Choices(left, y, {L"DLSS-G", L"XEMFG"}, 0, static_cast<int>(s.engine_pick), 0, Set::engine);
+      Choices(left, y, {L"DLSS-G", L"XEMFG", L"ANR"}, 0, static_cast<int>(s.engine_pick), s.engine_off, Set::engine);
       {
-        const float at = left + TextWidth(L"DLSS-G", SMALL) + TextWidth(L"XEMFG", SMALL) + 34.f;
+        const float at = left + TextWidth(L"DLSS-G", SMALL) + TextWidth(L"XEMFG", SMALL) + TextWidth(L"ANR", SMALL) + 51.f;
         if (s.engine_pick != s.engine_running) Text(L"RESTART THE GAME", at, base, 12.f, AMBER, false, At::left, x + width - at);
-        else if (s.engine_pick == 0) Text(L"< RECOMMENDED", at, base, 12.f, DIM, false, At::left, x + width - at);
+        else if (s.engine_pick == 0) Text(L"XEMFG RECOMMENDED", at, base, 12.f, DIM, false, At::left, x + width - at);
       }
       break;
     case 3:

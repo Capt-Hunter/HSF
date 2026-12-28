@@ -110,6 +110,8 @@ The menu's XEMFG RUNS ON (`XemfgTensor`) picks TENSOR (the default) or SHADERS a
 
 While XeMFG runs, HSF asks DLSS-G only for as many frames as the model makes (`FramesToAsk` in `xmx.h`). With Intel's own 2x model that is one, whatever the menu says, so no frame is repeated and the FPS cap counts right. The log's 5-second line also gives XeFG's GPU time for each generated frame.
 
+**ANR, the third engine** (`anr.cpp`, EXPERIMENTAL, `FgEngine=anr`). Apex Compute's `nvngx_dlssg.dll` takes the same calls as NVIDIA's, so the hook on NGX hands it DLSS-G's own ones, with DLSS-G's parameters. HSF never ships it: the player puts it in `HSF_anr`. It works on a Vulkan device of its own, and its picture is there only after the command list it was asked on has been submitted. DLSS-G copies the picture on a later list; HSF must not read it on the same one. Set-up runs on a background thread (half a second to several), with two blank frames so that its last programs are not built during play. DLSS-G makes the frames until then, after a new size or format, and when ANR fails.
+
 Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT), whose model set-up came from dashdogy's MFG-Unlocker (MIT). HSF uses its own hook patcher (`hook_patch.cpp`) in place of Detours.
 
 ### 3.4b The built-in MFG unlock (RTX 40, 30 and 20)

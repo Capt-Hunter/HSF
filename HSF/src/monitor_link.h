@@ -57,7 +57,7 @@ struct Stats {
   float low_fps = 0.f;        // 1% low of `frames`
   uint32_t multiplier_pick = 0, multiplier_off = 0;  // 2 to 6; bit 0 is 2X
   uint32_t multiplier_elsewhere = 0;                 // MFG-Unlocker sets it, not HSF
-  uint32_t engine_pick = 0, engine_running = 0;      // 0 DLSS-G, 1 XeMFG; they differ when a pick waits for a restart
+  uint32_t engine_pick = 0, engine_running = 0;      // 0 DLSS-G, 1 XeMFG, 2 ANR; they differ when a pick waits for a restart
   uint32_t motion_pick = 0, motion_off = 0;          // 0 AUTO, 1 DLSS, 2 FLOW
   uint32_t motion_luma = 0;                          // choice 1 is called LUMA
   uint32_t reflex_pick = 0, reflex_off = 0;          // 0 OFF, 1 ON, 2 ON+BOOST
@@ -71,6 +71,8 @@ struct Stats {
   // Every real frame since the game started: the newest is the last of `frames`. A recording (monitor/recorder.h) knows from it which ones are new,
   // and whether any were lost. 0 from an older HSF, which cannot be recorded.
   uint64_t frames_total = 0;
+  uint32_t engine_off = 0;    // as the `_off` fields above, for engine_pick
+  uint32_t reserved = 0;
 };
 
 // A monitor is open, whoever started it.
@@ -88,7 +90,7 @@ struct Block {
   uint32_t reserved = 0;
   Stats stats;
 };
-static_assert(sizeof(wchar_t) == 2 && offsetof(Block, stats) == 16 && offsetof(Stats, frames) == 52 && offsetof(Stats, game) == 532 && offsetof(Stats, controls) == 1028 && offsetof(Stats, frames_total) == 1112 && sizeof(Stats) == 1120,
+static_assert(sizeof(wchar_t) == 2 && offsetof(Block, stats) == 16 && offsetof(Stats, frames) == 52 && offsetof(Stats, game) == 532 && offsetof(Stats, controls) == 1028 && offsetof(Stats, frames_total) == 1112 && offsetof(Stats, engine_off) == 1120 && sizeof(Stats) == 1128,
               "the shared layout changed: only add fields at the end of Stats, then update the size here");
 
 inline void BlockName(int index, wchar_t (&name)[32]) {

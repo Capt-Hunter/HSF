@@ -101,10 +101,10 @@ ImU32 Pulsing(ImU32 colour);
 void WarningIcon(ImVec2 centre, float size, ImU32 colour);
 // A small outlined key name ("F7"), at the right edge of the panel on the current line.
 void KeyChip(const char* text);
-// A small filled sign above the box drawn last (Choice's last one), pointing down at it. It needs GroupSpace before the row.
 // The gap between two groups of rows in the menu.
 void GroupSpace();
-void SignAbove(const char* text, ImU32 colour);
+// A small filled sign above box `box` of the Choice drawn last, pointing down at it. It needs GroupSpace before the row.
+void SignAbove(const char* text, ImU32 colour, int box);
 // Dim text at the right edge of the panel on the current line.
 void RightNote(const char* text, ImU32 colour = colour::DIM);
 

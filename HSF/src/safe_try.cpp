@@ -243,6 +243,12 @@ const Step STEPS[] = {
      "OFF: HSF gives them while the frame before is on its way to the screen, the older way.\n"
      "Some frames then get motion that is one frame old.\n\n"
      "Applies after a game restart."},
+    {"A1_anr", "ANR",
+     "Games with FG ENGINE on ANR, where frame generation runs in the game itself.\n\n"
+     "ON: ANR can make the frames.\n\n"
+     "OFF: DLSS-G makes them, also with ANR picked. Turned off when a launch ends within\n"
+     "30 seconds of ANR starting.\n\n"
+     "Applies after a game restart."},
     {"R1_reflex2", "REFLEX 2",
      "Games with their own Streamline, with REFLEX 2 on.\n\n"
      "ON: the REFLEX 2 button works. It starts NVIDIA's Frame Warp on the game's own DLSS.\n\n"

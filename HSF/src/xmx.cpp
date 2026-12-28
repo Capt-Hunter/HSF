@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "anr.h"
+#include "anr_files.h"
 #include "hook_patch.h"
 #include "ngx_input.h"
 #include "xmx_model.h"
@@ -86,6 +88,25 @@ bool VideoMemory(uint64_t& used, uint64_t& budget) {
   used = info.CurrentUsage;
   budget = info.Budget;
   return true;
+}
+
+// ANR's line, every 5 s while it makes the frames. Its GPU time is not in it: ANR works on a device of its own.
+void AnrStats() {
+  const uint64_t now = GetTickCount64();
+  if (g_stats_tick == 0) g_stats_tick = now;
+  if (now - g_stats_tick < 5000 || g_log == nullptr) return;
+  g_stats_tick = now;
+  const uint64_t made = g_made.load(std::memory_order_relaxed), repeated = g_repeated.load(std::memory_order_relaxed), captured = g_captured.load(std::memory_order_relaxed),
+                 hudless = g_hudless.load(std::memory_order_relaxed);
+  char text[240];
+  snprintf(text, sizeof(text), "ANR: last 5 s: %llu generated, %llu real frames shown again, HUD-less image on %llu of %llu real frames",
+           static_cast<unsigned long long>(made - g_stats_made), static_cast<unsigned long long>(repeated - g_stats_repeated),
+           static_cast<unsigned long long>(hudless - g_stats_hudless), static_cast<unsigned long long>(captured - g_stats_captured));
+  g_stats_made = made;
+  g_stats_repeated = repeated;
+  g_stats_captured = captured;
+  g_stats_hudless = hudless;
+  g_log(text);
 }
 
 void Stats() {
@@ -391,7 +412,8 @@ State& Get() {
   return *state;
 }
 
-std::atomic<bool> g_wanted{false};
+std::atomic<int> g_engine{ENGINE_DLSSG};
+bool Wanted(int engine) { return g_engine.load(std::memory_order_acquire) == engine; }
 bool g_configured = false;
 wchar_t g_folder[MAX_PATH] = L"";
 // Where the Intel files are: HSF_streamline when libxess_fg.dll is there, else the game's folder (g_folder). In HSF_streamline they never clash
@@ -1246,12 +1268,13 @@ int RuntimeCall(EvaluateFeatureFn real, ID3D12GraphicsCommandList* list, const v
     Inside() { inside = true; }
     ~Inside() { inside = false; }
   } const in_here;
-  static bool by_xefg = false, started = false, nvidia_history = true;
+  static bool by_xefg = false, by_anr = false, started = false, nvidia_history = true, anr_history = false;
   auto& state = Get();
   const bool first = Value<unsigned int>(params, "DLSSG.MultiFrameIndex", 1) <= 1;
   if (first) {
     const bool before = by_xefg;
-    by_xefg = g_wanted.load(std::memory_order_acquire);
+    by_xefg = Wanted(ENGINE_XEMFG) && g_preflight_passed;
+    by_anr = Wanted(ENGINE_ANR) && anr::Ready(list, params);
     if (by_xefg && !before)
       for (Copies& frame : state.frames) frame.valid = false;  // from before NVIDIA's turn
   }
@@ -1259,6 +1282,7 @@ int RuntimeCall(EvaluateFeatureFn real, ID3D12GraphicsCommandList* list, const v
   if (by_xefg) {
     if (g_evaluations_logged.fetch_add(1, std::memory_order_relaxed) < 4) LogParameters(params);
     g_last_evaluate_tick.store(GetTickCount64(), std::memory_order_relaxed);
+    LoadOwnIntel();  // before the scope, which needs what it makes. Done already unless the hook went in for ANR
     {
       IntelScope scope;
       done = Generate(list, params);
@@ -1269,12 +1293,35 @@ int RuntimeCall(EvaluateFeatureFn real, ID3D12GraphicsCommandList* list, const v
     }
     Stats();
   }
-  static bool last = false;
-  if (first && (!started || by_xefg != last)) {
+  static int last = ENGINE_DLSSG;
+  const int maker = by_anr ? ENGINE_ANR : by_xefg ? ENGINE_XEMFG : ENGINE_DLSSG;
+  if (first && (!started || maker != last)) {
     started = true;
-    last = by_xefg;
-    if (g_log != nullptr) g_log(by_xefg ? "XeMFG: FG ENGINE now making the frames: XEMFG" : "XeMFG: FG ENGINE now making the frames: DLSS-G");
+    last = maker;
+    if (g_log != nullptr) g_log((std::string("FG ENGINE: now making the frames: ") + ENGINE_NAMES[maker]).c_str());
   }
+  if (by_anr) {
+    // Every call of the first real frame after another engine's turn starts over, not only the first.
+    static bool anr_restart = false;
+    if (first) {
+      anr_restart = !anr_history;
+      anr_history = true;
+      if (g_evaluations_logged.fetch_add(1, std::memory_order_relaxed) < 4) LogParameters(params);
+      g_captured.fetch_add(1, std::memory_order_relaxed);
+      if (Resource(params, "DLSSG.HUDLess") != nullptr) g_hudless.fetch_add(1, std::memory_order_relaxed);
+    }
+    nvidia_history = false;
+    g_last_evaluate_tick.store(GetTickCount64(), std::memory_order_relaxed);
+    const bool made = anr::Evaluate(list, params, anr_restart);
+    if (made) {
+      g_made.fetch_add(1, std::memory_order_relaxed);
+      g_last_generated_tick.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+    AnrStats();
+    if (made || ShowReal(list, params)) return NGX_SUCCESS;
+    return real(list, handle, params, callback);
+  }
+  if (first) anr_history = false;
   if (by_xefg) {
     nvidia_history = false;
     if (done) return NGX_SUCCESS;
@@ -1299,7 +1346,7 @@ void HookRuntime() {
   HMODULE module = GetModuleHandleW(L"_nvngx.dll");
   if (module == nullptr) module = GetModuleHandleW(L"nvngx.dll");
   if (module == nullptr) return;  // DLSS-G cannot run without it, so it is still to come
-  if (const std::string why = LoadOwnIntel(); !why.empty()) {
+  if (const std::string why = Wanted(ENGINE_XEMFG) ? LoadOwnIntel() : std::string(); !why.empty()) {
     Fail(why + ": plain DLSS-G");
     g_preflight_passed = false;
     return;
@@ -1334,17 +1381,15 @@ void HookRuntime() {
 
 bool IsGenerator(HMODULE module);
 
-bool WantedFromIni(const wchar_t* ini_path) {
-  wchar_t value[32] = L"";
-  GetPrivateProfileStringW(L"HSF", L"FgEngine", L"dlssg", value, static_cast<DWORD>(std::size(value)), ini_path);
-  return _wcsicmp(value, L"xemfg") == 0;
-}
-
 void SetRunsOn(int runs_on) { tensor::SetMode(runs_on == RUNS_ON_SHADERS ? tensor::SHADERS : tensor::TENSOR); }
 
 namespace {
-// XeMFG is asked for, at the start or by a pick in the menu: the files are checked.
-void GetReady() {
+// Another engine than DLSS-G is asked for, at the start or by a pick in the menu: its files are checked.
+void GetReady(int engine) {
+  if (engine == ENGINE_ANR) {
+    if (!anr::Preflight() && g_log != nullptr) g_log("ANR: its files are not in HSF_anr: plain DLSS-G for now");
+    return;
+  }
   static bool cores = false;
   if (!cores) {
     cores = true;
@@ -1356,38 +1401,43 @@ void GetReady() {
 
 void SetHandleFeature(HandleFeatureFunction feature) { g_handle_feature.store(feature, std::memory_order_release); }
 
-bool SetWanted(bool wanted) {
-  if (!g_configured) return false;
-  if (g_wanted == wanted) return true;
-  if (!wanted && g_hooks_installed > 0) return false;  // inside DLSS-G's own file: NVIDIA's generation is gone for this run
-  if (wanted) {
-    if (!g_preflight_passed) ClearFailure();
-    GetReady();
-  }
-  g_wanted.store(wanted, std::memory_order_release);
+bool SetEngine(int engine) {
+  if (!g_configured || engine < 0 || engine >= ENGINES) return false;
+  if (g_engine == engine) return true;
+  if (g_hooks_installed > 0) return false;  // inside DLSS-G's own file: NVIDIA's generation is gone for this run
+  if (engine == ENGINE_XEMFG && !g_preflight_passed) ClearFailure();
+  if (engine == ENGINE_ANR) anr::TryAgain();
+  if (engine != ENGINE_DLSSG) GetReady(engine);
+  g_engine.store(engine, std::memory_order_release);
   return true;
 }
 
-void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
+void Configure(int engine, const wchar_t* intel_folder, LogFunction log) {
   static std::mutex configure_lock;
   std::lock_guard guard(configure_lock);
   if (g_configured) return;
   g_configured = true;
   g_log = log;
-  g_wanted = wanted;
+  g_engine = engine >= 0 && engine < ENGINES ? engine : ENGINE_DLSSG;
   if (intel_folder != nullptr) wcsncpy_s(g_folder, intel_folder, _TRUNCATE);
   wcsncpy_s(g_intel_folder, g_folder, _TRUNCATE);
   const std::wstring streamline = std::wstring(g_folder) + L"\\HSF_streamline";
   if (GetFileAttributesW((streamline + L"\\libxess_fg.dll").c_str()) != INVALID_FILE_ATTRIBUTES) wcsncpy_s(g_intel_folder, streamline.c_str(), _TRUNCATE);
-  if (!wanted) return;
+  anr::Configure(g_folder, log);
+  if (Wanted(ENGINE_ANR)) {
+    if (g_log != nullptr) g_log("ANR: FgEngine=anr (EXPERIMENTAL): ANR FG in place of NVIDIA's generator, inside DLSS-G");
+    GetReady(ENGINE_ANR);
+  }
+  if (!Wanted(ENGINE_XEMFG)) return;
   Line("FgEngine=xemfg (EXPERIMENTAL): Intel's XeSS frame generation in place of NVIDIA's, inside DLSS-G");
-  GetReady();
+  GetReady(ENGINE_XEMFG);
 }
 
 // The name a DLL gave itself when it was built, from its export directory in memory. The NVIDIA App's DLSS-G override loads NVIDIA's
 // generator from NGX\models\dlssg\...\160_E658700.bin: same exports, but a file name XeMFG would never match. Its export name is still
 // nvngx_dlssg.dll.
 bool IsGenerator(HMODULE module) {
+  if (GetProcAddress(module, anr::OWN_EXPORT) != nullptr) return false;  // ANR's file has NVIDIA's name
   wchar_t name[MAX_PATH] = L"";
   if (GetModuleBaseNameW(GetCurrentProcess(), module, name, MAX_PATH) != 0 && _wcsicmp(name, L"nvngx_dlssg.dll") == 0) return true;
   __try {
@@ -1407,11 +1457,12 @@ bool IsGenerator(HMODULE module) {
 }
 
 void Poll() {
-  if (!g_wanted || !g_preflight_passed || g_runtime == Runtime::hooked) return;
+  if (Wanted(ENGINE_DLSSG) || g_runtime == Runtime::hooked || !(Wanted(ENGINE_ANR) ? anr::Snapshot().preflight : g_preflight_passed.load())) return;
   if (g_runtime == Runtime::waiting) {
     HookRuntime();
     return;
   }
+  if (!Wanted(ENGINE_XEMFG)) return;  // ANR only works from the hook on NGX
   // The way before the live switch: a hook in each copy of DLSS-G's file.
   static bool looking = false;
   if (!looking) {
@@ -1425,14 +1476,25 @@ void StopDiscovery() { discovery::Stop(); }
 
 Status Snapshot() {
   Status s;
-  s.wanted = g_wanted;
+  s.engine = g_engine;
+  s.wanted = s.engine != ENGINE_DLSSG;
   s.preflight = g_preflight_passed;
   s.live = g_runtime != Runtime::impossible;
-  s.hooked = !s.wanted ? 0 : g_runtime == Runtime::hooked ? (g_broken.load(std::memory_order_relaxed) ? 0 : 1) : g_hooks_installed.load();
+  s.hooked = !s.wanted ? 0 : g_runtime == Runtime::hooked ? (g_broken.load(std::memory_order_relaxed) || !s.preflight ? 0 : 1) : g_hooks_installed.load();
   const uint64_t tick = g_last_generated_tick.load(std::memory_order_relaxed);
   s.generating = s.wanted && tick != 0 && GetTickCount64() - tick < 2000;
   s.max_frames = g_max_frames.load(std::memory_order_relaxed);
   s.published = g_published.load();
+  if (s.engine == ENGINE_ANR) {
+    const anr::Status anr = anr::Snapshot();
+    s.preflight = anr.preflight;
+    s.published = anr.ready;
+    s.starting = anr.starting;
+    s.max_frames = anr.max_frames;
+    s.hooked = g_runtime == Runtime::hooked && !anr.failed ? 1 : 0;
+    strncpy_s(s.failure, g_runtime == Runtime::impossible ? "NGX could not be hooked in this game" : anr.failure.c_str(), _TRUNCATE);
+    return s;
+  }
   std::string failure, model;
   {
     std::lock_guard guard(g_failure_lock);

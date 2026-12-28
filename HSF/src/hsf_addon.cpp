@@ -27,6 +27,7 @@
 #include "monitor_link.h"
 #include "score.h"
 #include "motion_convention.h"
+#include "anr_files.h"
 #include "ui.h"
 #include "dxgi_guard.h"
 #include "safe_try.h"
@@ -8266,7 +8267,8 @@ void DrawSafeTry() {
   const auto applies = [&](const char* path) {
     if (std::strcmp(path, "H3_decoder") == 0) return true;
 #ifdef HSF_SL_GAME
-    if (std::strcmp(path, "H4_unaligned") == 0) return hsf::xmx::Snapshot().wanted;
+    if (std::strcmp(path, "H4_unaligned") == 0) return hsf::xmx::Snapshot().engine == hsf::xmx::ENGINE_XEMFG;
+    if (std::strcmp(path, "A1_anr") == 0) return hsf::xmx::Snapshot().engine == hsf::xmx::ENGINE_ANR;
     if (std::strcmp(path, "U1_older_cards") == 0) return hsf::unlock::Snapshot().older;
     if (std::strcmp(path, "H2_load_notify") == 0) return g_sl_game && g_native9 == nullptr;
     if (std::strcmp(path, "F1_first_launch") == 0) return g_first_launch;
@@ -8474,25 +8476,35 @@ void OpenDiscordForum() {
   }).detach();
 }
 
-// ---- FG ENGINE (HSF.ini FgEngine, xmx.h): DLSS-G or the EXPERIMENTAL XeMFG. A pick applies at once where the hook is on NGX (xmx.h
+// ---- FG ENGINE (HSF.ini FgEngine, xmx.h): DLSS-G, or the EXPERIMENTAL XeMFG or ANR. A pick applies at once where the hook is on NGX (xmx.h
 // Status::live), else when the game starts again; `running` is the engine in use now.
 struct FgEngineState {
   bool read = false;
-  bool running = false;  // XeMFG is the engine now
-  int pick = 0;          // the row: 0 DLSS-G, 1 XeMFG
+  int running = 0;  // the engine now, an xmx.h Engine: 0 DLSS-G, 1 XeMFG, 2 ANR
+  int pick = 0;     // the row, the same
 };
 FgEngineState& FgEngine() {
   static FgEngineState state;
   if (!state.read && g_ini_path[0] != L'\0') {
-    wchar_t value[32] = L"";
-    GetPrivateProfileStringW(L"HSF", L"FgEngine", L"dlssg", value, static_cast<DWORD>(std::size(value)), g_ini_path);
     state.read = true;
-    state.running = _wcsicmp(value, L"xemfg") == 0;
-    state.pick = state.running ? 1 : 0;
+    state.running = state.pick = hsf::xmx::EngineFromIni(g_ini_path);
   }
   return state;
 }
 
+// The player's ANR files are in this game's HSF_anr folder. Looked at every 2 s while the menu asks, so files put there meanwhile count.
+bool AnrHere() {
+  static bool here = false;
+  static ULONGLONG looked = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (g_ini_path[0] == L'\0' || (looked != 0 && now - looked < 2000)) return here;
+  looked = now;
+  const std::wstring ini = g_ini_path;
+  here = !hsf::anr::Find(ini.substr(0, ini.find_last_of(L'\\'))).empty();
+  return here;
+}
+constexpr const char* ANR_HOW = "Needs Apex Compute's own files, which do not come with HSF:\nget their ANR FG zip (github.com/apex-compute/ANR), make a folder HSF_anr next to HSF.ini\n"
+                                "and unpack the zip into it. Do not run its installer.";
 
 // XeMFG's state where DLSS-G runs: the helper's (D3D11, DX9, 32-bit, Vulkan) once it has written it, else this process's (D3D12 routes).
 // RTX 30 and 20: MFG-Unlocker runs its own frame generation and sets the multiplier itself, so HSF's choice does nothing there.
@@ -8532,17 +8544,30 @@ std::string MenuShort(const char* text, size_t limit, bool file_name = false) {
   return s;
 }
 
-// XeMFG was asked for but runs no hook: plain DLSS-G this run.
+// XeMFG or ANR was asked for but does not run: plain DLSS-G this run.
 bool XmxFellBack(const FgEngineState& engine, const hsf::xmx::Status& xmx) { return engine.running && xmx.failure[0] != '\0' && xmx.hooked == 0; }
 
-// Who makes the generated frames this run, for the overlay: XeMFG once its hook is in, else DLSS-G.
-const char* FgEngineName(const FgEngineState& engine, const hsf::xmx::Status& xmx) { return engine.running && xmx.hooked > 0 ? "XEMFG" : "DLSS-G"; }
+// Who makes the generated frames this run, for the overlay: XeMFG once its hook is in, ANR once it is set up, else DLSS-G.
+const char* FgEngineName(const FgEngineState& engine, const hsf::xmx::Status& xmx) {
+  const bool there = xmx.hooked > 0 && (engine.running != hsf::xmx::ENGINE_ANR || xmx.published);
+  return hsf::xmx::ENGINE_NAMES[there ? engine.running : hsf::xmx::ENGINE_DLSSG];
+}
 
 // FG ENGINE's hover text: XeMFG's whole state, in sentences.
 std::string FgEngineReport(const FgEngineState& engine, const hsf::xmx::Status& xmx) {
-  std::string text = "Who makes the generated frames.\nDLSS-G: NVIDIA's own. The default.\nXEMFG: Intel's XeSS frame generation, run inside DLSS-G. Recommended.\n";
-  text += xmx.live ? "A change applies at once. The first switch to XEMFG can stop the picture for a moment." : "In this game a change applies when the game starts again.";
+  std::string text = "Who makes the generated frames.\nDLSS-G: NVIDIA's own. The default.\nXEMFG: Intel's XeSS frame generation, run inside DLSS-G. Recommended.\nANR: Apex Compute's, run inside DLSS-G. New, you bring its files.\n";
+  text += xmx.live ? "A change applies at once. The first switch to XEMFG can stop the picture for a moment.\nANR takes a few seconds to start; DLSS-G makes the frames until then." : "In this game a change applies when the game starts again.";
+  if (engine.running == hsf::xmx::ENGINE_ANR) {
+    text += "\n\nANR THIS RUN";
+    if (!xmx.preflight) return text + "\nIts files are not there.\n" + ANR_HOW;
+    if (xmx.failure[0] != '\0') return text + "\nNot running, plain DLSS-G: " + xmx.failure + ".";
+    if (xmx.starting) return text + "\nStarting. DLSS-G makes the frames until it is ready.";
+    if (!xmx.published) return text + "\nStarts with the first generated frame.";
+    text += "\n2x to " + std::to_string(xmx.max_frames + 1) + "x.";
+    return text + (xmx.generating ? "\nGenerating frames." : "\nReady, no frames generated now.");
+  }
   if (!engine.running) {
+    if (engine.pick == hsf::xmx::ENGINE_ANR) text += "\n\nANR starts at the next launch.";
     if (engine.pick == 1) text += "\n\nXeMFG starts at the next launch. The Intel files and 3x to 6x are checked then.";
     return text;
   }
@@ -8583,9 +8608,13 @@ std::string RunsOnReport(const hsf::xmx::Status& xmx) {
   return text;
 }
 
-// The one line under FG ENGINE, only when XeMFG runs and something is wrong; empty otherwise.
+// The one line under FG ENGINE, only when XeMFG or ANR is picked and something is wrong; empty otherwise.
 std::string FgEngineProblem(const FgEngineState& engine, const hsf::xmx::Status& xmx) {
-  if (!engine.running || engine.pick != 1) return {};
+  if (!engine.running || engine.pick != engine.running) return {};
+  if (engine.running == hsf::xmx::ENGINE_ANR) {
+    if (!xmx.preflight) return "ANR FILES NOT FOUND: HOVER FOR HOW";
+    return xmx.failure[0] != '\0' ? "PLAIN DLSS-G: " + MenuShort(xmx.failure, 60) : std::string();
+  }
   if (!xmx.preflight) return "INTEL FILES: " + MenuShort(xmx.failure[0] != '\0' ? xmx.failure : "not checked yet", 60);
   if (xmx.failure[0] != '\0') return (xmx.hooked == 0 ? "PLAIN DLSS-G: " : "STOPPED: ") + MenuShort(xmx.failure, 60);
   if (xmx.more_after_restart) return "2X ONLY: RESTART THE GAME FOR 3X TO 6X";
@@ -8605,7 +8634,7 @@ static_assert(std::size(COLOUR_PRESETS) == hsf::monitor::COLOUR_COUNT && COLOUR_
               COLOUR_PRESETS[0].accent_rgb == hsf::ui::DEFAULT_ACCENT_RGB);
 
 // XeMFG running on Intel's own 2x model: 3X and up would only show the real frame again.
-bool XemfgAt2x(const hsf::xmx::Status& xmx) { return FgEngine().running && hsf::xmx::FramesToAsk(5, xmx) == 1; }
+bool XemfgAt2x(const hsf::xmx::Status& xmx) { return FgEngine().running == hsf::xmx::ENGINE_XEMFG && hsf::xmx::FramesToAsk(5, xmx) == 1; }
 // The multiplier's boxes that cannot be picked here (bit 0 is 2X): above what DLSS-G says this machine can do, once it has said.
 uint32_t MultipliersOff(uint32_t max_frames, const hsf::xmx::Status& xmx) {
   uint32_t off = 0;
@@ -8613,22 +8642,24 @@ uint32_t MultipliersOff(uint32_t max_frames, const hsf::xmx::Status& xmx) {
     if (i + 1 > max_frames) off |= 1u << i;
   return XemfgAt2x(xmx) ? off | 0x1Eu : off;
 }
+// The engine boxes that cannot be picked: ANR without its files. The one in use always can.
+uint32_t EnginesOff() { return AnrHere() || FgEngine().pick == hsf::xmx::ENGINE_ANR ? 0u : 1u << hsf::xmx::ENGINE_ANR; }
 // A pick of the FG ENGINE row, or of HSF Monitor. Written at once, and applied at once where that is possible: in the helper, and in this process.
 void PickFgEngine(int pick) {
   FgEngine().pick = pick;
-  WritePrivateProfileStringW(L"HSF", L"FgEngine", pick == 1 ? L"xemfg" : L"dlssg", g_ini_path);
+  WritePrivateProfileStringW(L"HSF", L"FgEngine", hsf::xmx::ENGINE_KEYS[pick], g_ini_path);
   // Back to the engine in use: nothing to change. A helper that is not running yet starts with the pick.
-  bool now = XmxNow().live || FgEngine().running == (pick == 1);
+  bool now = XmxNow().live || FgEngine().running == pick;
   if (now) {
-    hsf::dlssg::SetFgEngine(pick == 1);
+    hsf::dlssg::SetFgEngine(pick);
 #ifdef HSF_SL_GAME
     // Only where DLSS-G runs in this process: on the helper's routes the game's own NGX is left alone.
     // A first launch in D3D12 counts from its first frame: its route is picked a moment later (PickD3d12Route).
-    if (g_sl_drive || g_sl_bring || (g_first_launch && D3d12Run())) now = hsf::xmx::SetWanted(pick == 1);
+    if (g_sl_drive || g_sl_bring || (g_first_launch && D3d12Run())) now = hsf::xmx::SetEngine(pick);
 #endif
   }
-  if (now) FgEngine().running = pick == 1;
-  Log((std::string(pick == 1 ? "FG ENGINE set to XEMFG (FgEngine=xemfg)" : "FG ENGINE set to DLSS-G (FgEngine=dlssg)") + (now ? ", at once" : ", from the next launch")).c_str());
+  if (now) FgEngine().running = pick;
+  Log((std::string("FG ENGINE set to ") + hsf::xmx::ENGINE_NAMES[pick] + (now ? ", at once" : ", from the next launch")).c_str());
 }
 
 // A pick of the XEMFG RUNS ON row (xmx.h SetRunsOn). Applies at once, in this process or in the helper.
@@ -8787,25 +8818,30 @@ void DrawPanel(effect_runtime* runtime) {
   ui::RowLabel("FG ENGINE", c::GREEN);
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", FgEngineReport(engine, xmx).c_str());
   {
-    static const char* const ENGINES[] = {"DLSS-G", "XEMFG"};
+        static const std::string anr_tip = std::string("Apex Compute's neural frame generation, run inside DLSS-G. New.\n") + ANR_HOW;
     static const char* const TIPS[] = {"NVIDIA's own frame generation. The default.",
                                        "Recommended. Intel's XeSS frame generation, run inside DLSS-G.\n"
                                        "Needs libxess_fg.dll 1.3.1.78 and libxell.dll in HSF_streamline,\n"
                                        "which come with HSF.\n"
-                                       "The first switch to it can stop the picture for a moment."};
+                                       "The first switch to it can stop the picture for a moment.",
+                                       anr_tip.c_str()};
     int pick = engine.pick;
-    if (ui::Choice("##fgengine", ENGINES, 2, &pick, 0, TIPS) && pick != engine.pick) PickFgEngine(pick);
-    if (recommend) ui::SignAbove("RECOMMENDED", c::GREEN);
+    if (ui::Choice("##fgengine", hsf::xmx::ENGINE_NAMES, hsf::xmx::ENGINES, &pick, EnginesOff(), TIPS) && pick != engine.pick) PickFgEngine(pick);
+    if (recommend) ui::SignAbove("RECOMMENDED", c::GREEN, hsf::xmx::ENGINE_XEMFG);
     char note[64];
     ImU32 note_colour = c::DIM;
-    if (engine.pick != (engine.running ? 1 : 0)) {
+    if (engine.pick != engine.running) {
       std::snprintf(note, sizeof(note), "> RESTART THE GAME TO SWITCH");
       note_colour = c::AMBER;
     } else if (!engine.running) {
       std::snprintf(note, sizeof(note), "> NVIDIA");
     } else if (XmxFellBack(engine, xmx)) {
-      std::snprintf(note, sizeof(note), "> DLSS-G (XEMFG FAILED)");
+      std::snprintf(note, sizeof(note), "> DLSS-G (%s FAILED)", hsf::xmx::ENGINE_NAMES[engine.running]);
       note_colour = c::AMBER;
+    } else if (engine.running == hsf::xmx::ENGINE_ANR) {
+      if (xmx.published) std::snprintf(note, sizeof(note), "> ANR // %uX", xmx.max_frames + 1);
+      else std::snprintf(note, sizeof(note), xmx.starting ? "> ANR IS STARTING" : "> ANR");
+      note_colour = xmx.published && xmx.generating ? c::GREEN : c::DIM;
     } else {
       std::snprintf(note, sizeof(note), "> XEMFG // %uX", xmx.published ? xmx.max_frames + 1 : 2u);
       note_colour = xmx.generating ? c::GREEN : c::DIM;
@@ -8821,7 +8857,7 @@ void DrawPanel(effect_runtime* runtime) {
   // ---- What XeMFG's network runs on (xmx_tensor.h). With DLSS-G the row stays, dim, so the rows below never move; a pick is kept for XeMFG.
   {
     using Status = hsf::xmx::Status;
-    const bool xemfg_runs = engine.running && !XmxFellBack(engine, xmx);
+    const bool xemfg_runs = engine.running == hsf::xmx::ENGINE_XEMFG && !XmxFellBack(engine, xmx);
     ui::RowLabel("XEMFG RUNS ON", xemfg_runs ? c::GREEN : c::DIM);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", xemfg_runs ? RunsOnReport(xmx).c_str() : "Used when FG ENGINE is XEMFG. A pick here is kept until then.");
     static const char* const PARTS[] = {"TENSOR", "SHADERS"};
@@ -10007,8 +10043,8 @@ void DrawOverlay(bool advanced) {
     line(x, w, y1, "MODE", c::DIM, value, v.generating ? c::TEXT : c::AMBER, extra);
     // Which engine really runs, amber when XeMFG fell back. Always one line, so the overlay keeps its size when the engine changes.
     if (!fg_engine.running) line(x, w, y1, "ENGINE", c::DIM, "DLSS-G", c::TEXT);
-    else if (XmxFellBack(fg_engine, xmx)) line(x, w, y1, "ENGINE", c::DIM, "DLSS-G (XEMFG FAILED)", c::AMBER);
-    else line(x, w, y1, "ENGINE", c::DIM, "XEMFG", xmx.preflight ? c::TEXT : c::AMBER, "EXP");
+    else if (XmxFellBack(fg_engine, xmx)) line(x, w, y1, "ENGINE", c::DIM, fg_engine.running == hsf::xmx::ENGINE_ANR ? "DLSS-G (ANR FAILED)" : "DLSS-G (XEMFG FAILED)", c::AMBER);
+    else line(x, w, y1, "ENGINE", c::DIM, FgEngineName(fg_engine, xmx), xmx.preflight ? c::TEXT : c::AMBER, "EXP");
     const char* route = v.route;
     if (std::strncmp(route, "IN GAME // ", 11) == 0) route += 11;
     line(x, w, y1, "ROUTE", c::DIM, route, c::TEXT);
@@ -10184,7 +10220,8 @@ void TakeMonitorSetting(hsf::monitor::Set what, int value) {
     if (ModSetsMultiplier(OlderCardModNow()) || (MultipliersOff(v.max_frames, XmxNow()) >> (value - 2) & 1u) != 0) return;
     g_dlssg_frames = static_cast<uint32_t>(value) - 1;
     name = "MULTIPLIER";
-  } else if (what == Set::engine && is(0, 1)) {
+  } else if (what == Set::engine && is(0, hsf::xmx::ENGINES - 1)) {
+    if (off(EnginesOff())) return;
     if (value != FgEngine().pick) PickFgEngine(value);
     return;
 #ifdef HSF_SL_GAME
@@ -10272,8 +10309,9 @@ void OnMonitorFrame(effect_runtime* runtime) {
   m.multiplier_pick = g_dlssg_frames + 1;
   m.multiplier_off = MultipliersOff(v.max_frames, XmxNow());
   m.multiplier_elsewhere = ModSetsMultiplier(OlderCardModNow()) ? 1 : 0;
-  m.engine_pick = FgEngine().pick == 1 ? 1 : 0;
-  m.engine_running = FgEngine().running ? 1 : 0;
+  m.engine_pick = static_cast<uint32_t>(FgEngine().pick);
+  m.engine_running = static_cast<uint32_t>(FgEngine().running);
+  m.engine_off = EnginesOff();
   MonitorMotion(v.d3d12, &m);
   m.reflex_pick = v.drive ? (g_reflex_boost ? 2 : 1) : !g_reflex_sleep ? 0 : g_reflex_boost ? 2 : 1;
   m.reflex_off = v.drive ? 1 : 0;
@@ -10692,7 +10730,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         std::wstring folder = g_ini_path;
         folder.resize(folder.find_last_of(L'\\'));
         hsf::xmx::SetHandleFeature(&hsf::ngx::FeatureOf);
-        hsf::xmx::Configure(hsf::xmx::WantedFromIni(g_ini_path), folder.c_str(), &Log);
+        hsf::xmx::Configure(hsf::xmx::EngineFromIni(g_ini_path), folder.c_str(), &Log);
       }
 #endif
       {
@@ -10707,7 +10745,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
       }
 #ifdef HSF_SL_GAME
       // Before anything loads DLSS-G, and Streamline if it can be: an RTX 40 gets 3x to 6x, RTX 30 and 20 get DLSS-G (mfg_unlock.h).
-      if (g_ini_path[0] != L'\0') hsf::unlock::Start(g_ini_path, hsf::xmx::WantedFromIni(g_ini_path), &Log);
+      if (g_ini_path[0] != L'\0') hsf::unlock::Start(g_ini_path, hsf::xmx::EngineFromIni(g_ini_path) != hsf::xmx::ENGINE_DLSSG, &Log);
 #endif
       // Vulkan games: same-frame hand-off needs shared semaphores on the game's device, added at its vkCreateDevice (vk_hook.h).
       if (GetPrivateProfileIntW(L"HSF", L"VkDeviceHook", 1, g_ini_path) != 0)

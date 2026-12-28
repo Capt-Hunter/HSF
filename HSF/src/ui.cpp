@@ -470,6 +470,10 @@ bool SettingLabel(const char* text) {
   return hovered;
 }
 
+namespace {
+ImVec2 g_boxes[8][2];  // the last Choice's boxes: the corners, for SignAbove
+}
+
 bool Choice(const char* id, const char* const* names, int count, int* value, uint32_t disabled, const char* const* tips) {
   bool changed = false;
   ImDrawList* const draw = ImGui::GetWindowDrawList();
@@ -485,11 +489,12 @@ bool Choice(const char* id, const char* const* names, int count, int* value, uin
       *value = i;
       changed = true;
     }
-    const bool hovered = !off && ImGui::IsItemHovered();
-    if (hovered && tips != nullptr && tips[i] != nullptr) ImGui::SetTooltip("%s", tips[i]);
+    const bool over = ImGui::IsItemHovered(), hovered = !off && over;
+    if (over && tips != nullptr && tips[i] != nullptr) ImGui::SetTooltip("%s", tips[i]);
     const bool chosen = *value == i && !off;  // a crossed-out box never looks picked, even if it holds the saved value
     ImGui::PopID();
     const ImVec2 end(at.x + w, at.y + h);
+    if (i < 8) g_boxes[i][0] = at, g_boxes[i][1] = end;
     if (chosen) draw->AddRectFilled(at, end, IM_COL32(200, 255, 220, 24));
     draw->AddRect(at, end, chosen ? colour::TEXT : hovered ? colour::DIM : colour::FAINT, 0.f, 0, 1.f);
     const ImU32 text = off ? colour::FAINT : chosen ? colour::WHITE : hovered ? colour::TEXT : colour::DIM;
@@ -576,10 +581,10 @@ void KeyChip(const char* text) {
 
 void GroupSpace() { ImGui::Dummy(ImVec2(1.f, Font() * 0.7f)); }
 
-void SignAbove(const char* text, ImU32 colour) {
+void SignAbove(const char* text, ImU32 colour, int which) {
   ImDrawList* const draw = ImGui::GetWindowDrawList();
-  const ImVec2 box = ImGui::GetItemRectMin();
-  const float middle = (box.x + ImGui::GetItemRectMax().x) * 0.5f;
+  const ImVec2 box = g_boxes[which][0];
+  const float middle = (box.x + g_boxes[which][1].x) * 0.5f;
   const float size = Font() * 0.66f, pad = Font() * 0.3f, tip = Font() * 0.22f;
   // From the box's left edge to the right, so it never covers the box before this one.
   const ImVec2 end(box.x + CapsWidth(text, size) + pad * 2.f, box.y - tip - 1.f), at(box.x, end.y - size - pad * 0.7f);

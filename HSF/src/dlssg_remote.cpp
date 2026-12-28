@@ -665,8 +665,8 @@ void SetXemfgRunsOn(int runs_on) {
   if (g_r) g_r->b->tensor_runs_on = runs_on;
 }
 
-void SetFgEngine(bool xemfg) {
-  g_fg_engine = xemfg ? 2 : 1;
+void SetFgEngine(int engine) {
+  g_fg_engine = engine + 1;
   if (g_r) g_r->b->fg_engine = g_fg_engine;
 }
 
@@ -748,6 +748,8 @@ Stats TakeStats() {
       stats.xmx.published = (xmx & 16) != 0;
       stats.xmx.live = (xmx & 64) != 0;
       stats.xmx.more_after_restart = (xmx & 128) != 0;
+      stats.xmx.starting = (xmx & 256) != 0;
+      stats.xmx.engine = xmx >> 9 & 3;
       stats.xmx.max_frames = static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(b->xmx_max_frames)));
       memcpy(stats.xmx.failure, b->xmx_failure, sizeof(stats.xmx.failure));
       memcpy(stats.xmx.model, b->xmx_model, sizeof(stats.xmx.model));

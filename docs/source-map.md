@@ -88,6 +88,8 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `reflex2/mouse.h`, `reflex2/mouse.cpp`, `reflex2/mouse_link.h`, `reflex2/mouse_reader.h`, `reflex2/mouse_reader.cpp` | Raw mouse motion, read by a second copy of the helper. |
 | `debug_view.h`, `debug_view.cpp` | The D3D12 DEPTH and MOTION views: exactly what DLSS-G was tagged with, drawn over the picture. |
 | `xmx.h`, `xmx.cpp` | XeMFG (EXPERIMENTAL, `FgEngine=xemfg`): the preflight of Intel's files, the hook on NVIDIA's NGX that gives each real frame to DLSS-G or XeMFG (the live switch), the older hook inside `nvngx_dlssg.dll` as the fallback, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
+| `anr.h`, `anr.cpp` | ANR FG (EXPERIMENTAL, `FgEngine=anr`): loads the player's own ANR files, sets them up in the background and hands them DLSS-G's calls from the hook in `xmx.cpp`. |
+| `anr_files.h` | Where ANR's files are looked for (`HSF_anr`), and how its DLL is told from NVIDIA's, which has the same name. |
 | `xmx_discovery.h`, `xmx_discovery.cpp` | Background generator discovery for the XeMFG add-on and helper. |
 | `xmx_model.h`, `xmx_model.cpp` | XeMFG's 3x to 6x: makes the 54 programs from Intel's own in memory (or finds them in the player's own MFGAdaUnlock add-on or MFG-Unlocker) and sets up the multi-frame model in `libxess_fg.dll`. Ported from MFGAdaUnlock-RenoDx and MFG-Unlocker (MIT). |
 | `xmx_tensor.h`, `xmx_tensor.cpp`, `xmx_tensor.rc`, `xmx_tensor_resource.h` | XeMFG on the tensor cores: XeFG's network programs replaced by CUDA kernels inside XeFG's own command list, with its shaders as the fallback. Ported from MFG-Unlocker (MIT). |
@@ -173,6 +175,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | `tensor_choice_test.cpp` | XeMFG's advice on tensor cores or shaders: strong, weak and equal tensor cores, hitches, no times, a new size or multiplier |
 | `lzma_test.cpp`, `lzma_fixture.h` | the LZMA decoder on streams made by Python's `lzma` module |
 | `xmx_live_test.cpp`, `fake_ngx.cpp` | the live switch's hook on NGX, on a stand-in `_nvngx.dll` |
+| `anr_test.cpp`, `fake_anr.cpp` | ANR as an engine, on a stand-in for its DLL: finding the files, set-up, a new size, refused frames, a crash inside it |
 | `xmx_discovery_test.cpp` | Verifies startup and late DLL discovery, idle frame-loop behavior and how many frames XeMFG is asked for. |
 | `xmx_programs_test.cpp` | makes XeMFG's 54 programs from the `libxess_fg.dll` given on the command line, or finds them in a mod file (none of these is in the repo; `test.ps1` leaves it out) |
 | `mfg_unlock_test.cpp` | the built-in MFG unlock on every DLSS-G file on the PC, mapped without running it; the driver compiles the rewritten program for an RTX 40 |

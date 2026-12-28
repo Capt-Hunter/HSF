@@ -291,7 +291,7 @@ class HelperHost final : public core::Host {
   void AfterPresent(UINT64 id) override {
     g_presented = true;
     hsf::xmx::SetRunsOn(g_b->tensor_runs_on);
-    if (const int32_t engine = g_b->fg_engine; engine != 0) hsf::xmx::SetWanted(engine == 2);
+    if (const int32_t engine = g_b->fg_engine; engine != 0) hsf::xmx::SetEngine(engine - 1);
     // XeMFG's status for the add-on's menu, once a second (link version 15).
     static ULONGLONG xmx_written = 0;
     if (const ULONGLONG now = GetTickCount64(); now - xmx_written >= 1000) {
@@ -305,7 +305,7 @@ class HelperHost final : public core::Host {
       g_b->tensor_us[1] = static_cast<int32_t>(s.tensor_ms * 1000.f);
       g_b->xmx_max_frames = static_cast<int32_t>(s.max_frames);
       g_b->xmx_flags = (s.wanted ? 1 : 0) | (s.preflight ? 2 : 0) | (s.hooked > 0 ? 4 : 0) | (s.generating ? 8 : 0) | (s.published ? 16 : 0) | 32 | (s.live && !hsf::unlock::NeedsXemfg() ? 64 : 0) |
-                       (hsf::unlock::ShutForXemfg() ? 128 : 0);
+                       (hsf::unlock::ShutForXemfg() ? 128 : 0) | (s.starting ? 256 : 0) | s.engine << 9;
     }
     NoteLatency(InterlockedExchange64(&g_b->slot_start[id % RING], 0));
   }
@@ -395,10 +395,10 @@ int wmain(int argc, wchar_t** argv) {
   {
     // FgEngine (EXPERIMENTAL XeMFG, xmx.h) from the game's HSF.ini, beside this exe's folder; the Intel files are looked for there too.
     const std::wstring game_folder = g_folder.substr(0, g_folder.find_last_of(L'\\'));
-    hsf::xmx::Configure(hsf::xmx::WantedFromIni((game_folder + L"\\HSF.ini").c_str()), game_folder.c_str(),
+    hsf::xmx::Configure(hsf::xmx::EngineFromIni((game_folder + L"\\HSF.ini").c_str()), game_folder.c_str(),
                          [](const char* text) { Log("%s", text); });
     // Before Streamline loads DLSS-G: an RTX 40 gets 3x to 6x, RTX 30 and 20 get DLSS-G (mfg_unlock.h).
-    hsf::unlock::Start((game_folder + L"\\HSF.ini").c_str(), hsf::xmx::WantedFromIni((game_folder + L"\\HSF.ini").c_str()), [](const char* text) { Log("%s", text); });
+    hsf::unlock::Start((game_folder + L"\\HSF.ini").c_str(), hsf::xmx::EngineFromIni((game_folder + L"\\HSF.ini").c_str()) != hsf::xmx::ENGINE_DLSSG, [](const char* text) { Log("%s", text); });
   }
   const bool system_dxgi = LoadSystemGraphicsDlls();
   if (argc < 2) {

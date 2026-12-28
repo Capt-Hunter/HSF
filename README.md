@@ -173,6 +173,7 @@ Pull requests and bug reports are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md
 - kibblerz and [DLSS5 ReShade AIO](https://github.com/kibblerz/DLSS5-Reshade-AIO) (Apache-2.0): the NVIDIA Optical Flow motion source is ported from it.
 - BarbatosAWLS and [AeonSR](https://github.com/BarbatosAWLS/AeonSR) (MIT): the Vulkan route presents from a window of its own, as AeonSR does.
 - Pumbo (Filoppi) and [Luma](https://github.com/Filoppi/Luma-Framework): HSF reads the motion and depth Luma mods hand to DLSS. No Luma code is used.
+- [Bish-Mikh](https://github.com/Bish-Mikh/HSF): worked out how to run Apex Compute's ANR FG, which HSF's ANR engine builds on.
 - ImDreamt and MFGAdaUnlock-RenoDx (MIT): XeMFG's hook, generator and 3x to 6x model set-up are ported from it, and so are the RTX 40 unlock and the card answers of the RTX 30 and 20 unlock.
 - nefh and [MFGAmpereUnlock-RenoDx](https://github.com/nefh/MFGAmpereUnlock-RenoDx) (MIT): the rewriting of DLSS-G's GPU programs for RTX 30 and 20 is nefh's code.
 - dashdogy and MFG-Unlocker (MIT): the 3x to 6x model set-up XeMFG uses started there, and so did the motion fix of the MFG unlock and several findings about RTX 30 and 20.

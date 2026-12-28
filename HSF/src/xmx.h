@@ -20,10 +20,24 @@ namespace hsf::xmx {
 
 using LogFunction = void (*)(const char* text);
 
-// Once per process; later calls change nothing (SetWanted changes the engine). wanted: HSF.ini FgEngine=xemfg. intel_folder: the game's folder
+// Who makes the generated frames: HSF.ini FgEngine=dlssg, xemfg or anr. One hook on NGX serves them all, and ANR (anr.h) is reached from it too.
+enum Engine : int { ENGINE_DLSSG = 0, ENGINE_XEMFG = 1, ENGINE_ANR = 2 };
+constexpr const wchar_t* ENGINE_KEYS[] = {L"dlssg", L"xemfg", L"anr"};
+constexpr const char* ENGINE_NAMES[] = {"DLSS-G", "XEMFG", "ANR"};
+constexpr int ENGINES = 3;
+// Any case; anything unknown or empty is DLSS-G.
+inline int EngineFromIni(const wchar_t* ini_path) {
+  wchar_t value[32] = L"";
+  GetPrivateProfileStringW(L"HSF", L"FgEngine", L"dlssg", value, 32, ini_path);
+  for (int i = 0; i < ENGINES; ++i)
+    if (_wcsicmp(value, ENGINE_KEYS[i]) == 0) return i;
+  return ENGINE_DLSSG;
+}
+
+// Once per process; later calls change nothing (SetEngine changes the engine). engine: HSF.ini FgEngine, an Engine. intel_folder: the game's folder
 // (next to HSF.ini). libxess_fg.dll and libxell.dll are looked for in its HSF_streamline first, then in it.
 // HSF.ini XemfgTensor (xmx_tensor.h) is read here.
-void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log);
+void Configure(int engine, const wchar_t* intel_folder, LogFunction log);
 // HSF.ini XemfgTensor, the menu's XEMFG RUNS ON: 0 shaders, 1 the tensor cores (default, and for any other value: 2 was AUTO up to 0.12). HSF never
 // switches by itself. The picture is the same on both. Any thread, applies at the next real frame.
 constexpr int RUNS_ON_SHADERS = 0, RUNS_ON_TENSOR = 1;
@@ -31,22 +45,23 @@ inline int RunsOnFromIni(const wchar_t* ini_path) {
   return GetPrivateProfileIntW(L"HSF", L"XemfgTensor", RUNS_ON_TENSOR, ini_path) == RUNS_ON_SHADERS ? RUNS_ON_SHADERS : RUNS_ON_TENSOR;
 }
 void SetRunsOn(int runs_on);
-// The menu's FG ENGINE while the game runs: true for XeMFG. Applies at the next real frame. False when it cannot be changed in this process
+// The menu's FG ENGINE while the game runs, an Engine. Applies at the next real frame. False when it cannot be changed in this process
 // (Status::live false and XeMFG already in). The first switch to XeMFG loads Intel's files and sets it up, which takes a moment.
-bool SetWanted(bool wanted);
+bool SetEngine(int engine);
+inline bool SetWanted(bool xemfg) { return SetEngine(xemfg ? ENGINE_XEMFG : ENGINE_DLSSG); }
 // For a feature made before XeMFG's hooks: which NGX feature the handle is, -1 not known (ngx_input.h FeatureOf). Null where nothing else watches NGX.
 using HandleFeatureFunction = int (*)(const void* handle);
 void SetHandleFeature(HandleFeatureFunction feature);
-// From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Accepts generator copies found in the background. Does nothing unless Configure asked for XeMFG and the preflight passed.
+// From a frame loop of the process that runs DLSS-G (the add-on's present, the helper's presenter). Accepts generator copies found in the background. Does nothing with DLSS-G as the engine, or before the preflight passed.
 void Poll();
 // Unsubscribe before the add-on unloads.
 void StopDiscovery();
 
-// HSF.ini FgEngine's value: true for xemfg (any case), false for anything else (dlssg, empty, unknown).
-bool WantedFromIni(const wchar_t* ini_path);
-
+// With ANR as the engine the fields are ANR's: preflight its files, published once it is set up, and tensor stays as it is.
 struct Status {
-  bool wanted = false;      // FgEngine=xemfg
+  int engine = ENGINE_DLSSG;  // the one asked for
+  bool wanted = false;      // it is not DLSS-G
+  bool starting = false;    // ANR only: being set up in the background, DLSS-G makes the frames until it is
   bool preflight = false;   // the Intel files are there and of the supported build
   int hooked = 0;           // above 0: XeMFG is wanted and in place. 0 while DLSS-G makes the frames, also because XeMFG failed (`failure`)
   bool live = true;         // the engine can be switched while the game runs (the hook is on NGX, or not in yet)

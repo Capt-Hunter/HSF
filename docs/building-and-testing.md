@@ -86,6 +86,7 @@ The single tests:
 | `build\<arch>\monitor_link_test.exe` | what the add-on tells HSF Monitor: whole copies, several games, a game that closes, the settings that come back |
 | `build\x64\mfg_unlock_test.exe` | the built-in MFG unlock on every DLSS-G file on the PC, mapped without running it |
 | `build\x64\xmx_live_test.exe [folder]` | the live switch's hook on a stand-in `_nvngx.dll`: DLSS calls left alone, frame generation found, a call inside a call. Needs Intel's two DLLs in the folder, else it skips itself |
+| `build\x64\anr_test.exe` | ANR as an engine, on a stand-in for its DLL. ANR's own files are not needed |
 | `build\x64\xmx_discovery_test.exe` | XeMFG finding its DLLs at start and later, and how many frames it asks DLSS-G for |
 | `build\<arch>\lzma_test.exe` | the LZMA decoder |
 | `build\x64\xmx_programs_test.exe <libxess_fg.dll>` | by hand, not in the suite: makes XeMFG's 54 programs from the Intel DLL given |

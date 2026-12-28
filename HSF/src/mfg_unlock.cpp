@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "../third_party/mfgampereunlock/ptx_retarget.hpp"
+#include "anr_files.h"
 #include "hook_patch.h"
 #include "safe_try.h"
 
@@ -416,7 +417,8 @@ bool IsDlssg(HMODULE module) {
   if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY) || dir.VirtualAddress > image.size - sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
   const DWORD name = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(image.base + dir.VirtualAddress)->Name;
   static const char WANTED[] = "nvngx_dlssg.dll";
-  return name != 0 && name <= image.size - sizeof(WANTED) && _strnicmp(reinterpret_cast<const char*>(image.base + name), WANTED, sizeof(WANTED)) == 0;
+  return name != 0 && name <= image.size - sizeof(WANTED) && _strnicmp(reinterpret_cast<const char*>(image.base + name), WANTED, sizeof(WANTED)) == 0 &&
+         GetProcAddress(module, anr::OWN_EXPORT) == nullptr;  // ANR's file has NVIDIA's name
 }
 
 // MFG-Unlocker (known by its status export, under any file name) or the RenoDX MFG unlock add-on.
@@ -549,6 +551,7 @@ bool IsRuntimePath(const wchar_t* path) {
   std::wstring lower(path);
   for (wchar_t& c : lower) c = static_cast<wchar_t>(std::towlower(c));
   if (lower.find(L"\\nvidia\\ngx\\models\\") != std::wstring::npos) return true;
+  if (lower.find(L"\\hsf_anr\\") != std::wstring::npos) return false;  // ANR picks its programs by the real card
   const std::wstring name = lower.substr(lower.find_last_of(L"\\/") + 1);  // npos + 1 is 0
   return name == L"_nvngx.dll" || name == L"nvngx.dll" || name.starts_with(L"nvngx_dlssg") || (name.starts_with(L"sl.") && name.ends_with(L".dll"));
 }

@@ -45,7 +45,7 @@ else()
   set(HSF_STREAMLINE "${CMAKE_SOURCE_DIR}/../Streamline SDK")
   # NVIDIA Optical Flow SDK 5.0 interface headers (NVIDIA's permissive licence, in each file). The engine itself is the driver's nvofapi64.dll.
   set(HSF_NVOF "${CMAKE_SOURCE_DIR}/third_party/nvof")
-  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
+  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/anr.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
                  src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp src/reflex2/flow_camera.cpp)
   target_compile_definitions(hsf_addon PRIVATE HSF_SL_GAME)
   # Reflex 2's warp (src/reflex2) uses NVIDIA's NGX headers, which come with the Streamline SDK.
@@ -55,7 +55,7 @@ else()
   # DLSS-G for D3D11 and DX9 games: this 64-bit helper runs next to Streamline's DLLs in <game>\HSF_streamline; the add-on starts it
   # (dlssg_remote.cpp, dlssg_link.h). A Windows-subsystem exe, so no console window ever takes the foreground (DLSS-G stops without focus).
   add_executable(hsf_dlssg_helper WIN32 src/dlssg_helper.cpp src/dlssg_core.cpp src/hsf_log.cpp src/hdr_out.cpp src/compose.cpp src/frame_checks.cpp src/nvof_flow.cpp
-                 src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp src/reflex2/mouse_reader.cpp src/helper_info.rc)
+                 src/xmx.cpp src/anr.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp src/hook_patch.cpp src/safe_try.cpp src/reflex2/mouse_reader.cpp src/helper_info.rc)
   set_target_properties(hsf_dlssg_helper PROPERTIES OUTPUT_NAME "hsf-dlssg-helper64")
   target_include_directories(hsf_dlssg_helper SYSTEM PRIVATE "${HSF_STREAMLINE}/include" "${HSF_NVOF}")
   target_link_libraries(hsf_dlssg_helper PRIVATE d3d12 dxgi d3dcompiler "${HSF_STREAMLINE}/lib/x64/sl.interposer.lib" delayimp version hid hsf_minhook)
@@ -93,10 +93,16 @@ else()
   # The live switch's hook on NGX, on a stand-in _nvngx.dll in a folder of its own (nothing else may find it by name). Needs Intel's two DLLs, else it is skipped.
   add_library(fake_ngx SHARED tests/fake_ngx.cpp)
   set_target_properties(fake_ngx PROPERTIES OUTPUT_NAME _nvngx RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fake_ngx")
-  add_executable(xmx_live_test tests/xmx_live_test.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/ngx_input.cpp src/depth_fit.cpp src/sl_game.cpp src/hsf_log.cpp src/hook_patch.cpp src/safe_try.cpp)
+  add_executable(xmx_live_test tests/xmx_live_test.cpp src/xmx.cpp src/anr.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/ngx_input.cpp src/depth_fit.cpp src/sl_game.cpp src/hsf_log.cpp src/hook_patch.cpp src/safe_try.cpp)
   target_include_directories(xmx_live_test SYSTEM PRIVATE "${HSF_STREAMLINE}/include")
   target_link_libraries(xmx_live_test PRIVATE d3d12 dxgi d3dcompiler hsf_minhook)
   add_dependencies(xmx_live_test fake_ngx)
+  # ANR as an engine, on a stand-in for its DLL.
+  add_library(fake_anr SHARED tests/fake_anr.cpp)
+  set_target_properties(fake_anr PROPERTIES OUTPUT_NAME nvngx_dlssg RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fake_anr")
+  add_executable(anr_test tests/anr_test.cpp src/anr.cpp src/safe_try.cpp)
+  target_link_libraries(anr_test PRIVATE d3d12)
+  add_dependencies(anr_test fake_anr)
   # Offline test of the frame checks, no game needed.
   # A small program with no Streamline of its own: HSF must bring Streamline to it. Needs a folder with Streamline's DLLs and a GPU.
   add_executable(sl_bring_test tests/sl_bring_test.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/hsf_log.cpp src/debug_view.cpp src/depth_fit.cpp src/compose.cpp src/frame_checks.cpp src/nvof_flow.cpp src/hook_patch.cpp src/safe_try.cpp)
