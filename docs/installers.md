@@ -75,9 +75,33 @@ HSF's REFLEX 2 needs NVIDIA's `nvngx_latewarp.dll`. HSF never ships it: the play
 - **Off by default**: leave `Reflex2=0` in `HSF.ini`. The player turns on REFLEX 2 BETA in the HSF menu.
 - **What players see**: warp moves the whole picture to the newest input, so the picture slides and its edges can smear. In some games parts of the HUD move too.
 
+### ANR (Apex Compute's frame generation, EXPERIMENTAL)
+
+ANR is the third choice in the FG ENGINE row, next to DLSS-G and XeMFG. HSF never ships its files: the player brings them, or an installer that chooses to offer ANR fetches them itself.
+
+- **Where to get it**: Apex Compute's [releases page](https://github.com/apex-compute/ANR/releases), the zip named `anr-fg-<version>-full.zip`. HSF 0.14 is tested with `anr-fg-V.B20-full.zip`. Download it from there for each player. The zip has no licence text for ANR itself, so do not repack or rehost it without asking Apex Compute.
+- **Where it goes**: a folder `HSF_anr` **next to `HSF.ini`**, for 32-bit games too. Unpack the whole zip into it as it is. HSF searches the folder for ANR's `nvngx_dlssg.dll` and uses it from there.
+- **Never in `HSF_streamline`**: ANR's main file has the same name as NVIDIA's, `nvngx_dlssg.dll`. One would overwrite the other, and HSF needs both.
+- **Do not run ANR's `install.cmd`**, and do not copy its `dxgi.dll` next to the game's exe. They install OptiScaler into the game, which HSF does not need.
+- **Keep ANR's folders together**: `nvngx_dlssg.dll` needs the folders beside it (`programs`, `kernels` and the others). HSF passes over a copy that has no `programs` folder next to it.
+- **Which games**: every route HSF has, though ANR has not been played in an OpenGL game yet. In DirectX 11, DirectX 9, Vulkan and OpenGL games it can feel less direct than the other engines.
+- **Which cards**: HSF with ANR has been played on an RTX 50 card only. When ANR does not start, DLSS-G makes the frames and `HSF.log` has a line that says why. ANR also writes its own `nr_fg-*.log` files next to its DLL.
+- **Off by default**: leave `FgEngine=dlssg`. The player picks ANR in the menu. The ANR box is crossed out until the files are there, and HSF sees new files within seconds, without a restart.
+
+The result looks like this:
+
+```
+<game>\
+  hsf.addon64
+  HSF.ini
+  HSF_streamline\      NVIDIA's nvngx_dlssg.dll stays here
+  HSF_anr\             anr-fg-<version>-full.zip, unpacked
+    game\OptiScaler\custom\Apex Neural Rendering FG\dlssg\nvngx_dlssg.dll
+```
+
 ## 5. Updates
 
-- Leave a folder `HSF_anr` alone: it holds the player's own copy of Apex Compute's ANR FG. HSF never ships it, and an installer must not put it in HSF's own package.
+- Leave the folder `HSF_anr` alone when you update HSF: no HSF release holds it, and it may be the player's own copy. To update ANR itself, close the game, delete `HSF_anr` and unpack the new zip into a new one, so files of two versions never mix.
 - Replace every file from the zip at once. The add-on and `hsf-dlssg-helper64.exe` talk over a shared block with a version number, and a helper from another release refuses to run.
 - Replace `HSF.ini` with the clean one from the zip. HSF sets itself up again on the first launch, and a few DirectX 12 games may ask for one restart.
 - Install only while the game is closed: a running game locks the add-on file.
@@ -93,6 +117,7 @@ Delete these and nothing else:
 - the `HSF_streamline` folder, with its logs and any `mods` folder in it
 - `reshade-shaders\Shaders\HSF.fx`
 - `nvngx_latewarp.dll`, only where HSF copied it for Reflex 2 (`HSF.log` names the folder) and only if the game did not ship its own
+- the `HSF_anr` folder, if your tool put it there; otherwise ask the player, because it is their own copy of ANR
 - HSF's logs next to `HSF.ini`: `HSF.log`, `HSF.previous.log`
 
 HSF changes nothing else in the game folder. HSF Monitor keeps a few files of its own outside the game folder, shared by every game: see 8. It may have changed LaunchPad's settings in ReShade's preset (AUTO), and the LAUNCHPAD row's UNDO puts them back.
