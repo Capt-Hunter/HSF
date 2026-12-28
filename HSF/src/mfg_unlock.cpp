@@ -38,11 +38,22 @@ struct Image {
   const IMAGE_NT_HEADERS64* nt = nullptr;
 };
 
+bool ReadableMemory(const void* address, size_t bytes) {
+  if (address == nullptr || bytes == 0) return false;
+  MEMORY_BASIC_INFORMATION mbi{};
+  if (VirtualQuery(address, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(address);
+  const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+  return end >= begin && end - begin >= bytes;
+}
+
 bool ReadImage(HMODULE module, Image* out) {
   auto* const base = reinterpret_cast<uint8_t*>(module);
+  if (module == nullptr || !ReadableMemory(base, sizeof(IMAGE_DOS_HEADER))) return false;
   const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-  if (module == nullptr || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) || dos->e_lfanew > 0x10000000) return false;
   const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+  if (!ReadableMemory(nt, sizeof(IMAGE_NT_HEADERS64))) return false;
   if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
   *out = {base, nt->OptionalHeader.SizeOfImage, nt};
   return true;
@@ -307,18 +318,19 @@ int RetargetPrograms(HMODULE module, uint32_t sm, std::string* why) {
 // An exported function of a module that may not have started yet (GetProcAddress could start it).
 uint8_t* Export(HMODULE module, const char* name) {
   Image image;
-  if (!ReadImage(module, &image)) return nullptr;
+  if (!ReadImage(module, &image) || image.size < sizeof(IMAGE_EXPORT_DIRECTORY)) return nullptr;
   const IMAGE_DATA_DIRECTORY& dir = image.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
   if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY) || dir.VirtualAddress > image.size - sizeof(IMAGE_EXPORT_DIRECTORY)) return nullptr;
   const auto* const table = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(image.base + dir.VirtualAddress);
   const uint64_t limit = image.size;
-  if (table->AddressOfNames + 4ull * table->NumberOfNames > limit || table->AddressOfNameOrdinals + 2ull * table->NumberOfNames > limit ||
-      table->AddressOfFunctions + 4ull * table->NumberOfFunctions > limit)
+  if (static_cast<uint64_t>(table->AddressOfNames) + 4ull * table->NumberOfNames > limit ||
+      static_cast<uint64_t>(table->AddressOfNameOrdinals) + 2ull * table->NumberOfNames > limit ||
+      static_cast<uint64_t>(table->AddressOfFunctions) + 4ull * table->NumberOfFunctions > limit)
     return nullptr;
   const size_t length = std::strlen(name) + 1;
   for (DWORD i = 0; i < table->NumberOfNames; ++i) {
     const uint32_t text = Read<uint32_t>(image.base + table->AddressOfNames + 4ull * i);
-    if (text + length > limit || std::memcmp(image.base + text, name, length) != 0) continue;
+    if (static_cast<uint64_t>(text) + length > limit || std::memcmp(image.base + text, name, length) != 0) continue;
     const uint16_t ordinal = Read<uint16_t>(image.base + table->AddressOfNameOrdinals + 2ull * i);
     if (ordinal >= table->NumberOfFunctions) return nullptr;
     const uint32_t rva = Read<uint32_t>(image.base + table->AddressOfFunctions + 4ull * ordinal);
@@ -335,13 +347,17 @@ std::vector<uint8_t*> FindMinimums(HMODULE module) {
   Image image;
   if (!ReadImage(module, &image)) return found;
   uint8_t* const asked = Export(module, "NVSDK_NGX_GetGPUArchitecture");
-  if (asked == nullptr || asked[0] != 0xB8 || asked[5] != 0xC3 || Read<uint32_t>(asked + 1) != ARCH_ADA) return found;
+  if (asked == nullptr || static_cast<size_t>(asked - image.base) > image.size || image.size - static_cast<size_t>(asked - image.base) < 6 ||
+      asked[0] != 0xB8 || asked[5] != 0xC3 || Read<uint32_t>(asked + 1) != ARCH_ADA)
+    return found;
   found.push_back(asked + 1);
   for (const char* const name : {"NVSDK_NGX_D3D11_GetFeatureRequirements", "NVSDK_NGX_D3D12_GetFeatureRequirements", "NVSDK_NGX_VULKAN_GetFeatureRequirements"}) {
     uint8_t* const code = Export(module, name);
     DWORD64 base = 0;
     const auto* const function = code != nullptr ? RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(code), &base, nullptr) : nullptr;
-    if (function == nullptr || base != reinterpret_cast<DWORD64>(module)) continue;
+    if (function == nullptr || base != reinterpret_cast<DWORD64>(module) || code < image.base || function->EndAddress > image.size ||
+        image.base + function->EndAddress <= code)
+      continue;
     const size_t size = std::min<size_t>(image.base + function->EndAddress - code, 0x600);
     std::vector<uint8_t*> here;
     for (size_t i = 8; i + 8 <= size; ++i) {
@@ -371,7 +387,7 @@ bool NameIs(const Image& image, const uint8_t* slot, ptrdiff_t at, const char* e
   if (offset < 0 || static_cast<size_t>(offset) + 8 > image.size) return false;
   const uint64_t start = reinterpret_cast<uint64_t>(image.base), value = Read<uint64_t>(image.base + offset);
   const size_t length = std::strlen(expected) + 1;
-  if (value < start || value - start + length > image.size) return false;
+  if (value < start || length > image.size || value - start > image.size - length) return false;
   return std::memcmp(reinterpret_cast<const void*>(value), expected, length) == 0;
 }
 
@@ -397,7 +413,7 @@ void* g_cookie = nullptr;
 void Keep(std::string line) {
   AcquireSRWLockExclusive(&g_lock);
   // A file is often loaded twice, the first time only to be looked at: each line once.
-  if (g_lines.size() < 64 && std::find(g_said.begin(), g_said.end(), line) == g_said.end()) {
+  if (g_lines.size() < 64 && g_said.size() < 256 && std::find(g_said.begin(), g_said.end(), line) == g_said.end()) {
     g_said.push_back(line);
     g_lines.push_back("MFG unlock: " + std::move(line));
   }
@@ -407,12 +423,12 @@ void Keep(std::string line) {
 // The name the DLL was built with, from its export table: the NVIDIA App's copy has another file name.
 bool IsDlssg(HMODULE module) {
   Image image;
-  if (!ReadImage(module, &image)) return false;
+  if (!ReadImage(module, &image) || image.size < sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
   const IMAGE_DATA_DIRECTORY& dir = image.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
   if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY) || dir.VirtualAddress > image.size - sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
   const DWORD name = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(image.base + dir.VirtualAddress)->Name;
   static const char WANTED[] = "nvngx_dlssg.dll";
-  return name != 0 && name <= image.size - sizeof(WANTED) && _strnicmp(reinterpret_cast<const char*>(image.base + name), WANTED, sizeof(WANTED)) == 0;
+  return name != 0 && image.size >= sizeof(WANTED) && name <= image.size - sizeof(WANTED) && _strnicmp(reinterpret_cast<const char*>(image.base + name), WANTED, sizeof(WANTED)) == 0;
 }
 
 // MFG-Unlocker (known by its status export, under any file name) or the RenoDX MFG unlock add-on.
@@ -442,6 +458,25 @@ std::string FileVersion(HMODULE module) {
   return "unknown version";
 }
 
+struct MotionPatch {
+  void* memory = nullptr;
+  const uint8_t* original = nullptr;
+  std::vector<uint8_t*> slots;
+};
+bool FixMotionInternal(HMODULE module, bool rewrite, std::string* why, MotionPatch* patch);
+
+void UndoMotionPatch(MotionPatch& patch) {
+  if (patch.memory == nullptr) return;
+  for (uint8_t* const slot : patch.slots) {
+    DWORD old = 0;
+    if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old)) continue;
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), const_cast<uint8_t*>(patch.original));
+    VirtualProtect(slot, 8, old, &old);
+  }
+  VirtualFree(patch.memory, 0, MEM_RELEASE);
+  patch = {};
+}
+
 // RTX 30 and 20. Without all of the first part the card would be handed RTX 40 machine code, so a file HSF cannot convert asks for a card nobody has:
 // NGX and Streamline then turn frame generation down, as they would without HSF.
 void UnlockOlder(HMODULE module, const std::string& file) {
@@ -450,9 +485,11 @@ void UnlockOlder(HMODULE module, const std::string& file) {
   const ULONGLONG start = GetTickCount64();
   std::string motion, gates, why;
   const bool known = FindNetworkPicks(module).size() == 2 && !FindMinimums(module).empty();
-  const bool fixed = known && FixMotion(module, true, &motion);  // first: it looks for NVIDIA's own version of the program
+  MotionPatch patch;
+  const bool fixed = known && FixMotionInternal(module, true, &motion, &patch);  // first: it looks for NVIDIA's own version of the program
   const int programs = known ? RetargetPrograms(module, g_sm, &why) : -1;
   if (programs < 0 || !PickPtxNetworks(module)) {
+    UndoMotionPatch(patch);
     if (why.empty()) why = known ? "its code could not be changed" : "it is a version HSF does not know";
     SetMinimum(module, ARCH_NONE);
     // The driver brings an old DLSS-G of its own, which NGX looks at and leaves for a newer one: no reason to worry the player.
@@ -579,13 +616,25 @@ int __cdecl AnswerArch(void* gpu, ArchInfo* info) {
   return result;
 }
 
+std::atomic<bool> g_arch_pending{false};
+std::atomic<HMODULE> g_nvapi_module{nullptr};
+
 bool HookArch() {
-  const HMODULE nvapi = LoadLibraryW(L"nvapi64.dll");
+  if (g_real_arch != nullptr) return true;
+  const HMODULE nvapi = GetModuleHandleW(L"nvapi64.dll");
+  if (nvapi == nullptr) {
+    // Do not call LoadLibraryW (may run under DllMain loader lock and risks search-order hijacking).
+    g_arch_pending.store(true, std::memory_order_release);
+    Keep("nvapi64.dll is not loaded yet; deferring card-check hook until it loads");
+    return true;
+  }
   using Query = void*(__cdecl*)(uint32_t);
-  const auto query = nvapi != nullptr ? reinterpret_cast<Query>(GetProcAddress(nvapi, "nvapi_QueryInterface")) : nullptr;
+  const auto query = reinterpret_cast<Query>(GetProcAddress(nvapi, "nvapi_QueryInterface"));
   void* const target = query != nullptr ? query(0xD8265D24u) : nullptr;  // NvAPI_GPU_GetArchInfo
-  return target != nullptr &&
-         g_hooks.Add("NvAPI_GPU_GetArchInfo", target, reinterpret_cast<void*>(&AnswerArch), reinterpret_cast<void**>(&g_real_arch), [](const char* text) { Keep(text); });
+  if (target == nullptr) return false;
+  const bool ok = g_hooks.Add("NvAPI_GPU_GetArchInfo", target, reinterpret_cast<void*>(&AnswerArch), reinterpret_cast<void**>(&g_real_arch), [](const char* text) { Keep(text); });
+  if (ok) g_arch_pending.store(false, std::memory_order_release);
+  return ok;
 }
 
 // NGX's answer to "what does frame generation need?", asked by Streamline as it starts. When NGX fails the question (the game's project id is not one the
@@ -602,7 +651,9 @@ struct NgxQuestion {
 constexpr uint32_t NGX_FRAME_GENERATION = 11;
 constexpr uint32_t NGX_CARD_UNSUPPORTED = 4;
 using GetRequirements = uint32_t(__cdecl*)(void* adapter, const NgxQuestion* question, NgxRequirement* out);
-GetRequirements g_real_requirements = nullptr;
+GetRequirements g_real_requirements[2] = {};
+uint8_t* g_req_targets[2] = {};
+int g_req_count = 0;
 
 bool DlssgFileNextTo(const void* address) {
   if (g_converted > 0) return true;
@@ -619,9 +670,9 @@ bool DlssgFileNextTo(const void* address) {
   return false;
 }
 
-uint32_t __cdecl AnswerRequirements(void* adapter, const NgxQuestion* question, NgxRequirement* out) {
+uint32_t __cdecl AnswerRequirementsImpl(int slot, void* adapter, const NgxQuestion* question, NgxRequirement* out) {
   const void* const caller = _ReturnAddress();
-  const uint32_t result = g_real_requirements(adapter, question, out);
+  const uint32_t result = g_real_requirements[slot](adapter, question, out);
   if (question == nullptr || out == nullptr || question->feature != NGX_FRAME_GENERATION || !Admit()) return result;
   char line[160];
   if (result == 1) {
@@ -643,6 +694,8 @@ uint32_t __cdecl AnswerRequirements(void* adapter, const NgxQuestion* question, 
   strcpy_s(out->lowest_windows, "10.0.0");
   return 1;
 }
+uint32_t __cdecl AnswerRequirements0(void* adapter, const NgxQuestion* question, NgxRequirement* out) { return AnswerRequirementsImpl(0, adapter, question, out); }
+uint32_t __cdecl AnswerRequirements1(void* adapter, const NgxQuestion* question, NgxRequirement* out) { return AnswerRequirementsImpl(1, adapter, question, out); }
 
 void HookNgx(HMODULE module) {
   wchar_t path[MAX_PATH] = L"";
@@ -651,8 +704,23 @@ void HookNgx(HMODULE module) {
   const wchar_t* const slash = wcsrchr(path, L'\\');
   const wchar_t* const name = slash != nullptr ? slash + 1 : path;
   if (_wcsicmp(name, L"_nvngx.dll") != 0 && _wcsicmp(name, L"nvngx.dll") != 0) return;
-  if (uint8_t* const target = Export(module, "NVSDK_NGX_D3D12_GetFeatureRequirements"))
-    g_hooks.Add("NGX GetFeatureRequirements", target, reinterpret_cast<void*>(&AnswerRequirements), reinterpret_cast<void**>(&g_real_requirements), [](const char* text) { Keep(text); });
+  uint8_t* const target = Export(module, "NVSDK_NGX_D3D12_GetFeatureRequirements");
+  if (target == nullptr) return;
+  int slot = -1;
+  AcquireSRWLockExclusive(&g_lock);
+  for (int i = 0; i < g_req_count; ++i)
+    if (g_req_targets[i] == target) {
+      ReleaseSRWLockExclusive(&g_lock);
+      return;
+    }
+  if (g_req_count < 2) {
+    slot = g_req_count++;
+    g_req_targets[slot] = target;
+  }
+  ReleaseSRWLockExclusive(&g_lock);
+  if (slot < 0) return;
+  void* const hook_fn = slot == 0 ? reinterpret_cast<void*>(&AnswerRequirements0) : reinterpret_cast<void*>(&AnswerRequirements1);
+  g_hooks.Add("NGX GetFeatureRequirements", target, hook_fn, reinterpret_cast<void**>(&g_real_requirements[slot]), [](const char* text) { Keep(text); });
 }
 
 // ntdll's load notification, after the DLL is mapped and before any of its code runs.
@@ -668,9 +736,21 @@ using Notify = VOID(CALLBACK*)(ULONG, const LoadedDll*, void*);
 VOID CALLBACK OnDll(ULONG reason, const LoadedDll* dll, void*) {
   const auto module = static_cast<HMODULE>(dll->base);
   if (reason == 1) {
+    if (g_arch_pending.load(std::memory_order_acquire)) {
+      wchar_t path[MAX_PATH] = L"";
+      const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+      const wchar_t* const slash = length != 0 && length < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
+      const wchar_t* const name = slash != nullptr ? slash + 1 : path;
+      if (length != 0 && length < MAX_PATH && _wcsicmp(name, L"nvapi64.dll") == 0) {
+        g_nvapi_module.store(module, std::memory_order_release);
+      } else if (module != g_nvapi_module.load(std::memory_order_acquire) && GetModuleHandleW(L"nvapi64.dll") != nullptr) {
+        HookArch();
+      }
+    }
     if (IsDlssg(module)) Unlock(module);
     else if (g_admit) HookNgx(module);
   } else if (reason == 2) {
+    if (module == g_nvapi_module.load(std::memory_order_acquire)) g_nvapi_module.store(nullptr, std::memory_order_release);
     // Unloaded: another copy may land at the same address and needs its own unlock.
     AcquireSRWLockExclusive(&g_lock);
     std::erase(g_done, module);
@@ -692,6 +772,72 @@ Card ReadCard() {
     if (std::find(found.begin(), found.end(), card) == found.end()) found.push_back(card);
   }
   return found.empty() ? Card::unknown : found.size() > 1 ? Card::mixed : found[0];
+}
+
+bool FixMotionInternal(HMODULE module, bool rewrite, std::string* why, MotionPatch* patch) {
+  Image image;
+  if (!ReadImage(module, &image) || image.size < FATBIN_HEADER) { *why = "it could not be read"; return false; }
+  const uint64_t start = reinterpret_cast<uint64_t>(image.base);
+  // The file lists the program in several tables and which one is used is not known, so every pointer to it is changed.
+  std::vector<uint8_t*> slots;
+  const uint8_t* fat = nullptr;
+  size_t fat_size = 0;
+  const Program* program = nullptr;
+  Sections(image, false, [&](uint8_t* data, size_t size, uint32_t) {
+    for (size_t at = 0; at + 8 <= size; at += 8) {
+      const uint64_t value = Read<uint64_t>(data + at);
+      if (value < start || value - start > image.size - FATBIN_HEADER) continue;
+      const auto* const candidate = reinterpret_cast<const uint8_t*>(value);
+      if (Read<uint32_t>(candidate) != FATBIN_MAGIC) continue;
+      const uint64_t whole = Read<uint64_t>(candidate + 8);
+      if (whole > image.size - FATBIN_HEADER - (value - start)) continue;
+      const size_t total = static_cast<size_t>(whole) + FATBIN_HEADER;
+      for (const Program& known : PROGRAMS) {
+        if (!NameIs(image, data + at, known.entry_name_at, known.entry_name) || !NameIs(image, data + at, known.descriptor_name_at, known.descriptor_name)) continue;
+        // Other programs share the names in older files: the length of the text settles it.
+        const size_t entry = FindRtx40Ptx(candidate, total);
+        if (entry == 0 || Read<uint64_t>(candidate + entry + 56) != known.ptx_bytes) continue;
+        if (fat == nullptr) {
+          fat = candidate;
+          fat_size = total;
+          program = &known;
+        }
+        if (candidate == fat) slots.push_back(data + at);
+      }
+    }
+  });
+  if (program == nullptr) { *why = "its motion program was not found"; return false; }
+  if (slots.size() > 32) { *why = "its motion program is listed more often than expected"; return false; }
+  std::vector<uint8_t> made;
+  if (!Rebuild(fat, fat_size, *program, rewrite, g_sm, &made, why)) return false;
+  // DLSS-G hands the driver this pointer with the old fatbin's length, and the driver reads that much: the new one is never shorter.
+  if (made.size() < fat_size) made.resize(fat_size, 0);
+  void* const memory = VirtualAlloc(nullptr, made.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);  // kept for the process unless rolled back
+  if (memory == nullptr) { *why = "no memory for the new program"; return false; }
+  std::memcpy(memory, made.data(), made.size());
+  size_t written = 0;
+  std::vector<uint8_t*> patched_slots;
+  for (uint8_t* const slot : slots) {
+    DWORD old = 0;
+    if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old)) continue;
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), memory);
+    VirtualProtect(slot, 8, old, &old);
+    patched_slots.push_back(slot);
+    ++written;
+  }
+  if (written == 0) {
+    VirtualFree(memory, 0, MEM_RELEASE);
+    *why = "its tables could not be changed";
+    return false;
+  }
+  if (patch != nullptr) {
+    patch->memory = memory;
+    patch->original = fat;
+    patch->slots = std::move(patched_slots);
+  }
+  *why = std::string(rewrite ? "motion program rewritten so each made frame has its own time" : "motion program left at halfway (a test)") + ", in " +
+         std::to_string(written) + " of " + std::to_string(slots.size()) + " tables";
+  return true;
 }
 
 }  // namespace
@@ -773,64 +919,7 @@ bool OpenGates(HMODULE module, std::string* why) {
   return true;
 }
 
-bool FixMotion(HMODULE module, bool rewrite, std::string* why) {
-  Image image;
-  if (!ReadImage(module, &image)) { *why = "it could not be read"; return false; }
-  const uint64_t start = reinterpret_cast<uint64_t>(image.base);
-  // The file lists the program in several tables and which one is used is not known, so every pointer to it is changed.
-  std::vector<uint8_t*> slots;
-  const uint8_t* fat = nullptr;
-  size_t fat_size = 0;
-  const Program* program = nullptr;
-  Sections(image, false, [&](uint8_t* data, size_t size, uint32_t) {
-    for (size_t at = 0; at + 8 <= size; at += 8) {
-      const uint64_t value = Read<uint64_t>(data + at);
-      if (value < start || value - start > image.size - FATBIN_HEADER) continue;
-      const auto* const candidate = reinterpret_cast<const uint8_t*>(value);
-      if (Read<uint32_t>(candidate) != FATBIN_MAGIC) continue;
-      const uint64_t whole = Read<uint64_t>(candidate + 8);
-      if (whole > image.size - FATBIN_HEADER - (value - start)) continue;
-      const size_t total = static_cast<size_t>(whole) + FATBIN_HEADER;
-      for (const Program& known : PROGRAMS) {
-        if (!NameIs(image, data + at, known.entry_name_at, known.entry_name) || !NameIs(image, data + at, known.descriptor_name_at, known.descriptor_name)) continue;
-        // Other programs share the names in older files: the length of the text settles it.
-        const size_t entry = FindRtx40Ptx(candidate, total);
-        if (entry == 0 || Read<uint64_t>(candidate + entry + 56) != known.ptx_bytes) continue;
-        if (fat == nullptr) {
-          fat = candidate;
-          fat_size = total;
-          program = &known;
-        }
-        if (candidate == fat) slots.push_back(data + at);
-      }
-    }
-  });
-  if (program == nullptr) { *why = "its motion program was not found"; return false; }
-  if (slots.size() > 32) { *why = "its motion program is listed more often than expected"; return false; }
-  std::vector<uint8_t> made;
-  if (!Rebuild(fat, fat_size, *program, rewrite, g_sm, &made, why)) return false;
-  // DLSS-G hands the driver this pointer with the old fatbin's length, and the driver reads that much: the new one is never shorter.
-  if (made.size() < fat_size) made.resize(fat_size, 0);
-  void* const memory = VirtualAlloc(nullptr, made.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);  // kept for the process
-  if (memory == nullptr) { *why = "no memory for the new program"; return false; }
-  std::memcpy(memory, made.data(), made.size());
-  size_t written = 0;
-  for (uint8_t* const slot : slots) {
-    DWORD old = 0;
-    if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old)) continue;
-    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), memory);
-    VirtualProtect(slot, 8, old, &old);
-    ++written;
-  }
-  if (written == 0) {
-    VirtualFree(memory, 0, MEM_RELEASE);
-    *why = "its tables could not be changed";
-    return false;
-  }
-  *why = std::string(rewrite ? "motion program rewritten so each made frame has its own time" : "motion program left at halfway (a test)") + ", in " +
-         std::to_string(written) + " of " + std::to_string(slots.size()) + " tables";
-  return true;
-}
+bool FixMotion(HMODULE module, bool rewrite, std::string* why) { return FixMotionInternal(module, rewrite, why, nullptr); }
 
 void Start(const wchar_t* ini_path, bool xemfg, LogFunction log) {
   if (g_started.exchange(true)) return;
@@ -911,7 +1000,9 @@ void Start(const wchar_t* ini_path, bool xemfg, LogFunction log) {
 }
 
 void Poll() {
-  if (!g_started.load(std::memory_order_relaxed) || g_log == nullptr || !TryAcquireSRWLockExclusive(&g_lock)) return;
+  if (!g_started.load(std::memory_order_relaxed)) return;
+  if (g_arch_pending.load(std::memory_order_acquire) && GetModuleHandleW(L"nvapi64.dll") != nullptr) HookArch();
+  if (g_log == nullptr || !TryAcquireSRWLockExclusive(&g_lock)) return;
   std::vector<std::string> lines;
   lines.swap(g_lines);
   ReleaseSRWLockExclusive(&g_lock);

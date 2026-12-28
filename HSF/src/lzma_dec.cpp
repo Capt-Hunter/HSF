@@ -145,7 +145,7 @@ bool DecodeAlone(const uint8_t* data, size_t size, std::vector<uint8_t>& out, si
     return false;
   }
   try {
-    out.reserve(sized ? static_cast<size_t>(unpacked) : std::min<size_t>(limit, size * 8));
+    out.reserve(std::min<size_t>(sized ? static_cast<size_t>(unpacked) : std::min<size_t>(limit, size * 8), 4u << 20));
     RangeDecoder rc(data + 13, size - 13);
     std::vector<Prob> literals(size_t{0x300} << (lc + lp), kProbInit);
     Prob is_match[kStates << kPosBitsMax], is_rep[kStates], is_rep_g0[kStates], is_rep_g1[kStates], is_rep_g2[kStates],
@@ -162,7 +162,7 @@ bool DecodeAlone(const uint8_t* data, size_t size, std::vector<uint8_t>& out, si
     uint32_t rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;  // distances minus one
     int state = 0;
     const auto room = [&](size_t more) {
-      if (out.size() + more > limit || (sized && out.size() + more > unpacked)) throw Corrupt{};
+      if (more > limit - out.size() || (sized && more > unpacked - out.size())) throw Corrupt{};
     };
 
     for (;;) {

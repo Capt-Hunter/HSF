@@ -144,25 +144,35 @@ struct Table {
   static constexpr size_t kSlots = 128;
   void** real = nullptr;
   std::array<void*, kSlots> copy{};
-  // Copies as many slots as are readable; false when that is not even `least`.
+  // Copies as many slots as are readable across contiguous committed pages; false when that is not even `least`.
   bool Take(void* object, size_t least) {
     void** const table = *static_cast<void***>(object);
     if (table == copy.data()) return false;
-    MEMORY_BASIC_INFORMATION info{};
-    if (VirtualQuery(table, &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT) return false;
-    const size_t left = (reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize - reinterpret_cast<uintptr_t>(table)) / sizeof(void*);
-    const size_t count = left < kSlots ? left : kSlots;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(table);
+    size_t readable_bytes = 0;
+    while (readable_bytes < kSlots * sizeof(void*)) {
+      MEMORY_BASIC_INFORMATION info{};
+      if (VirtualQuery(reinterpret_cast<const void*>(start + readable_bytes), &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT) break;
+      if ((info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+          (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+        break;
+      const uintptr_t end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+      if (end <= start + readable_bytes) break;
+      readable_bytes = end - start;
+    }
+    const size_t count = std::min<size_t>(readable_bytes / sizeof(void*), kSlots);
     if (count < least) return false;
     real = table;
     std::memcpy(copy.data(), table, count * sizeof(void*));
     return true;
   }
-  void Put(void* object) { *static_cast<void***>(object) = copy.data(); }
+  void Put(void* object) { InterlockedExchangePointer(reinterpret_cast<void* volatile*>(object), copy.data()); }
   // Only when it is still there: Direct3D may move a list to another table of its own.
   void Remove(void* object) {
-    if (*static_cast<void***>(object) == copy.data()) *static_cast<void***>(object) = real;
+    InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(object), real, copy.data());
   }
 };
+std::mutex g_table_mutex;
 
 // ---- XeFG's pipelines ----
 std::string Sha256(const void* data, size_t size) {
@@ -189,7 +199,7 @@ HRESULT STDMETHODCALLTYPE OnCreateCompute(ID3D12Device* self, const D3D12_COMPUT
   if (FAILED(hr) || desc == nullptr || out == nullptr || *out == nullptr || id != __uuidof(ID3D12PipelineState)) return hr;
   uint8_t layer = 0;
   // The programs are 10 to 100 KB; hashing anything else is wasted.
-  if (desc->CS.BytecodeLength >= 8 * 1024 && desc->CS.BytecodeLength <= 128 * 1024) {
+  if (desc->CS.pShaderBytecode != nullptr && desc->CS.BytecodeLength >= 8 * 1024 && desc->CS.BytecodeLength <= 128 * 1024) {
     const std::string hash = Sha256(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
     for (size_t i = 0; i < std::size(kLayers); ++i)
       if (hash == kLayers[i].sha256) layer = static_cast<uint8_t>(i + 1);
@@ -352,7 +362,7 @@ bool Launch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z) {
   bool fault = false;
   const auto object = [&](int table, uint32_t place, int type, uint64_t& handle) {
     const uint64_t start = r.tables[table].ptr;
-    if (start < gpu || (start - gpu) % g_increment != 0) return false;
+    if (g_increment == 0 || start < gpu || (start - gpu) % g_increment != 0) return false;
     const uint64_t index = (start - gpu) / g_increment + place;
     if (index >= heap.NumDescriptors) return false;
     DescriptorObject request{sizeof(DescriptorObject), 0, g_device, type, {static_cast<SIZE_T>(cpu + index * g_increment)}, 0};
@@ -433,13 +443,19 @@ InitScope::InitScope(ID3D12Device* device) {
     Off("the Direct3D device belongs to another tool (" + owner + ")");
     return;
   }
-  if (!g_device_table.Take(device, 44)) return;
-  g_device_table.copy[kCreateComputePipelineState] = reinterpret_cast<void*>(&OnCreateCompute);
-  g_device_table.Put(device);
+  {
+    std::lock_guard guard(g_table_mutex);
+    if (!g_device_table.Take(device, 44)) return;
+    g_device_table.copy[kCreateComputePipelineState] = reinterpret_cast<void*>(&OnCreateCompute);
+    g_device_table.Put(device);
+  }
   device_ = device;
 }
 InitScope::~InitScope() {
-  if (device_ != nullptr) g_device_table.Remove(device_);
+  if (device_ != nullptr) {
+    std::lock_guard guard(g_table_mutex);
+    g_device_table.Remove(device_);
+  }
 }
 
 ExecuteScope::ExecuteScope(ID3D12Device* device, ID3D12GraphicsCommandList* list, const Frame& frame) {
@@ -456,21 +472,27 @@ ExecuteScope::ExecuteScope(ID3D12Device* device, ID3D12GraphicsCommandList* list
   g_decided.store(g_choice.Decided(), std::memory_order_relaxed);
   tag_ = g_choice.Tag(frame.index == 0);
   if (!g_choice.Tensor()) return;  // one of the test's shader frames
-  if (!g_list_table.Take(list, 60)) return;
-  g_recording = {};
-  auto& table = g_list_table.copy;
-  table[kDispatch] = reinterpret_cast<void*>(&OnDispatch);
-  table[kSetPipelineState] = reinterpret_cast<void*>(&OnSetPipelineState);
-  table[kSetDescriptorHeaps] = reinterpret_cast<void*>(&OnSetDescriptorHeaps);
-  table[kSetComputeRootSignature] = reinterpret_cast<void*>(&OnSetComputeRootSignature);
-  table[kSetComputeRootDescriptorTable] = reinterpret_cast<void*>(&OnSetComputeRootDescriptorTable);
-  table[kSetComputeRoot32BitConstant] = reinterpret_cast<void*>(&OnSetComputeRoot32BitConstant);
-  table[kSetComputeRoot32BitConstants] = reinterpret_cast<void*>(&OnSetComputeRoot32BitConstants);
-  g_list_table.Put(list);
+  {
+    std::lock_guard guard(g_table_mutex);
+    if (!g_list_table.Take(list, 60)) return;
+    g_recording = {};
+    auto& table = g_list_table.copy;
+    table[kDispatch] = reinterpret_cast<void*>(&OnDispatch);
+    table[kSetPipelineState] = reinterpret_cast<void*>(&OnSetPipelineState);
+    table[kSetDescriptorHeaps] = reinterpret_cast<void*>(&OnSetDescriptorHeaps);
+    table[kSetComputeRootSignature] = reinterpret_cast<void*>(&OnSetComputeRootSignature);
+    table[kSetComputeRootDescriptorTable] = reinterpret_cast<void*>(&OnSetComputeRootDescriptorTable);
+    table[kSetComputeRoot32BitConstant] = reinterpret_cast<void*>(&OnSetComputeRoot32BitConstant);
+    table[kSetComputeRoot32BitConstants] = reinterpret_cast<void*>(&OnSetComputeRoot32BitConstants);
+    g_list_table.Put(list);
+  }
   list_ = list;
 }
 ExecuteScope::~ExecuteScope() {
-  if (list_ != nullptr) g_list_table.Remove(list_);
+  if (list_ != nullptr) {
+    std::lock_guard guard(g_table_mutex);
+    g_list_table.Remove(list_);
+  }
 }
 
 Status Snapshot() {

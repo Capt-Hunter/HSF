@@ -77,7 +77,7 @@ class Choice {
     std::nth_element(list.begin(), middle, list.end());
     return static_cast<double>(*middle);
   }
-  double PerFrame(int side) { return (Median(times_[side][1]) + Median(times_[side][0]) * (frames_ - 1)) / frames_ / 1e6; }
+  double PerFrame(int side) { return frames_ == 0 ? 0.0 : (Median(times_[side][1]) + Median(times_[side][0]) * (frames_ - 1)) / frames_ / 1e6; }
 
   uint32_t width_ = 0, height_ = 0, frames_ = 0;
   uint32_t run_ = 0, real_ = 0;
