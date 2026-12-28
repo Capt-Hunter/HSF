@@ -1,6 +1,8 @@
 // See sl_game.h. Hooks are written here, in HSF's own code: a 5-byte jump at the start of each function goes to a relay in a page HSF allocates near the module, which
 // jumps to the hook; the hook calls a trampoline holding the moved prologue, which jumps back. Anything unexpected at a function's start means no hook there, only a log line.
 #include "sl_game.h"
+#include "anr.h"
+#include "anr_pace.h"
 #include "xmx.h"
 #include "hsf_log.h"
 #include "version.h"
@@ -430,6 +432,10 @@ std::atomic<VectorsHook> g_vectors_hook{nullptr};
 // The game's markers, slPCLSetMarker or the older slReflexSetMarker: the same call, with the same number for the start of a present.
 using SetMarkerFn = sl::Result (*)(sl::PCLMarker, const sl::FrameToken&);
 SetMarkerFn g_real_marker = nullptr;
+// The game's Reflex sleep, watched from the first time ANR makes the frames: HSF adds the wait Reflex leaves out then (anr_pace.h).
+PFun_slReflexSleep* g_real_reflex_sleep = nullptr;
+std::atomic<PFun_slReflexGetState*> g_reflex_get_state{nullptr};
+bool g_asked_sleep = false;                         // under g_lock
 std::atomic<PresentHook> g_present_hook{nullptr};
 bool g_asked_marker = false;                        // under g_lock
 std::atomic<ULONGLONG> g_tagged_at_present{0};      // when TagAtPresent last worked
@@ -1181,6 +1187,13 @@ sl::Result HookMarker(sl::PCLMarker marker, const sl::FrameToken& token) {
   return g_real_marker(marker, token);
 }
 
+sl::Result HookReflexSleep(const sl::FrameToken& token) {
+  InFlight in_flight;
+  const sl::Result result = g_real_reflex_sleep(token);
+  if (g_drive.load(std::memory_order_relaxed) && anr::Making()) anr::pace::Hold(g_reflex_get_state.load(std::memory_order_acquire), SafeToken(&token), &LogLine);
+  return result;
+}
+
 sl::Result HookSetFeatureLoaded(sl::Feature feature, bool loaded) {
   InFlight in_flight;
   const bool keep = (g_drive.load(std::memory_order_relaxed) || g_keep_plugin.load(std::memory_order_relaxed)) && feature == sl::kFeatureDLSS_G && !loaded;
@@ -1217,12 +1230,14 @@ Hook g_hooks[] = {
     {"slSetFeatureLoaded", reinterpret_cast<void*>(&HookSetFeatureLoaded), reinterpret_cast<void**>(&g_real_set_loaded)},
 };
 constexpr const char* MARKER = "slPCLSetMarker";  // slReflexSetMarker goes in under this name too
+constexpr const char* SLEEP = "slReflexSleep";
 // Found through slGetFeatureFunction, in other modules.
 Hook g_feature_hooks[] = {
     {"slDLSSSetOptions", reinterpret_cast<void*>(&HookDlssOptions), reinterpret_cast<void**>(&g_real_dlss_options)},
     {"slDLSSGSetOptions", reinterpret_cast<void*>(&HookDlssgOptions), reinterpret_cast<void**>(&g_real_dlssg_options)},
     {"slReflexSetOptions", reinterpret_cast<void*>(&HookReflexOptions), reinterpret_cast<void**>(&g_real_reflex_options)},
     {MARKER, reinterpret_cast<void*>(&HookMarker), reinterpret_cast<void**>(&g_real_marker)},
+    {SLEEP, reinterpret_cast<void*>(&HookReflexSleep), reinterpret_cast<void**>(&g_real_reflex_sleep)},
 };
 
 // H1: what the plugin hook hands out in place of slDLSSGSetOptions, a stub in DLSS-G's own module that jumps to the relay, a jump to HookDlssgOptions in a code page that
@@ -1253,6 +1268,7 @@ void InstallFeatureHook(const char* name, void* function) {
     Line("slDLSSGSetOptions %p lives in %p: %ls", function, static_cast<void*>(owner), path);
   }
   if (std::strcmp(name, MARKER) == 0 && g_present_hook.load(std::memory_order_relaxed) == nullptr) return;  // nobody wants it: the game's call stays as it is
+  if (std::strcmp(name, SLEEP) == 0 && !g_asked_sleep) return;  // only ANR needs it
   for (Hook& hook : g_feature_hooks)
     if (std::strcmp(hook.name, name) == 0 && function != nullptr) Install(hook, static_cast<uint8_t*>(function));
 }
@@ -1904,6 +1920,8 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_vectors_hook.store(nullptr);
   g_present_hook.store(nullptr);
   g_asked_marker = false;
+  g_asked_sleep = false;
+  g_reflex_get_state.store(nullptr);
   g_tagged_at_present.store(0);
   g_mv_width.store(0);
   g_mv_height.store(0);
@@ -2298,6 +2316,8 @@ void Poll() {
       g_interposer = module;
       g_asked_features = false;
       g_asked_marker = false;
+      g_asked_sleep = false;
+      g_reflex_get_state.store(nullptr);
       g_have_options.store(false);
       g_dlssg_missing_asks.store(0);
       {
@@ -2314,6 +2334,11 @@ void Poll() {
         void* const older = AskFor(sl::kFeatureReflex, "slReflexSetMarker");
         if (older != nullptr) InstallFeatureHook(MARKER, older);
       }
+    }
+    if (!g_asked_sleep && g_asked_features && anr::Making()) {
+      g_asked_sleep = true;
+      g_reflex_get_state.store(reinterpret_cast<PFun_slReflexGetState*>(AskFor(sl::kFeatureReflex, "slReflexGetState")), std::memory_order_release);
+      AskFor(sl::kFeatureReflex, SLEEP);
     }
     // HSF may have arrived after the game asked for these, so ask too. Only reads a pointer. Waits until frames run, as Streamline must be up, and tries again now and then until DLSS-G answers.
     if (!g_asked_features && g_frames > 30 && g_real_get_function != nullptr && now >= g_next_ask) {

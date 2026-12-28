@@ -6,8 +6,11 @@
 // How to talk to the DLL was worked out by Bish-Mikh (github.com/Bish-Mikh/HSF, PolyForm Noncommercial).
 #pragma once
 
+#include <windows.h>
+
 #include <d3d12.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -26,6 +29,14 @@ bool Preflight();
 bool Ready(ID3D12GraphicsCommandList* list, const ngx::Parameter* params);
 // One generated frame, onto the list. restart: ANR has not seen the frames before this one. False when ANR refused.
 bool Evaluate(ID3D12GraphicsCommandList* list, const ngx::Parameter* params, bool restart);
+
+// ANR made a frame in the last quarter of a second. Any thread. Here, so that sl_game.cpp needs nothing else of ANR's.
+constexpr ULONGLONG MAKING_MS = 250;
+inline std::atomic<ULONGLONG> g_made_at{0};
+inline bool Making() {
+  const ULONGLONG made = g_made_at.load(std::memory_order_relaxed);
+  return made != 0 && GetTickCount64() - made < MAKING_MS;
+}
 
 struct Status {
   bool preflight = false;

@@ -381,6 +381,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const Parameter* params, bool res
   const int result = Guarded(dll.evaluate, list, static_cast<const void*>(feature), params, static_cast<void*>(nullptr));
   if (change) block->Set("DLSSG.Reset", before);
   if (result == NGX_SUCCESS) {
+    g_made_at.store(GetTickCount64(), std::memory_order_relaxed);
     std::lock_guard guard(state.lock);
     state.refused = 0;
     return true;

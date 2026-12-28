@@ -31,6 +31,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "anr.h"
+#include "anr_pace.h"
 #include "compose.h"
 #include "debug_view.h"
 #include "depth_fit.h"
@@ -74,6 +76,7 @@ PFun_slSetConstants* g_sl_constants = nullptr;
 PFun_slDLSSGSetOptions* g_sl_dlssg_options = nullptr;
 PFun_slReflexSetOptions* g_sl_reflex_options = nullptr;
 PFun_slReflexSleep* g_sl_reflex_sleep = nullptr;
+PFun_slReflexGetState* g_sl_reflex_state = nullptr;
 PFun_slPCLSetMarker* g_sl_marker = nullptr;
 PFun_slUpgradeInterface* g_sl_upgrade = nullptr;
 PFun_slShutdown* g_sl_shutdown = nullptr;
@@ -729,6 +732,7 @@ void AfterSwapChain(HRESULT hr, IUnknown* swap_chain, UINT game_flags) {
   feature_call(sl::kFeatureDLSS_G, "slDLSSGSetOptions", g_sl_dlssg_options);
   feature_call(sl::kFeatureReflex, "slReflexSetOptions", g_sl_reflex_options);
   feature_call(sl::kFeatureReflex, "slReflexSleep", g_sl_reflex_sleep);
+  feature_call(sl::kFeatureReflex, "slReflexGetState", g_sl_reflex_state);
   feature_call(sl::kFeaturePCL, "slPCLSetMarker", g_sl_marker);
   if (g_sl_dlssg_state != nullptr) {
     sl::DLSSGState state{};
@@ -827,6 +831,7 @@ void BeginFrame(bool sleep) {
   if (sleep && g_sleep_on.load() && g_sl_reflex_sleep != nullptr) {
     const double before = NowMs();
     g_sl_reflex_sleep(*g_token);
+    if (anr::Making()) anr::pace::Hold(g_sl_reflex_state, index, &LogLine);
     const double slept = NowMs() - before;
     g_times.sleep_sum += slept;
     g_times.sleep_now = slept;
