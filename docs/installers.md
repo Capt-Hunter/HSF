@@ -73,7 +73,6 @@ HSF's REFLEX 2 needs NVIDIA's `nvngx_latewarp.dll`. HSF never ships it: the play
 - **Where it goes**: put it in `HSF_streamline\`. On the next launch HSF copies it to the folder NVIDIA reads it from, once, and never over a copy that is already there. That folder is the folder of the game's Streamline (`sl.interposer.dll`) when it also holds the game's DLSS files; otherwise the folder of the game's `nvngx_dlss.dll`; otherwise the folder of the game's exe. `HSF.log` names it: "nvngx_latewarp.dll copied from HSF_streamline to where NGX looks for it".
 - **One restart**: in games with their own Streamline, NVIDIA reads its folders only when the game starts, so the launch that makes the copy cannot use it yet. The REFLEX 2 button stays amber, and the next launch works. An installer that puts the file straight into that folder saves the player this restart.
 - **Off by default**: leave `Reflex2=0` in `HSF.ini`. The player turns on REFLEX 2 BETA in the HSF menu.
-- **ReLimiter**: not supported with Reflex 2 yet. With both on, FPS can drop very low, and HSF shows a warning under the button. An installer that also installs ReLimiter should say so.
 - **What players see**: warp moves the whole picture to the newest input, so the picture slides and its edges can smear. In some games parts of the HUD move too.
 
 ## 5. Updates
