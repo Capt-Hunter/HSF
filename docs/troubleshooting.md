@@ -16,7 +16,7 @@ Start with the menu's status box. It names the route and gives the reason under 
 | Red box "THIS GAME HAS ITS OWN FRAME GENERATION" | In-game route | Advice, not an error. Turn the game's own DLSS Frame Generation on and its fps limit off, then press OK. With no such setting on your card, just press OK. |
 | Low real fps with the game's own frame generation on | The game's fps limit counts generated frames too (60 at 4X is 15 real) | Turn the game's fps limit off and use HSF's FPS CAP. |
 | Orange box "5X AND 6X ARE NOT RECOMMENDED WITH FLOW" | D3D12 game with DLSS, flow at 5x or 6x | Set MOTION to DLSS, or go to 4X or below. |
-| MULTIPLIER boxes crossed out above 2X | DLSS-G reports only 2x on this card | RTX 40: HSF unlocks 3x to 6x itself (EXPERIMENTAL); look for "MFG unlock" in `HSF.log` to see why it did not. RTX 30 and 20: the same line says whether the file was rewritten for the card, or why not. RTX 50 has 6x. |
+| MULTIPLIER boxes crossed out above 2X | DLSS-G reports only 2x on this card | RTX 40: HSF unlocks 3x to 6x itself; look for "MFG unlock" in `HSF.log` to see why it did not. RTX 30 and 20: the same line says whether the file was rewritten for the card, or why not. RTX 50 has 6x. |
 | RTX 30 or 20: the menu asks for one restart | The game starts its Streamline before ReShade loads HSF, and Streamline turned the card down | Restart the game once. HSF has put itself first in `ReShade.ini` (`LoadFromDllMain`). |
 | Smearing on the HUD | The HUD is in the generated frames | Turn PROTECT GAME HUD on, under MULTIPLIER in the menu. |
 | RTSS or Steam counter flickers or ghosts | The overlays are generated (D3D11/DX9) | Turn KEEP OVERLAYS OUT on. |

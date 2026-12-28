@@ -91,7 +91,7 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `reflex2/hud_start.h`, `reflex2/hud_pairs.h` | Where in a frame the picture is copied before the HUD, and which copy before the HUD belongs to which copy with it. |
 | `reflex2/draw_ahead.h`, `reflex2/draw_ahead.cpp`, `reflex2/lead_book.h` | Draw ahead (off unless `Reflex2DrawAhead=1`, for tests): moves the game's own mouse input ahead by a guess, and takes it back to the count. After Draw Ahead by chasmlol and JeanueOW (MIT). |
 | `debug_view.h`, `debug_view.cpp` | The D3D12 DEPTH and MOTION views: exactly what DLSS-G was tagged with, drawn over the picture. |
-| `xmx.h`, `xmx.cpp` | XeMFG (EXPERIMENTAL, `FgEngine=xemfg`): the preflight of Intel's files, the hook on NVIDIA's NGX that gives each real frame to DLSS-G or XeMFG (the live switch), the older hook inside `nvngx_dlssg.dll` as the fallback, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
+| `xmx.h`, `xmx.cpp` | XeMFG (`FgEngine=xemfg`): the preflight of Intel's files, the hook on NVIDIA's NGX that gives each real frame to DLSS-G or XeMFG (the live switch), the older hook inside `nvngx_dlssg.dll` as the fallback, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
 | `anr.h`, `anr.cpp` | ANR FG (EXPERIMENTAL, `FgEngine=anr`): loads the player's own ANR files, sets them up in the background and hands them DLSS-G's calls from the hook in `xmx.cpp`. |
 | `anr_files.h` | Where ANR's files are looked for (`HSF_anr`), and how its DLL is told from NVIDIA's, which has the same name. |
 | `xmx_discovery.h`, `xmx_discovery.cpp` | Background generator discovery for the XeMFG add-on and helper. |

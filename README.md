@@ -31,14 +31,14 @@ Fixes and older versions are on the [releases page](https://github.com/Capt-Hunt
 
 - **Frame generation in games without it**, 2x to 6x, in SDR and HDR.
 - **DirectX 9, 11, 12, Vulkan and OpenGL (experimental)**, old 32-bit games and PS3 and PS5 emulators included.
-- **Three engines**: NVIDIA DLSS-G, Intel XeMFG (EXPERIMENTAL) and ANR (EXPERIMENTAL).
+- **Three engines**: NVIDIA DLSS-G, Intel XeMFG and ANR (EXPERIMENTAL).
 - **Reflex 2 Frame Warp (BETA)** in DirectX 12 games with DLSS.
 - **The best motion it can find**: the game's own DLSS data when there is any, optical flow when there is not.
 - **A menu in ReShade, overlays, and HSF Monitor**, a window for your second screen.
 
 ## What you need
 
-- **An NVIDIA RTX card and a current driver.** RTX 50 gets up to 6x. HSF unlocks up to 6x on RTX 40, 30 and 20 by itself (EXPERIMENTAL).
+- **An NVIDIA RTX card and a current driver.** RTX 50 gets up to 6x. HSF unlocks up to 6x on RTX 40, 30 and 20 by itself.
 - **ReShade 6.8 with full add-on support.**
 - **For games without DLSS, a flow source**: iMMERSE LaunchPad or LumeniteFX Kernel, from its official page.
 - **A single-player game. Never use HSF in games with online anti-cheat.**

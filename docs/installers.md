@@ -38,7 +38,7 @@ The add-on goes where ReShade loads add-ons from: the folder of ReShade's DLL by
 | Need | Notes |
 |---|---|
 | ReShade with full add-on support | Without add-on support (RHI's "No Addons" channel, for example) HSF does not load. ReShade 6.8 is what HSF is tested with. DirectX 9 needs 6.5 or newer. |
-| An NVIDIA RTX GPU, RTX 20 or newer | RTX 50 runs DLSS-G as it is. HSF unlocks RTX 40, 30 and 20 by itself (EXPERIMENTAL, see below). HSF crosses out what the card cannot do. |
+| An NVIDIA RTX GPU, RTX 20 or newer | RTX 50 runs DLSS-G as it is. HSF unlocks RTX 40, 30 and 20 by itself (see below). HSF crosses out what the card cannot do. |
 | A flow source, for games that give HSF no DLSS data | iMMERSE LaunchPad (`MartysMods_LAUNCHPAD.fx`, its `MartysMods` folder and the `iMMERSE_bluenoise*.png` textures) or LumeniteFX Kernel (`lumenite_Kernel.fx` with its whole `include` folder). Install them from their official sources. HSF never ships them. Every DirectX 9, 11 and Vulkan game needs one, and so does a DirectX 12 game that does not run DLSS. |
 | No online anti-cheat | Never install HSF into a game with online anti-cheat. |
 
@@ -60,7 +60,7 @@ HSF passes the game's HDR on to DLSS-G: HDR10 output (from RenoDX, for example) 
 
 ### Frame generation unlockers
 
-HSF brings 3x to 6x to RTX 40 cards, and DLSS-G with up to 6x to RTX 30 and 20 cards, by itself (EXPERIMENTAL, `MfgUnlock`). MFG-Unlocker by dashdogy can still be used in its place: HSF then leaves the job to it. HSF never ships it. Where it goes:
+HSF brings 3x to 6x to RTX 40 cards, and DLSS-G with up to 6x to RTX 30 and 20 cards, by itself (`MfgUnlock`). MFG-Unlocker by dashdogy can still be used in its place: HSF then leaves the job to it. HSF never ships it. Where it goes:
 
 - **64-bit games**: next to the game's exe, as its own guide says. The helper finds it there by its product name, whatever the file is called.
 - **32-bit games**: in `HSF_streamline\mods`, never next to the 32-bit exe. The helper loads every DLL in that folder.
