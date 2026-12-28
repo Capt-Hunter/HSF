@@ -11,8 +11,8 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-
 </p>
 
 <p align="center">
-  <a href="docs/images/hsf-main-0.13.png"><img src="docs/images/hsf-main-0.13.png" width="40%" alt="HSF 0.13 at a glance: hardware, built-in MFG unlock, Reflex 2 beta, FG engine, OpenGL, install steps, known issues, bug report"></a>
-  <a href="docs/images/hsf-patch-0.13.png"><img src="docs/images/hsf-patch-0.13.png" width="40%" alt="HSF 0.13 patch notes: Reflex 2 Frame Warp beta, OpenGL, ALL SWITCHES, file details, and fixes"></a>
+  <a href="docs/images/hsf-main-0.14.png"><img src="docs/images/hsf-main-0.14.png" width="40%" alt="HSF 0.14 at a glance: hardware, built-in MFG unlock, Reflex 2 beta, three FG engines, install steps, known issues, bug report"></a>
+  <a href="docs/images/hsf-patch-0.14.png"><img src="docs/images/hsf-patch-0.14.png" width="40%" alt="HSF 0.14 patch notes: three engines switched live, ANR, DirectX 12 from the first launch, steadier Reflex 2, and fixes"></a>
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
@@ -175,7 +175,9 @@ Pull requests and bug reports are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Contributors
 
-- [RankFTW](https://github.com/RankFTW): the bring-in route keeps a game's own DLSS, and uses its full-size vectors ([#1](https://github.com/Capt-Hunter/HSF/pull/1)); the KEYBINDS section ([#2](https://github.com/Capt-Hunter/HSF/pull/2)); the OVERLAY CORNER key ([#7](https://github.com/Capt-Hunter/HSF/pull/7)).
+- [RankFTW](https://github.com/RankFTW): the bring-in route keeps a game's own DLSS, and uses its full-size vectors ([#1](https://github.com/Capt-Hunter/HSF/pull/1)); the KEYBINDS section ([#2](https://github.com/Capt-Hunter/HSF/pull/2)); the OVERLAY CORNER key ([#7](https://github.com/Capt-Hunter/HSF/pull/7)); OpenGL games, and depth that stays when a game changes its depth buffer ([#22](https://github.com/Capt-Hunter/HSF/pull/22)).
+- [NostromoUS](https://github.com/NostromoUS): ReShade's menu at the right brightness in HDR DirectX 12 games ([#14](https://github.com/Capt-Hunter/HSF/pull/14)); XeMFG without the regular frame time spike and VRR flicker ([#17](https://github.com/Capt-Hunter/HSF/pull/17)); frame generation with every ReShade effect turned off ([#18](https://github.com/Capt-Hunter/HSF/pull/18)).
+- [Bish-Mikh](https://github.com/Bish-Mikh): worked out how to run Apex Compute's ANR FG ([#5](https://github.com/Capt-Hunter/HSF/pull/5)), which HSF's ANR engine builds on.
 - [kanoka519](https://github.com/kanoka519): DirectX 11 games where another tool wraps the graphics device ([#36](https://github.com/Capt-Hunter/HSF/pull/36)).
 - [Theivedd](https://github.com/Theivedd): the fix for the Vulkan crash with RenoDX HDR mods ([#8](https://github.com/Capt-Hunter/HSF/pull/8)), and test fixes for newer NVIDIA drivers ([#10](https://github.com/Capt-Hunter/HSF/pull/10)).
 
@@ -185,7 +187,7 @@ Pull requests and bug reports are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md
 - kibblerz and [DLSS5 ReShade AIO](https://github.com/kibblerz/DLSS5-Reshade-AIO) (Apache-2.0): the NVIDIA Optical Flow motion source is ported from it.
 - BarbatosAWLS and [AeonSR](https://github.com/BarbatosAWLS/AeonSR) (MIT): the Vulkan route presents from a window of its own, as AeonSR does.
 - Pumbo (Filoppi) and [Luma](https://github.com/Filoppi/Luma-Framework): HSF reads the motion and depth Luma mods hand to DLSS. No Luma code is used.
-- [Bish-Mikh](https://github.com/Bish-Mikh/HSF): worked out how to run Apex Compute's ANR FG, which HSF's ANR engine builds on.
+- JeanueOW and chasmlol, for Reflex2Warp and the projects it builds on (MIT): HSF's Reflex 2 warp is ported from it.
 - ImDreamt and MFGAdaUnlock-RenoDx (MIT): XeMFG's hook, generator and 3x to 6x model set-up are ported from it, and so are the RTX 40 unlock and the card answers of the RTX 30 and 20 unlock.
 - nefh and [MFGAmpereUnlock-RenoDx](https://github.com/nefh/MFGAmpereUnlock-RenoDx) (MIT): the rewriting of DLSS-G's GPU programs for RTX 30 and 20 is nefh's code.
 - dashdogy and MFG-Unlocker (MIT): the 3x to 6x model set-up XeMFG uses started there, and so did the motion fix of the MFG unlock and several findings about RTX 30 and 20.
