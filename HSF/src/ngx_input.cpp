@@ -28,7 +28,7 @@ namespace {
 using call::NGX_SUCCESS;
 using call::ReadFloat;
 using call::ReadUint;
-constexpr D3D12_RESOURCE_STATES READABLE = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+constexpr D3D12_RESOURCE_STATES READABLE = COPY_STATE;
 // NGX's rule for what it reads, which is the state the game's textures are in around the call.
 constexpr D3D12_RESOURCE_STATES GAME_STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -148,8 +148,8 @@ bool DepthCopies(DXGI_FORMAT format) {
 }
 
 // 32-bit depth with stencil. Its depth plane is plain 32-bit floats once in a buffer, and a buffer can be copied into R32_FLOAT. Two copies and no shader, so HSF
-// sets no descriptor heap, root signature or pipeline on the game's list: in one game (ReShade 6.8) NVIDIA's driver had no heap on that list at the ninth DLSS call,
-// though HSF had just set one, and crashed on the descriptor table. Why it had none is not known.
+// sets no descriptor heap, root signature or pipeline on the game's list. On a list that Direct3D has already refused, a heap set is dropped but the descriptor
+// table still goes to the driver, and NVIDIA's crashes there: copies do not.
 bool DepthPlaneCopies(DXGI_FORMAT format) {
   switch (format) {
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:

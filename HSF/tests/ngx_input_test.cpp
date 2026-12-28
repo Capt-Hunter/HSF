@@ -77,7 +77,10 @@ struct Gpu {
   ComPtr<ID3D12Fence> fence;
   UINT64 value = 0;
   void Run() {
-    list->Close();
+    if (const HRESULT hr = list->Close(); FAILED(hr)) {
+      printf("     Close gives 0x%08lx\n", static_cast<unsigned long>(hr));
+      Check(false, "the list with HSF's work in it closes");
+    }
     ID3D12CommandList* const lists[] = {list.Get()};
     queue->ExecuteCommandLists(1, lists);
     queue->Signal(fence.Get(), ++value);
@@ -122,7 +125,7 @@ void ReadFirst(Gpu& gpu, ID3D12Resource* texture, void* out, size_t bytes) {
   UINT64 total = 0;
   gpu.device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &total);
   ComPtr<ID3D12Resource> readback = Buffer(gpu.device.Get(), D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
-  const D3D12_RESOURCE_STATES readable = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const D3D12_RESOURCE_STATES readable = hsf::ngx::COPY_STATE;
   BarrierOf(gpu.list.Get(), texture, readable, D3D12_RESOURCE_STATE_COPY_SOURCE);
   D3D12_TEXTURE_COPY_LOCATION to{}, from{};
   to.pResource = readback.Get();
@@ -137,6 +140,38 @@ void ReadFirst(Gpu& gpu, ID3D12Resource* texture, void* out, size_t bytes) {
   readback->Map(0, nullptr, &mapped);
   std::memcpy(out, mapped, bytes);
   readback->Unmap(0, nullptr);
+}
+
+// DLSS calls on async compute: Direct3D refuses a whole compute list for one barrier with PIXEL_SHADER_RESOURCE in it. Close failed, the game lost all it had
+// recorded there (its geometry fell apart), and with the conversion shader NVIDIA's driver crashed. Each depth format takes its own way, so each is tried.
+void TestComputeList(Gpu& direct, ID3D12Resource* motion, ID3D12Resource* depth, float value, const char* name) {
+  Gpu compute;
+  compute.device = direct.device;
+  const D3D12_COMMAND_QUEUE_DESC queue{D3D12_COMMAND_LIST_TYPE_COMPUTE};
+  compute.device->CreateCommandQueue(&queue, IID_PPV_ARGS(&compute.queue));
+  compute.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&compute.allocator));
+  compute.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, compute.allocator.Get(), nullptr, IID_PPV_ARGS(&compute.list));
+  compute.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&compute.fence));
+  Block block;
+  block.resources["MotionVectors"] = motion;
+  block.resources["Depth"] = depth;
+  block.uints["DLSS.Feature.Create.Flags"] = (1 << 1) | (1 << 3);
+  block.uints["DLSS.Render.Subrect.Dimensions.Width"] = 640;
+  block.uints["DLSS.Render.Subrect.Dimensions.Height"] = 360;
+  for (int i = 0; i < 3; ++i) {
+    // As in the game: some calls on the direct queue, then compute ones on the same copies.
+    Gpu& on = i == 0 ? direct : compute;
+    hsf::ngx::Frame before, frame;
+    hsf::ngx::Latest(&before);
+    hsf::ngx::Capture(on.list.Get(), &block);
+    on.Run();
+    float read = -1.f;
+    const bool taken = hsf::ngx::Latest(&frame) && frame.serial > before.serial;
+    if (taken) ReadFirst(direct, frame.depth, &read, sizeof(read));
+    char what[120];
+    snprintf(what, sizeof(what), "%s depth, call on a %s list: taken, and the depth is right (%.3f)", name, i == 0 ? "direct" : "compute", read);
+    Check(taken && std::fabs(read - value) < 1e-4f, what);
+  }
 }
 
 // Counts what is set on one command list, through a method table of its own.
@@ -395,6 +430,9 @@ int main() {
     Check(frame.motion->GetDesc().Width == frame.depth->GetDesc().Width, "both copies are one size");
   }
 
+  TestComputeList(gpu, motion.Get(), depth.Get(), 0.75f, "D32 with stencil");
+  hsf::ngx::Latest(&frame);
+
   // A small call after the main one, as for a mirror, must not take over.
   block.uints["DLSS.Render.Subrect.Dimensions.Width"] = 100;
   block.uints["DLSS.Render.Subrect.Dimensions.Height"] = 100;
@@ -471,6 +509,8 @@ int main() {
     ReadFirst(gpu, frame.depth, &read_unorm, sizeof(read_unorm));
     snprintf(what, sizeof(what), "%s depth, second frame", u.name);
     Check(frame.serial > last && std::fabs(read_unorm - u.value) < u.tolerance, what);
+    TestComputeList(gpu, motion.Get(), unorm.Get(), u.value, u.name);
+    hsf::ngx::Latest(&frame);
     last = frame.serial;
   }
 

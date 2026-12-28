@@ -1451,7 +1451,7 @@ bool CatchSwapChains() {
 
 // ---- This frame's inputs for DLSS-G, recorded on a list of HSF's own ----
 
-constexpr D3D12_RESOURCE_STATES READ_ANY = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+static_assert(FrameFeed{}.motion_state == static_cast<unsigned>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
 
 void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
   D3D12_RESOURCE_BARRIER b{};
@@ -1936,12 +1936,13 @@ bool FeedFrame(const FrameFeed& in) {
   const bool partial = in.width != 0 && in.height != 0;
   const sl::Extent extent{partial ? in.y : 0, partial ? in.x : 0, partial ? in.width : f->input_width, partial ? in.height : f->input_height};
   ID3D12Resource* const tag_motion = own_motion ? f->mvec.Get() : flow;
-  const uint32_t motion_state = static_cast<uint32_t>(own_motion || flow_made ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : READ_ANY);
+  const uint32_t motion_state = static_cast<uint32_t>(own_motion || flow_made ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : in.motion_state);
+  const uint32_t depth_state = fit_depth ? static_cast<uint32_t>(depthfit::RESULT_STATE) : in.depth_state;
   if (in.tag != nullptr) {
     const uint32_t ext[4] = {extent.left, extent.top, extent.width, extent.height};
-    in.tag(list, depth, static_cast<uint32_t>(READ_ANY), tag_motion, motion_state, ext, in.scale, composing || in.dilated, in.depth_inverted);
+    in.tag(list, depth, depth_state, tag_motion, motion_state, ext, in.scale, composing || in.dilated, in.depth_inverted);
   } else {
-    sl::Resource depth_tag(sl::ResourceType::eTex2d, depth, static_cast<uint32_t>(READ_ANY));
+    sl::Resource depth_tag(sl::ResourceType::eTex2d, depth, depth_state);
     sl::Resource mvec(sl::ResourceType::eTex2d, tag_motion, motion_state);
     sl::ResourceTag tags[] = {sl::ResourceTag(&depth_tag, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &extent), sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &extent)};
     const sl::Result tagged = g_sl_tag(*g_token, VIEWPORT, tags, static_cast<uint32_t>(std::size(tags)), reinterpret_cast<sl::CommandBuffer*>(list));

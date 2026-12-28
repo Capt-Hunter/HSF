@@ -50,6 +50,8 @@ struct FrameFeed {
   unsigned back_buffer_state = 0;  // D3D12_RESOURCE_STATES it is in, and is left in
   ID3D12Resource* motion = nullptr;
   ID3D12Resource* depth = nullptr;  // R32_FLOAT
+  // D3D12_RESOURCE_STATES the two are in. The default is ReShade's for its effects' textures (pixel and other shaders).
+  unsigned motion_state = 0xC0, depth_state = 0xC0;
   float scale[2] = {};              // DLSS-G's mvecScale for `motion`
   bool depth_inverted = false;
   bool reset = false;

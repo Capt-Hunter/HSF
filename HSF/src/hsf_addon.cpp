@@ -3530,6 +3530,8 @@ bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_fr
   }
   feed.motion = ngx_frame.motion;
   feed.depth = ngx_depth;
+  feed.motion_state = hsf::ngx::COPY_STATE;
+  if (!ngx_depth_from_effect) feed.depth_state = hsf::ngx::COPY_STATE;
   feed.scale[0] = ngx_frame.scale[0];
   feed.scale[1] = ngx_frame.scale[1];
   // The effect's copy follows the flow route's convention (DepthInverted in HSF.ini)
@@ -3781,7 +3783,7 @@ void OnGamePresent(const void* token, uint32_t index) {
   uint32_t extent[4];
   if (have && g_feed_direct.load(std::memory_order_acquire) && g_feed_direct_failed.load(std::memory_order_relaxed) < FEED_DIRECT_TRIES && s_fed.load(std::memory_order_relaxed) != index &&
       FeedFits(f, extent)) {
-    constexpr uint32_t READ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;  // ngx_input.cpp leaves its copies so
+    constexpr uint32_t READ = hsf::ngx::COPY_STATE;
     hsf::slgame::SetOpticalJitter(f.jitter, f.jittered, f.reset || g_feed_changed.exchange(false, std::memory_order_relaxed));
     if (hsf::slgame::TagAtPresent(token, f.depth, READ, f.motion, READ, extent, f.scale, f.full_res, f.depth_inverted)) {
       s_fed.store(index, std::memory_order_relaxed);

@@ -13,7 +13,7 @@ namespace hsf::depthfit {
 namespace {
 
 constexpr UINT DESCRIPTORS_PER_FRAME = 2;  // depth, out
-constexpr D3D12_RESOURCE_STATES READ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+constexpr D3D12_RESOURCE_STATES READ = RESULT_STATE;
 
 // One thread per texel of the result, each reading the depth texel its centre falls in.
 constexpr char SHADER[] = R"(
