@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -59,8 +60,12 @@ enum : uint8_t {
     kDepthTest = 0x04,
     kKnown = 0x80,
 };
+struct PipeInfo {
+    uint8_t info = 0;
+    uint64_t shader = 0;  // its pixel shader's code, hashed: the same in every session, unlike the handle
+};
 std::shared_mutex g_pipe_mutex;
-std::unordered_map<uint64_t, uint8_t> g_pipes;
+std::unordered_map<uint64_t, PipeInfo> g_pipes;
 
 std::atomic<uint64_t> g_captures_bb{0}, g_captures_final{0}, g_captures_compute{0}, g_captures_layer{0}, g_captures_merge{0}, g_invalidated{0};
 
@@ -72,8 +77,12 @@ std::atomic<uint64_t> g_merges[kMerges];
 std::atomic<uint64_t> g_merge_seen{kNever};  // frame of the last one
 // The same in the game's own colours (an HDR picture the last pass to the screen converts): the pipeline of the HUD's first blended draw onto it.
 std::atomic<uint64_t> g_foreign_tex{0};        // the picture in another format that the last pass converts onto the screen
-std::atomic<uint64_t> g_foreign_before{kNever};  // frame of the last copy before that HUD (Warp::capture_foreign)
 std::atomic<uint64_t> g_captures_foreign{0};
+// What hud_start.h goes by now, for the recording threads: the groups the picture is not copied before.
+constexpr int kRuledOut = 32;
+std::atomic<uint64_t> g_ruled_out[kRuledOut];
+// For the log: last passes that read the picture, those with draws of this list on it before, copies before the first group, copies thrown away for a later one.
+std::atomic<uint32_t> g_passes{0}, g_passes_grouped{0}, g_start_copies{0}, g_stepped_over{0}, g_last_groups{0}, g_drawn_over{0};
 constexpr uint64_t kMergeFresh = 60;
 
 // Screen-sized textures cleared to transparent black: the game draws its HUD into such a layer, then merges it with the finished picture.
@@ -98,6 +107,12 @@ struct ListState {
     bool in_pass = false;
     uint64_t pipeline = 0;
     uint8_t info = 0;
+    uint64_t shader = 0;
+    // The draws on the picture in the game's own colours since it was last drawn over, in groups of one shader and blending (hud_start.h): the last of them, in a ring.
+    uint64_t group_res = 0, group_last = 0;
+    uint32_t group_n = 0;
+    bool start_done = false;  // this frame's copy before the HUD is made
+    uint64_t groups[HudStart::kGroups];
     // A HUD layer merged with the picture: both were drawn into and are now read, on this list.
     uint64_t layer = 0, picture = 0;
     uint32_t picture_state = 0;
@@ -264,6 +279,74 @@ void learn_merge(ListState& s, uint64_t frame) {
              static_cast<unsigned long long>(pipeline), s.merge_in_pass ? "; inside a render pass, where nothing can be copied" : ": copied before that from now on");
 }
 
+// The frame's groups of draws on the picture go to the finder, and its answer comes back for the next frames.
+void tell_groups(ListState& s) {
+    const uint32_t n = s.group_n;
+    s.group_n = 0;
+    s.group_last = 0;
+    if (!n || !g_settings.hud_finder) return;
+    ++g_passes_grouped;
+    g_last_groups = n;
+    uint64_t groups[HudStart::kGroups];
+    const uint32_t kept = std::min<uint32_t>(n, HudStart::kGroups);
+    for (uint32_t i = 0; i < kept; ++i) groups[i] = s.groups[(n - kept + i) % HudStart::kGroups];
+    uint64_t keys[kRuledOut] = {};
+    std::lock_guard<std::mutex> lock(g_start_mutex);
+    g_start.Frame(groups, int(kept));
+    g_start.RuledOut(keys, kRuledOut);
+    for (int i = 0; i < kRuledOut; ++i) g_ruled_out[i].store(keys[i], std::memory_order_relaxed);
+}
+
+// A draw on the picture in the game's own colours: it is copied before the first group of draws that is not ruled out (hud_start.h).
+void note_group(command_list* cmd, ListState& s, bool overwrites, uint64_t frame) {
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    if (s.group_res != s.other) {
+        s.group_res = s.other;
+        s.group_n = 0;
+        s.group_last = 0;
+        s.start_done = false;
+    }
+    if (overwrites) {  // what came before is gone, the copy with it
+        if (s.start_done) {
+            g_warp.cancel_foreign(list);
+            ++g_drawn_over;
+        }
+        s.group_n = 0;
+        s.group_last = 0;
+        s.start_done = false;
+        return;
+    }
+    const uint64_t base = (s.shader ? s.shader : s.pipeline) * 31 + s.info;
+    if (base == s.group_last) return;
+    s.group_last = base;
+    // The same shader may draw an effect first and a HUD piece later: its first, second and third group are places of their own.
+    uint64_t key = base ? base : 1;
+    const uint32_t kept = std::min<uint32_t>(s.group_n, HudStart::kGroups);
+    for (int again = 0; again < 3; ++again) {
+        bool there = false;
+        for (uint32_t i = 0; i < kept && !there; ++i) there = s.groups[i] == key;
+        if (!there) break;
+        key = key * 0x9E3779B97F4A7C15ull + 1;
+    }
+    s.groups[s.group_n++ % HudStart::kGroups] = key;
+    for (const auto& k : g_ruled_out) {
+        const uint64_t v = k.load(std::memory_order_relaxed);
+        if (!v) break;
+        if (v != key) continue;
+        if (s.start_done) {
+            g_warp.cancel_foreign(list);
+            ++g_stepped_over;
+        }
+        s.start_done = false;
+        return;
+    }
+    if (s.start_done || s.in_pass || !list) return;
+    if (!g_warp.capture_foreign(list, reinterpret_cast<ID3D12Resource*>(s.other), D3D12_RESOURCE_STATE_RENDER_TARGET, frame, false, key)) return;
+    s.start_done = true;
+    ++g_start_copies;
+    if (tracing(frame)) trace_line(frame, "HUD-less copy of texture %llx (before the group %016llx)", static_cast<unsigned long long>(s.other), static_cast<unsigned long long>(key));
+}
+
 // A full-screen draw into the back buffer that reads a picture in another format (2026-12-20, RE Village: R11G11B10): what was blended onto that
 // picture last is the HUD. Its copy before the HUD (watch_foreign) gets its pair here, right before this pass changes the colours.
 // 2026-12-20 second try: the game keeps drawing effects onto that picture after its first alpha-blended draws, so only the last run of
@@ -275,8 +358,8 @@ void learn_foreign(command_list* cmd, ListState& s, uint64_t frame) {
     s.fread_pipeline = s.fread_res = 0;
     if (!res) return;
     if (g_foreign_tex.load() != res) {
+        if (!pipeline) return;  // no alpha-blended draws came last: not known to hold a HUD
         g_foreign_tex = res;
-        g_foreign_before = kNever;
         static std::atomic<uint32_t> next{0};
         if (next++ < 8)
             logf(Log::info, "HUD: the game blends it onto a picture in its own colours (texture %llx, pipeline %llx), then converts that picture onto the screen%s",
@@ -284,8 +367,12 @@ void learn_foreign(command_list* cmd, ListState& s, uint64_t frame) {
                  s.in_pass ? "; inside a render pass, where nothing can be copied" : ": copied before the HUD and before the conversion from now on");
         return;
     }
-    if (s.in_pass || g_foreign_before.load() != frame) return;
+    ++g_passes;
+    tell_groups(s);
+    if (g_settings.hud_finder) g_merge_seen = frame;  // the other finders keep off, a hidden HUD included
+    if (s.in_pass) return;
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    s.start_done = false;
     if (list && g_warp.capture_foreign(list, reinterpret_cast<ID3D12Resource*>(res), state, frame, true)) {
         g_merge_seen = frame;  // the other finders keep off
         ++g_captures_foreign;
@@ -299,12 +386,11 @@ void watch_foreign(command_list* cmd, ListState& s, uint64_t res, uint64_t frame
     s.fmerge_res = res;
     s.fmerge_pipeline = s.pipeline;
     if (res != g_foreign_tex.load()) return;
+    if (g_settings.hud_finder) return;  // note_group makes the copy
     auto* list = s.in_pass ? nullptr : reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
     if (!list || !g_warp.capture_foreign(list, reinterpret_cast<ID3D12Resource*>(res), D3D12_RESOURCE_STATE_RENDER_TARGET, frame, false)) {
-        g_foreign_before = kNever;  // an earlier run's copy is no longer the picture before the HUD
         return;
     }
-    g_foreign_before = frame;
     if (tracing(frame)) trace_line(frame, "HUD-less copy of texture %llx in the game's own colours (before the draw that puts the HUD onto it)",
                                    static_cast<unsigned long long>(res));
 }
@@ -408,10 +494,11 @@ void watch_layer(command_list* cmd, ListState& s, uint64_t res, uint32_t before,
     if (!screen_sized(d) || d.texture.samples != 1 || d.texture.levels != 1 || d.texture.depth_or_layers != 1) return;
     const uint64_t merged = res == s.merge_res ? s.merge_pipeline : 0;
     if (res == s.merge_res) s.merge_res = 0;
-    if (format_to_typeless(d.texture.format) != format_to_typeless(format(g_bb_format.load())) && res == s.fmerge_res) {
+    if (format_to_typeless(d.texture.format) != format_to_typeless(format(g_bb_format.load())) &&
+        (res == s.fmerge_res || (res == s.group_res && s.group_n))) {
         s.fread_res = res;
         s.fread_state = after;
-        s.fread_pipeline = s.fmerge_pipeline;
+        s.fread_pipeline = res == s.fmerge_res ? s.fmerge_pipeline : 0;
         s.fmerge_res = 0;
     }
     if (is_layer(res, frame)) {
@@ -481,12 +568,34 @@ int add_stand_in(uint64_t res, uint64_t frame) {
 // Events
 // ----------------------------------------------------------------------------------------------------
 
+// The pixel shader's code as a number, 8 bytes at a time.
+uint64_t shader_hash(uint32_t count, const pipeline_subobject* subobjects) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (subobjects[i].type != pipeline_subobject_type::pixel_shader || !subobjects[i].data) continue;
+        const auto& code = *static_cast<const shader_desc*>(subobjects[i].data);
+        if (!code.code || !code.code_size) return 0;
+        uint64_t h = 0xCBF29CE484222325ull ^ code.code_size;
+        const auto* bytes = static_cast<const uint8_t*>(code.code);
+        size_t at = 0;
+        for (; at + 8 <= code.code_size; at += 8) {
+            uint64_t v;
+            std::memcpy(&v, bytes + at, 8);
+            h = (h ^ v) * 0x100000001B3ull;
+            h ^= h >> 29;
+        }
+        for (; at < code.code_size; ++at) h = (h ^ bytes[at]) * 0x100000001B3ull;
+        return h ? h : 1;
+    }
+    return 0;
+}
+
 void on_init_pipeline(device* dev, pipeline_layout, uint32_t count, const pipeline_subobject* subobjects, pipeline pipe) {
     if (!dev || dev->get_api() != device_api::d3d12 || !pipe.handle) return;
     const uint8_t info = describe_pipeline(count, subobjects);
     if (!info) return;
+    const uint64_t shader = shader_hash(count, subobjects);
     std::unique_lock<std::shared_mutex> lock(g_pipe_mutex);
-    g_pipes[pipe.handle] = info;
+    g_pipes[pipe.handle] = {info, shader};
 }
 
 void on_destroy_pipeline(device*, pipeline pipe) {
@@ -502,7 +611,8 @@ void on_bind_pipeline(command_list* cmd, pipeline_stage, pipeline pipe) {
     s.pipeline = pipe.handle;
     std::shared_lock<std::shared_mutex> lock(g_pipe_mutex);
     const auto it = g_pipes.find(pipe.handle);
-    s.info = it != g_pipes.end() ? it->second : 0;
+    s.info = it != g_pipes.end() ? it->second.info : 0;
+    s.shader = it != g_pipes.end() ? it->second.shader : 0;
 }
 
 // Render target 0 changed to `res`.
@@ -563,6 +673,12 @@ void on_end_render_pass(command_list* cmd) {
     if (watching()) list_state(cmd).in_pass = false;
 }
 
+// The game sends a list to its queue: the pairs of copies on it now belong to the frame it shows next.
+void on_execute_command_list(command_queue*, command_list* cmd) {
+    if (!cmd || !watching() || !patterns_on()) return;
+    g_warp.list_sent(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native()));
+}
+
 void on_reset_command_list(command_list* cmd) {
     if (t_list.cmd == cmd) {
         flush_run(t_list);
@@ -595,6 +711,11 @@ void on_draw_any(command_list* cmd, bool full_screen) {
         // Anything drawn on the picture after its last alpha-blended run means that run was not the HUD (the pair would differ by the effect).
         if (s.fread_res == s.other) s.fread_res = s.fread_pipeline = 0;
         if (!(known && !depth_tested && blend == kBlendAlpha) && s.fmerge_res == s.other) s.fmerge_res = 0;  // the next alpha draw starts a new run
+        // Depth-tested draws are 3D geometry: no HUD starts with one, and the scene's many would push the rest out of the list.
+        if (g_settings.hud_finder && patterns_on() && s.other == g_foreign_tex.load(std::memory_order_relaxed)) {
+            if (depth_tested) s.group_last = 0;
+            else note_group(cmd, s, known && blend == kBlendOff && full_screen, hooks::game_frame());
+        }
     }
     if (!known || depth_tested || !patterns_on()) return;  // depth-tested draws are 3D geometry, not HUD
     const uint64_t frame = hooks::game_frame();
@@ -657,6 +778,15 @@ void on_draw_any(command_list* cmd, bool full_screen) {
     const bool picture_ready = t.scene_frame.load() == frame || (!back_buffer && !t.drawn_full_screen.load());
     if (!picture_ready) return;
     if (!back_buffer && t.seen_frame.load() + 240 < frame) return;  // no longer copied to the screen
+    // The HUD pieces drawn before that effect: the picture before the first one and right before the effect.
+    if (back_buffer) {
+        const int skip = g_warp.copy_skip(HudSource::pattern_backbuffer), draw = int(s.alpha_count);
+        if (skip >= 2 && (draw == 1 || draw == skip) && !merge_rules(frame) && g_warp.wants_capture(HudSource::pattern_backbuffer)) {
+            auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+            auto* res = reinterpret_cast<ID3D12Resource*>(t.res.load());
+            if (list && res) g_warp.capture_pieces(list, res, D3D12_RESOURCE_STATE_RENDER_TARGET, frame, draw == skip);
+        }
+    }
     // Let the first alpha-blended draws through when the copy before them never matched (a screen effect over the whole picture).
     if (int(s.alpha_count) - 1 < g_warp.copy_skip(back_buffer ? HudSource::pattern_backbuffer : HudSource::pattern_final)) return;
     capture(cmd, s.target, D3D12_RESOURCE_STATE_RENDER_TARGET, frame, false);
@@ -669,6 +799,18 @@ bool on_draw(command_list* cmd, uint32_t vertices, uint32_t instances, uint32_t,
 
 bool on_draw_indexed(command_list* cmd, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
     on_draw_any(cmd, (indices == 3 || indices == 6) && instances == 1);
+    return false;
+}
+
+// Draws the GPU gets its numbers for from a buffer: only the finder looks at them (their size is not known here).
+bool on_draw_indirect(command_list* cmd, indirect_command type, resource, uint64_t, uint32_t, uint32_t) {
+    if ((type != indirect_command::draw && type != indirect_command::draw_indexed && type != indirect_command::unknown) || !watching() || !g_settings.hud_finder) return false;
+    ListState& s = list_state(cmd);
+    if (!(s.info & kKnown)) return false;  // Direct3D 12 does not say what kind it is: with compute shaders bound it draws nothing
+    if (!s.other || !patterns_on() || s.other != g_foreign_tex.load(std::memory_order_relaxed)) return false;
+    if (s.fread_res == s.other) s.fread_res = s.fread_pipeline = 0;
+    if (s.dsv && (s.info & kDepthTest)) s.group_last = 0;
+    else note_group(cmd, s, false, hooks::game_frame());
     return false;
 }
 
@@ -858,11 +1000,40 @@ void on_destroy_swapchain(swapchain* sc) {
 
 }  // namespace
 
+HudStart g_start;
+std::mutex g_start_mutex;
+
+namespace {
+// Every 10 seconds where the picture is copied before the HUD.
+void start_upkeep() {
+    if (!g_settings.hud_finder) return;
+    static int64_t log_at = 0;
+    if (!log_at) log_at = qpc_now();
+    if (ms_since(log_at) < 10000.0) return;
+    log_at = qpc_now();
+    const uint32_t passes = g_passes.exchange(0), grouped = g_passes_grouped.exchange(0), starts = g_start_copies.exchange(0), stepped = g_stepped_over.exchange(0),
+                   over = g_drawn_over.exchange(0);
+    if (!passes) return;
+    std::lock_guard<std::mutex> lock(g_start_mutex);
+    const HudStart::Place* places[HudStart::kPlaces];
+    const int n = g_start.Lately(places, HudStart::kPlaces);
+    logf(Log::info, "HUD start, last 10 s: the last pass read the picture %u times, %u with draws of its own list before it (%u groups the last time, %d kinds lately); %u copies "
+         "before the first group, %u made anew after an effect over the whole screen, %u drawn over", passes, grouped, g_last_groups.load(), n, starts, stepped, over);
+    for (int i = 0; i < n; ++i) {
+        const auto& p = *places[i];
+        if (p.share > 0.0f || p.RuledOut())
+            logf(Log::info, "HUD start:   %016llx, %.0f from the end, seen %d times: %.1f%% of the screen drawn over after it%s", static_cast<unsigned long long>(p.key), p.from_end, p.seen,
+                 p.share * 100.0f, p.RuledOut() ? ", ruled out for now" : "");
+    }
+}
+}  // namespace
+
 void AtPresent(bool hud_missing) {
     const uint64_t frame = hooks::game_frame();
     static uint64_t last_frame = 0;
     if (frame == last_frame) return;  // a generated picture
     last_frame = frame;
+    start_upkeep();
     const uint64_t from = g_trace_from.load();
     if (from == kNever) {
         static int missing = 0;
@@ -897,8 +1068,10 @@ void RegisterEvents() {
     reshade::register_event<reshade::addon_event::begin_render_pass>(on_begin_render_pass);
     reshade::register_event<reshade::addon_event::end_render_pass>(on_end_render_pass);
     reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+    reshade::register_event<reshade::addon_event::execute_command_list>(on_execute_command_list);
     reshade::register_event<reshade::addon_event::draw>(on_draw);
     reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
     reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
     reshade::register_event<reshade::addon_event::barrier>(on_barrier);
     reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);

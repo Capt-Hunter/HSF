@@ -64,4 +64,107 @@ inline AxisFit Fit(const float* turns, const int32_t* steps, int n, int64_t min_
     return f;
 }
 
+// A delay at either end of the range searched is where the fit ran out of room, not a measurement: the real one is outside, or the turns fit nothing.
+constexpr bool AtEnd(int delay, int delays) { return delay <= 0 || delay >= delays - 1; }
+
+// Turning up and down is slower than to the side in many games, but not more than this many times (or the other way round): then one of the two is wrong.
+// BLACKTAIL (2026-12-20) had 0.19 degrees per count to the side saved with 0.017 up and down.
+constexpr double kMostApart = 5.0;
+inline bool SaneRatio(double side, double up) {
+    const double a = std::fabs(side), b = std::fabs(up);
+    return a > 0.0 && b > 0.0 && a <= kMostApart * b && b <= kMostApart * a;
+}
+
+struct ModelFit {
+    bool ok = false;  // false: no model has its best delay inside the range
+    AxisFit side, up;
+    float error = 1.0f;  // both axes together
+    int model = 0, delay = 0;
+};
+
+// The stick's fit: which of `models` response shapes and `delays` delays explains the turns best. step(i, vertical, model, delay) is turn i's stick step.
+// A turn counts for an axis when the stick clearly moved that way through model 0 at any delay, so every shape and delay is judged on the same turns (a
+// steeper curve gives smaller numbers and would otherwise be judged on fewer of them), and turning on after the release still counts.
+// First every pair by plain least squares, then only the best few shapes, near their best delay, with the worst turns left out (Fit), which costs a sort each.
+// A shape whose best delay is at an end of the range is left out, and so is the last shape of all (`corner`), the steepest curve with the slowest ramp: Village
+// (2026-12-20) saved exactly that with the longest delay. `keep_model` and `keep_delay` (the ones in use, -1: none) stay unless another is clearly better.
+template <typename Step>
+ModelFit FitModels(const float* yaws, const float* pitches, int n, int models, int delays, int corner, int64_t min_step, float trim, int keep_model, int keep_delay,
+                   const Step& step) {
+    constexpr int kMost = 256, kMostModels = 32, kTry = 4, kAround = 3;
+    constexpr float kKeep = 0.95f;
+    n = std::min(n, kMost);
+    models = std::min(models, kMostModels);
+    int used[2][kMost], count[2] = {};
+    float turns[2][kMost];
+    double all = 0.0;
+    for (int axis = 0; axis < 2; ++axis)
+        for (int i = 0; i < n; ++i) {
+            int64_t most = 0;
+            for (int j = 0; j < delays; ++j) most = std::max<int64_t>(most, std::llabs(step(i, axis != 0, 0, j)));
+            if (most < min_step) continue;
+            const float t = axis ? pitches[i] : yaws[i];
+            turns[axis][count[axis]] = t;
+            used[axis][count[axis]++] = i;
+            all += double(t) * t;
+        }
+    ModelFit best;
+    best.side.clear = count[0];
+    best.up.clear = count[1];
+    if (!(all > 0.0)) return best;
+    float plain[kMostModels];
+    int at[kMostModels], order[kMostModels];
+    for (int m = 0; m < models; ++m) {
+        plain[m] = 2.0f;
+        at[m] = 0;
+        order[m] = m;
+        for (int j = 0; j < delays; ++j) {
+            double rest = 0.0;
+            for (int axis = 0; axis < 2; ++axis) {
+                double ym = 0, mm = 0, yy = 0;
+                for (int k = 0; k < count[axis]; ++k) {
+                    const double s = step(used[axis][k], axis != 0, m, j), t = turns[axis][k];
+                    ym += t * s;
+                    mm += s * s;
+                    yy += t * t;
+                }
+                rest += mm > 0 ? std::max(0.0, yy - ym * ym / mm) : yy;
+            }
+            const float e = float(rest / all);
+            if (e < plain[m]) plain[m] = e, at[m] = j;
+        }
+    }
+    std::sort(order, order + models, [&](int a, int b) { return plain[a] < plain[b]; });
+    const auto fit = [&](int m, int j) {
+        ModelFit f;
+        f.model = m;
+        f.delay = j;
+        int32_t steps[kMost];
+        for (int axis = 0; axis < 2; ++axis) {
+            for (int k = 0; k < count[axis]; ++k) steps[k] = step(used[axis][k], axis != 0, m, j);
+            (axis ? f.up : f.side) = Fit(turns[axis], steps, count[axis], 0, trim);
+        }
+        const double yy = f.side.yy + f.up.yy;
+        f.error = yy > 0 ? float((f.side.rest + f.up.rest) / yy) : 1.0f;
+        f.ok = true;
+        return f;
+    };
+    ModelFit kept;
+    int tried = 0;
+    for (int o = 0; o < models && tried < kTry; ++o) {
+        const int m = order[o];
+        if (m == corner) continue;
+        ++tried;
+        ModelFit here;
+        for (int j = std::max(0, at[m] - kAround); j <= std::min(delays - 1, at[m] + kAround); ++j) {
+            const ModelFit f = fit(m, j);
+            if (!here.ok || f.error < here.error) here = f;
+        }
+        if (here.ok && !AtEnd(here.delay, delays) && (!best.ok || here.error < best.error)) best = here;
+    }
+    if (keep_model >= 0 && keep_model < models && keep_model != corner && !AtEnd(keep_delay, delays)) kept = fit(keep_model, keep_delay);
+    if (best.ok && kept.ok && kept.error * kKeep <= best.error) best = kept;
+    return best;
+}
+
 }  // namespace hsf::reflex2::flowfit

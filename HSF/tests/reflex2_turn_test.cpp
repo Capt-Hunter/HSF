@@ -4,6 +4,7 @@
 #include "../src/reflex2/camera.h"
 #include "../src/reflex2/camera_input.h"
 #include "../src/reflex2/feed.h"
+#include "../src/reflex2/lead_book.h"
 #include "../src/reflex2/mouse.h"
 #include "../src/reflex2/settings.h"
 
@@ -87,19 +88,29 @@ Result Guess(float a, float b, float c, double ahead, Input input, double stop, 
 // (`smooth`: how much of a frame's turn is left over from the frame before). `script`: the camera turns on its own while the mouse does something else.
 // Returns the average error of the turn 16.7 ms past the newest camera, in hundredths of a degree: as used, held back only, and the plain guess.
 struct Swing { double used = 0, held = 0, free = 0, by_input = 0; };
-Swing Hand(Input input, double late, double smooth, bool script, double noise_ms = 0) {
+// `curve`: the game raises the stick's push to this power (1: not at all).
+Swing Hand(Input input, double late, double smooth, bool script, double noise_ms = 0, double curve = 1) {
   static int64_t start = qpc_now() - Ms(300000);
   start += Ms(12000);
   const auto place = [](double ms) { const double t = ms / 1000; return 14 * std::sin(t * 4.1) + 6 * std::sin(t * 10.7 + 1) + 2 * std::sin(t * 23 + 2); };  // degrees
   static int64_t last_input = 0;
   static double sum = 0;
   double fed = -300, yaw = 0, rate = 0;
+  // A pushed stick: outside the dead zone, through the curve, at most 220 degrees a second.
+  const auto push = [&](double ms) { return std::clamp((place(ms) - place(ms - 1)) * 7, -1.0, 1.0); };
+  const auto curved = [&](double from, double to) {
+    double turned = 0;
+    for (double ms = from; ms < to; ms += 1) turned += std::copysign(std::pow(std::fabs(push(ms)), curve), push(ms)) * 0.22;
+    return turned;
+  };
   const auto feed = [&](double to) {
     for (; fed <= to; fed += 1) {
       const double speed = (place(fed) - place(fed - 1));  // degrees in this millisecond
       sum += speed * 25;                                   // 25 counts a degree
       if (input == Input::mouse) camera::record_mouse(start + Ms(fed), std::llround(sum), 0);
-      if (input == Input::stick) camera::add_stick(start + Ms(fed), int(std::clamp(speed * 200000, -32767.0, 32767.0)), 0);
+      const double held = push(fed);
+      if (input == Input::stick && curve > 1) camera::add_stick(start + Ms(fed), int(std::copysign(8689 + std::fabs(held) * (32767 - 8689), held)), 0);
+      else if (input == Input::stick) camera::add_stick(start + Ms(fed), int(std::clamp(speed * 200000, -32767.0, 32767.0)), 0);
     }
   };
   struct Kept { int64_t aim; float used, held, free; } kept{};
@@ -110,7 +121,7 @@ Swing Hand(Input input, double late, double smooth, bool script, double noise_ms
   for (int i = 0; i < 300; ++i) {
     const double t = i * frame + noise_ms * std::sin(i * 2.4);
     feed(t + 3);
-    const double fresh = i ? place(t - late) - place(t - frame - late) : 0;
+    const double fresh = !i ? 0 : curve > 1 ? curved(t - frame - late, t - late) : place(t - late) - place(t - frame - late);
     rate = smooth * rate + (1 - smooth) * fresh;
     yaw = script ? 20 * std::sin(i * 0.21) + 4 * std::sin(i * 0.5) : yaw + rate;
     const auto c = Cam(start + Ms(t), float(yaw));
@@ -163,6 +174,52 @@ double Follows(double hz, double late, double degrees, double own, bool stick, d
   return double(yes) / n;
 }
 
+// Draw ahead: the same hand, a game that answers 20 ms late, and its input moved ahead or not. How much is left to the warp 12.5 ms past the newest camera, and how far
+// the view that is shown is from the mouse's (degrees, on average).
+struct Led { double warp = 0, error = 0; };
+Led Ahead(bool on) {
+  static int64_t start = qpc_now() - Ms(150000);
+  start += Ms(12000);
+  const auto place = [](double ms) { const double t = ms / 1000; return 14 * std::sin(t * 4.1) + 6 * std::sin(t * 10.7 + 1) + 2 * std::sin(t * 23 + 2); };
+  constexpr double COUNTS = 25, LATE = 20, FRAME = 1000.0 / 60, AIM = 12.5;
+  static double base = 0;
+  static LeadBook book;
+  LeadRules rules;
+  rules.radians = 1 / COUNTS * RAD;
+  rules.ahead_ms = AIM;
+  double fed = -300;
+  const auto counts = [&](double ms) { return base + (place(ms) - place(-300)) * COUNTS; };
+  Led r;
+  int n = 0;
+  struct { bool on = false; double aim, yaw, drawn; } kept;
+  for (int i = 0; i < 400; ++i) {
+    const double t = i * FRAME;
+    for (; fed <= t + 3; fed += 1) {
+      camera::record_mouse(start + Ms(fed), std::llround(counts(fed)), 0);
+      const int64_t before = book.Lent(), want = on ? LeadTarget(rules, counts(fed) - counts(fed - 12), 12, before) : 0;
+      if (book.Take(want)) camera::record_lead(start + Ms(fed), before, want);
+    }
+    if (kept.on) {  // where the mouse has the camera at that moment, against what was shown
+      r.warp += std::fabs(kept.yaw);
+      r.error += std::fabs(kept.drawn + kept.yaw - place(kept.aim - LATE));
+      ++n;
+    }
+    const double drawn = place(t - LATE) + double(camera::lead_at(start + Ms(t - LATE))) / COUNTS;
+    const auto c = Cam(start + Ms(t), float(drawn));
+    camera::on_constants(c);
+    camera::MotionOptions options;
+    options.in_game = options.careful = true;
+    options.orbit = ORBIT;
+    camera::Motion m;
+    kept.on = i > 100 && camera::motion_at(c.input_qpc + Ms(AIM), camera::pose_of(c), true, m, options);
+    kept.aim = t + AIM, kept.yaw = m.yaw / RAD, kept.drawn = drawn;
+  }
+  if (const int64_t lent = book.Lent(); book.Take(0)) camera::record_lead(start + Ms(fed), lent, 0);  // the mouse rests
+  base = counts(400 * FRAME);
+  if (n) r.warp /= n, r.error /= n;
+  return r;
+}
+
 int main() {
   // First, as these are the oldest moments: the input history only goes forward.
   std::printf("The input that makes the next turn (errors in hundredths of a degree)\n");
@@ -173,7 +230,18 @@ int main() {
   better("a game that smooths the turn", Hand(Input::mouse, 10, 0.5, false), 0.6);
   better("uneven frames", Hand(Input::mouse, 30, 0, false, 4), 0.6);
   better("the stick, 30 ms late and smoothed", Hand(Input::stick, 30, 0.4, false), 0.7);
+  better("the stick through a curve, cubed, 30 ms late", Hand(Input::stick, 30, 0, false, 0, 3), 0.6);
+  Check(camera::answered().curve[0] >= 2, "  the curve is found", camera::answered().curve[0]);
   better("a camera that turns on its own: no worse", Hand(Input::mouse, 0, 0, true), 1.1);
+
+  std::printf("Draw ahead (degrees on average)\n");
+  g_settings.sens_auto = false;
+  g_settings.sens_yaw = 1 / 25.f;
+  const Led plain = Ahead(false), led = Ahead(true);
+  std::printf("  without: the warp turns %.3f, off by %.3f; with: %.3f, off by %.3f\n", plain.warp, plain.error, led.warp, led.error);
+  Check(led.warp < 0.55 * plain.warp, "the warp has about a third left to turn", led.warp / plain.warp);
+  Check(led.error < plain.error * 1.3 + 0.01, "and the view that is shown is as right as before", led.error / plain.error);
+  g_settings.sens_auto = true;
 
   std::printf("Menu or game (share of the time the player counts as turning the camera)\n");
   const auto share = [](const char* what, double got, double wanted) { Check(std::fabs(got - wanted) < 0.001, what, got); };

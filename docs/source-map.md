@@ -86,6 +86,10 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `reflex2/feed.h`, `reflex2/feed.cpp` | What the warp gets from the game: tags and constants from `sl_game`, DLSS calls from `ngx_input`, and the Reflex markers. |
 | `reflex2/hud_capture.h`, `reflex2/hud_capture.cpp` | Finds a game's picture before its HUD, for games that hand over no HUD-less picture. Ported from Reflex2Warp; HUDs on a layer of their own are HSF's addition. |
 | `reflex2/mouse.h`, `reflex2/mouse.cpp`, `reflex2/mouse_link.h`, `reflex2/mouse_reader.h`, `reflex2/mouse_reader.cpp` | Raw mouse motion, read by a second copy of the helper. |
+| `reflex2/flow_camera.h`, `reflex2/flow_camera.cpp`, `reflex2/flow_fit.h`, `reflex2/turn_view.h` | The camera measured from the picture's own motion, for games that hand over none: how far a mouse count or the stick turns it, how far it looks up or down, and its field of view. |
+| `reflex2/near_still.h` | How near something must be to turn with the camera (hands and weapon in first person), measured from the picture. |
+| `reflex2/hud_start.h`, `reflex2/hud_pairs.h` | Where in a frame the picture is copied before the HUD, and which copy before the HUD belongs to which copy with it. |
+| `reflex2/draw_ahead.h`, `reflex2/draw_ahead.cpp`, `reflex2/lead_book.h` | Draw ahead (off unless `Reflex2DrawAhead=1`, for tests): moves the game's own mouse input ahead by a guess, and takes it back to the count. After Draw Ahead by chasmlol and JeanueOW (MIT). |
 | `debug_view.h`, `debug_view.cpp` | The D3D12 DEPTH and MOTION views: exactly what DLSS-G was tagged with, drawn over the picture. |
 | `xmx.h`, `xmx.cpp` | XeMFG (EXPERIMENTAL, `FgEngine=xemfg`): the preflight of Intel's files, the hook on NVIDIA's NGX that gives each real frame to DLSS-G or XeMFG (the live switch), the older hook inside `nvngx_dlssg.dll` as the fallback, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
 | `anr.h`, `anr.cpp` | ANR FG (EXPERIMENTAL, `FgEngine=anr`): loads the player's own ANR files, sets them up in the background and hands them DLSS-G's calls from the hook in `xmx.cpp`. |

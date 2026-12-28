@@ -3,6 +3,7 @@
 // The warp's settings. The player has one switch (enabled); the rest are the values the original ships with, which Hunter tested in Witcher 3. Only the measured
 // mouse sensitivity is kept in HSF.ini, for the next start.
 #include <atomic>
+#include <cstdint>
 
 namespace hsf::reflex2 {
 
@@ -31,6 +32,7 @@ struct Settings {
     float test_yaw = 0.0f;    // degrees added to every warp (to see the warp and the HUD handling work)
 
     // Depth and third-person cameras (need the game's Streamline camera constants).
+    bool bring_depth = true;      // Reflex2BringDepth (HSF.ini, 1 on, 0 off): on HSF's own Streamline route the warp gets the frame's depth too
     bool use_depth = true;        // warp with the game's depth (parallax), not as if everything were far away
     int pivot_mode = 0;           // 0: estimated from the game's camera; 1: off (first person, turn around the camera); 2: manual
     float pivot_distance = 3.0f;  // manual: the camera turns around a point this far in front of it (game units)
@@ -83,6 +85,15 @@ struct Settings {
     // Reflex2HudPair: with frame generation, HSF also copies the picture right after the game's HUD draw (before its final pass). That copy and the
     // HUD-less one differ only by the HUD, even when a mod changes the colours in the final pass (DLSS 5 in RenoDX), so the HUD mask is exact.
     bool hud_pair = true;
+    // Reflex2HudPieces: HUD parts the game draws before a screen effect of its own are held still too (shaders.h kPieces).
+    bool hud_pieces = true;
+    // Reflex2HudFinder: on a picture in the game's own colours, only what stays on the screen while the camera turns is held still as HUD (shaders.h kHudSteady).
+    bool hud_finder = true;
+    // Reflex2DrawAhead: the game's mouse input is moved ahead by a guess, so the warp has less left to correct (draw_ahead.h). Off until it has run in a game.
+    bool draw_ahead = false;
+    // Reflex2Bend: HSF's own warp (shaders.h kBend), which stretches the scenery beside the character, the hands and the screen's edges instead of tearing it open, in
+    // place of NVIDIA's. Off until Hunter's eye has judged it.
+    bool bend = false;
     // Reflex2HudSafetyNet: with frame generation, when the frame and its HUD-less picture differ softly over much of the screen (a mod that changes the
     // picture after the HUD, such as DLSS 5 in RenoDX's "present" mode) and there is no pair, the HUD is not cut out: it moves with the warp, but no halos.
     bool hud_safety_net = true;
@@ -103,6 +114,9 @@ void save_sensitivity();
 // measured in. False when there is none or it is for another exe.
 bool load_flow_camera(float& yaw, float& pitch, int& delay_ms);
 void save_flow_camera(float yaw, float pitch, int delay_ms);
+// The vertical field of view it measured (degrees), 0 when there is none for this exe.
+float load_flow_view();
+void save_flow_view(float degrees);
 // The same for the right stick: degrees per unit of camera::stick_at, which of its models (curve * kStickRamps + ramp) and the game's delay for it.
 bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms);
 void save_flow_stick(float yaw, float pitch, int model, int delay_ms);

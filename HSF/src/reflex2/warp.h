@@ -117,6 +117,9 @@ public:
     // From the NGX hook, right after a successful DLSS evaluation on a game render thread.
     void on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,
                        bool inverted, int64_t camera_qpc = 0);
+    // HSF's own Streamline route, at the game's present: the depth of its frame `index`, readable as a shader resource on `queue`. `area`: the part in use
+    // (x, y, width, height), or nullptr. Copied for the warp of that frame's pictures.
+    void bring_depth(ID3D12CommandQueue* queue, ID3D12Resource* depth, bool inverted, uint32_t index, const uint32_t area[4]);
     // From the Streamline hook: the game's depth and HUD-less colour.
     void on_sl_tag(const SlTag& tag);
     // A HUD-less picture valid only now (game render threads). `state` is the source's D3D12_RESOURCE_STATES at that point of the list; `extent` (top, left,
@@ -130,7 +133,17 @@ public:
 
     // The picture the game's last pass to the screen reads when its colours are not the frame's (an HDR picture, say): right before the HUD draws onto
     // it (with_hud false) and right before that pass (true), both for the game's frame `game_frame`. The two differ only by the HUD (kForeign).
-    bool capture_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint64_t game_frame, bool with_hud);
+    bool capture_foreign(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state, uint64_t game_frame, bool with_hud, uint64_t key = 0);
+    // `key`: the group of draws the copy is made before (hud_start.h), 0: by the simpler rule.
+    // The copy before the HUD on this list turned out too early (the picture was drawn over after it).
+    void cancel_foreign(ID3D12GraphicsCommandList* list);
+    // HUD pieces drawn before the draw that copy_skip lets into the copy before the HUD (a screen effect): the back buffer right before the first of them
+    // (`with_pieces` false) and right before that effect (true), on one list (shaders.h kPieces).
+    bool capture_pieces(ID3D12GraphicsCommandList* list, ID3D12Resource* back_buffer, uint32_t state, uint64_t game_frame, bool with_pieces);
+    // The game sends `list` to its queue: the copies above on it now have an order.
+    void list_sent(ID3D12GraphicsCommandList* list);
+    // HSF's own Streamline route: the game shows its frame `index` now, so the lists sent since the last one are that frame's.
+    void frame_shown(uint32_t index);
 
     // The overlays drawn after ReShade's effects (HSF's menu and overlay, ReShade's menu): the back buffer of a real frame at ReShade's finish_effects
     // (overlay_before) and once ReShade drew its overlay, at reshade_present (overlay_after), on HSF's own command lists run on the game's `queue` (native) after ReShade's queued work. Where the two
@@ -151,6 +164,8 @@ public:
     WarpStatus status() const;
 
 private:
+    void copy_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h, bool inverted, int64_t camera_qpc,
+                    uint32_t game_frame, bool brought);
     void frame_at(reshade::api::command_queue* rqueue, ID3D12CommandQueue* native_queue, ID3D12Device* native_device, ID3D12Resource* back_buffer,
                   uint32_t back_buffer_state);
 };

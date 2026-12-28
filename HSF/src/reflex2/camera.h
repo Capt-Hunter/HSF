@@ -27,6 +27,11 @@ struct FrameCam {
     bool position_ok = false;
     float vfov = 0.0f, aspect = 0.0f;  // radians; width / height (0: unknown)
     float pitch = 0.0f;                // radians above the world's horizontal plane
+    // HSF's flow camera: `pitch` only adds up the mouse, right as a difference between frames. This is how far the camera really looks up, measured from the
+    // picture (turn_view.h; 0 until measured). view_pitch() is the one a picture is turned with.
+    bool level_known = false;
+    float level = 0.0f;
+    float view_pitch() const { return level_known ? level : pitch; }
     int up_axis = 1;                   // the world's up axis (1: y, 2: z)
     int64_t input_qpc = 0;             // when the frame read its input (its Reflex marker), else when its constants arrived
     int64_t input_delay = 0;           // the picture shows the mouse this long before input_qpc (HSF's flow camera measures the game's delay), else 0
@@ -34,6 +39,8 @@ struct FrameCam {
     bool depth_ok = false;
     float lin_a = 0.0f, lin_b = 0.0f;
     float near_dist = 0.0f;  // view distance of the near plane
+    float lead_yaw = 0.0f;   // Draw ahead turned this camera so much further to the right than the mouse says (radians)
+    float near_still = 0.0f; // HSF's flow camera: what is nearer than this turns with the camera (near_still.h), 0: nothing, or not known
     int inverted = -1;       // the game's depth is reversed (-1 unknown)
     // Compare the game's motion vectors to static scenery projected into the previous frame.
     bool motion_ok = false;
@@ -129,7 +136,8 @@ struct Motion {
 // What was learned about how the camera answers the input in use (turn_model.h), for the log: to the side and up.
 struct Answered {
     bool stick = false, ok[2] = {};
-    float lag_ms[2] = {}, carry[2] = {}, share[2] = {}, gain[2] = {};  // gain: degrees per mouse count
+    float lag_ms[2] = {}, carry[2] = {}, share[2] = {}, gain[2] = {};  // gain: degrees per mouse count, or a second at full stick
+    int curve[2] = {}, ramp_ms[2] = {};  // the stick's response curve (0: the plain stick) and ramp it goes by
 };
 Answered answered();
 
@@ -150,6 +158,10 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
 // Mouse history: raw counts with the time they were read (the late-latch thread records them), so the
 // presenter can aim at where the mouse was a moment ago.
 void record_mouse(int64_t qpc, int64_t x, int64_t y);
+// Draw ahead (draw_ahead.h): the counts to the right the game was lent on top of the mouse's, `before` until now, `after` from now on. lead_at: those at a moment; the
+// game's own count of the mouse is mouse_at plus this.
+void record_lead(int64_t qpc, int64_t before, int64_t after);
+int64_t lead_at(int64_t qpc);
 // Reads the right stick for the same purpose; called with every mouse sample, reads about every 4 ms.
 void record_stick(int64_t qpc);
 void add_stick(int64_t qpc, int x, int y);  // one reading (-32768 to 32767)

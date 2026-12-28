@@ -4,7 +4,7 @@
 // so each frame's camera is the mouse counts at its Reflex input marker times the game's sensitivity. The sensitivity is measured from the optical flow HSF
 // already reads (LaunchPad): how far the middle of the picture moved between two frames against how far the mouse moved between them. While the mouse moves
 // and the picture does not (a menu with its own cursor), the camera stands still, and the warp then pauses as it does for such menus in other games.
-// Turns made without the mouse (a gamepad) are not seen yet. No depth and no position: the warp turns the picture only.
+// The right stick has a measurement of its own. There is no position, and the near plane of the depth is a guess: the warp turns the picture only.
 #include <cstdint>
 
 struct ID3D12Device;
