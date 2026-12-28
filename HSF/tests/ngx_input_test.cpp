@@ -139,6 +139,37 @@ void ReadFirst(Gpu& gpu, ID3D12Resource* texture, void* out, size_t bytes) {
   readback->Unmap(0, nullptr);
 }
 
+// Counts what is set on one command list, through a method table of its own.
+struct HeapWatch {
+  static constexpr int SET_PIPELINE = 25, SET_HEAPS = 28, SET_ROOT = 29;
+  static inline void* table[60];
+  static inline void** real = nullptr;
+  static inline int calls = 0;
+  static void STDMETHODCALLTYPE OnPipeline(ID3D12GraphicsCommandList* self, ID3D12PipelineState* state) {
+    ++calls;
+    reinterpret_cast<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*)>(real[SET_PIPELINE])(self, state);
+  }
+  static void STDMETHODCALLTYPE OnHeaps(ID3D12GraphicsCommandList* self, UINT count, ID3D12DescriptorHeap* const* heaps) {
+    ++calls;
+    reinterpret_cast<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*)>(real[SET_HEAPS])(self, count, heaps);
+  }
+  static void STDMETHODCALLTYPE OnRoot(ID3D12GraphicsCommandList* self, ID3D12RootSignature* root) {
+    ++calls;
+    reinterpret_cast<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*)>(real[SET_ROOT])(self, root);
+  }
+  ID3D12GraphicsCommandList* list;
+  explicit HeapWatch(ID3D12GraphicsCommandList* on) : list(on) {
+    real = *reinterpret_cast<void***>(list);
+    std::memcpy(table, real, sizeof(table));
+    table[SET_PIPELINE] = reinterpret_cast<void*>(&OnPipeline);
+    table[SET_HEAPS] = reinterpret_cast<void*>(&OnHeaps);
+    table[SET_ROOT] = reinterpret_cast<void*>(&OnRoot);
+    calls = 0;
+    *reinterpret_cast<void***>(list) = table;
+  }
+  ~HeapWatch() { *reinterpret_cast<void***>(list) = real; }
+};
+
 bool Near(float a, float b) { return std::fabs(a - b) < 1e-5f; }
 // Two sources of DLSS calls whose lists do not come from one device object, taking turns, as in a game where some of the calls come on ReShade's wrapped lists and
 // some on the driver's own (seen with ReShade 6.8: HSF's descriptor heap, made on the one, crashed the driver on the other). WARP stands in for the second device.
@@ -337,7 +368,12 @@ int main() {
 
   hsf::ngx::Frame frame;
   Check(!hsf::ngx::Latest(&frame), "nothing before the first call");
-  hsf::ngx::Capture(gpu.list.Get(), &block);
+  {
+    // A game crashed in the driver on the descriptor table HSF set there.
+    HeapWatch watch(gpu.list.Get());
+    hsf::ngx::Capture(gpu.list.Get(), &block);
+    Check(HeapWatch::calls == 0, "depth with stencil: no descriptor heap, root signature or pipeline set on the game's list");
+  }
   gpu.Run();
   Check(hsf::ngx::Latest(&frame), "the call is taken");
   Check(frame.width == 640 && frame.height == 360, "the part in use is the render size, not the texture");
@@ -424,7 +460,11 @@ int main() {
     snprintf(what, sizeof(what), "%s depth %.2f comes through the conversion", u.name, u.value);
     Check(std::fabs(read_unorm - u.value) < u.tolerance, what);
     // A second frame on the same texture reuses the pass and still reads right.
-    hsf::ngx::Capture(gpu.list.Get(), &block);
+    {
+      HeapWatch watch(gpu.list.Get());
+      hsf::ngx::Capture(gpu.list.Get(), &block);
+      Check(HeapWatch::calls == 3, "the shader path is seen setting its heap, root signature and pipeline (the watch works)");
+    }
     gpu.Run();
     hsf::ngx::Latest(&frame);
     read_unorm = -1.f;

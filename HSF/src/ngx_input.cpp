@@ -90,6 +90,9 @@ struct Copies {
   UINT height = 0;
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+  // For 32-bit depth with stencil (DepthPlaneCopies): its depth plane goes through this buffer into `depth`.
+  Microsoft::WRL::ComPtr<ID3D12Resource> plane;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT plane_layout{};
   std::unique_ptr<depthfit::Pass> convert;  // for depth that is not copied but converted (DepthConverts), with `depth` its result
   uint64_t used = 0;  // g_serial when last recorded into
 };
@@ -132,12 +135,26 @@ DXGI_FORMAT TypedMotion(DXGI_FORMAT format) {
 }
 
 // Depth that can be copied straight to R32_FLOAT. Depth with stencil (D32_FLOAT_S8X24 and its family) is not here: a copy of its first plane into
-// R32_FLOAT came out all 0 in BLACKTAIL, so it goes through the conversion shader, which reads its depth plane as R32_FLOAT_X8X24.
+// R32_FLOAT came out all 0 in BLACKTAIL, as the two are not in one copy family. It goes through a buffer instead (DepthPlaneCopies).
 bool DepthCopies(DXGI_FORMAT format) {
   switch (format) {
     case DXGI_FORMAT_D32_FLOAT:
     case DXGI_FORMAT_R32_FLOAT:
     case DXGI_FORMAT_R32_TYPELESS:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// 32-bit depth with stencil. Its depth plane is plain 32-bit floats once in a buffer, and a buffer can be copied into R32_FLOAT. Two copies and no shader, so HSF
+// sets no descriptor heap, root signature or pipeline on the game's list: in one game (ReShade 6.8) NVIDIA's driver had no heap on that list at the ninth DLSS call,
+// though HSF had just set one, and crashed on the descriptor table. Why it had none is not known.
+bool DepthPlaneCopies(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
       return true;
     default:
       return false;
@@ -152,9 +169,6 @@ bool DepthConverts(DXGI_FORMAT format) {
     case DXGI_FORMAT_R24G8_TYPELESS:
     case DXGI_FORMAT_D16_UNORM:
     case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
       return true;
     default:
       return false;
@@ -188,6 +202,20 @@ bool MakeCopies(ID3D12Device* device, const D3D12_RESOURCE_DESC& motion, const D
     desc.Height = depth.Height;
     desc.Format = DXGI_FORMAT_R32_FLOAT;
     hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, READABLE, nullptr, IID_PPV_ARGS(&out.depth));
+    if (SUCCEEDED(hr) && DepthPlaneCopies(depth.Format)) {
+      // The layout of the copy's own texture: the depth plane has the same 4 bytes a texel.
+      UINT64 bytes = 0;
+      device->GetCopyableFootprints(&desc, 0, 1, 0, &out.plane_layout, nullptr, nullptr, &bytes);
+      D3D12_RESOURCE_DESC buffer{};
+      buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      buffer.Width = bytes;
+      buffer.Height = 1;
+      buffer.DepthOrArraySize = 1;
+      buffer.MipLevels = 1;
+      buffer.SampleDesc.Count = 1;
+      buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out.plane));
+    }
   }
   if (FAILED(hr)) {
     Line("NGX: copies of %llux%u and %llux%u not made: 0x%08lx", motion.Width, motion.Height, depth.Width, depth.Height, hr);
@@ -199,7 +227,7 @@ bool MakeCopies(ID3D12Device* device, const D3D12_RESOURCE_DESC& motion, const D
   out.height = motion.Height;
   out.motion_format = motion.Format;
   Line("NGX: vectors %llux%u format %u, depth %llux%u format %u%s", motion.Width, motion.Height, static_cast<unsigned>(motion.Format), depth.Width, depth.Height, static_cast<unsigned>(depth.Format),
-       out.convert != nullptr ? ", converted to R32_FLOAT by a shader" : "");
+       out.convert != nullptr ? ", converted to R32_FLOAT by a shader" : out.plane != nullptr ? ", its depth plane copied through a buffer" : "");
   return true;
 }
 
@@ -225,6 +253,28 @@ void CopyOn(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resou
   list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
   Barrier(list, copy, D3D12_RESOURCE_STATE_COPY_DEST, READABLE);
   Barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, GAME_STATE);
+}
+
+// The depth plane of source, through the buffer, into the whole of copies.depth. Source goes back as it was, the buffer back to COMMON.
+void CopyPlaneOn(ID3D12GraphicsCommandList* list, ID3D12Resource* source, const Copies& copies) {
+  Barrier(list, source, GAME_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Barrier(list, copies.plane.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION texture{}, buffer{};
+  texture.pResource = source;
+  texture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;  // subresource 0: the depth plane
+  buffer.pResource = copies.plane.Get();
+  buffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  buffer.PlacedFootprint = copies.plane_layout;
+  buffer.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_TYPELESS;
+  list->CopyTextureRegion(&buffer, 0, 0, 0, &texture, nullptr);
+  Barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, GAME_STATE);
+  Barrier(list, copies.plane.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Barrier(list, copies.depth.Get(), READABLE, D3D12_RESOURCE_STATE_COPY_DEST);
+  texture.pResource = copies.depth.Get();
+  buffer.PlacedFootprint = copies.plane_layout;
+  list->CopyTextureRegion(&texture, 0, 0, 0, &buffer, nullptr);
+  Barrier(list, copies.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, READABLE);
+  Barrier(list, copies.plane.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 }
 
 std::atomic<const Watch*> g_watch{nullptr};
@@ -365,7 +415,7 @@ bool Record(ID3D12GraphicsCommandList* list, const Parameter* parameters, Frame&
   if (motion_desc.SampleDesc.Count > 1 || depth_desc.SampleDesc.Count > 1) return false;
 
   Lock lock;
-  if (!DepthCopies(depth_desc.Format) && !DepthConverts(depth_desc.Format)) {
+  if (!DepthCopies(depth_desc.Format) && !DepthPlaneCopies(depth_desc.Format) && !DepthConverts(depth_desc.Format)) {
     if (g_refused_format != static_cast<uint32_t>(depth_desc.Format)) Line("NGX: depth format %u cannot be copied, so this game stays on flow", static_cast<unsigned>(depth_desc.Format));
     g_refused_format = static_cast<uint32_t>(depth_desc.Format);
     return false;
@@ -380,7 +430,7 @@ bool Record(ID3D12GraphicsCommandList* list, const Parameter* parameters, Frame&
   if (set < 0) set = g_copies[0].device == nullptr ? 0 : 1 - g_copies_last;
   Copies& copies = g_copies[set];
   if (copies.device != device || copies.width != motion_desc.Width || copies.height != motion_desc.Height || copies.motion_format != motion_desc.Format ||
-      copies.depth_format != depth_desc.Format || (copies.convert != nullptr) != Converted(depth_desc.Format) || copies.depth->GetDesc().Width != depth_desc.Width || copies.depth->GetDesc().Height != depth_desc.Height) {
+      copies.depth_format != depth_desc.Format || (copies.convert != nullptr) != Converted(depth_desc.Format) || (copies.plane != nullptr) != (DepthPlaneCopies(depth_desc.Format) && !Converted(depth_desc.Format)) || copies.depth->GetDesc().Width != depth_desc.Width || copies.depth->GetDesc().Height != depth_desc.Height) {
     Copies made;
     if (!MakeCopies(device.Get(), motion_desc, depth_desc, made)) return false;
     if (g_copies[1 - set].device != nullptr && copies.device == nullptr) Line("NGX: the game's DLSS calls come from two device objects (ReShade's wrapper and the driver's own?): HSF keeps copies for each");
@@ -396,6 +446,7 @@ bool Record(ID3D12GraphicsCommandList* list, const Parameter* parameters, Frame&
   // The game's depth is in NGX's state, which a compute shader reads. The pass sets HSF's descriptor heap and compute state on the game's list; that is
   // fine before the call, which sets its own (the DLSS guide has the game set its state again after the call).
   if (copies.convert != nullptr) copies.convert->Record(list, static_cast<UINT>(g_serial % CONVERT_FRAMES), depth);
+  else if (copies.plane != nullptr) CopyPlaneOn(list, depth, copies);
   else CopyOn(list, depth, copies.depth.Get());
 
   Frame f;
