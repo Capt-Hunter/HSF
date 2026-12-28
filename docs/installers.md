@@ -77,6 +77,7 @@ HSF's REFLEX 2 needs NVIDIA's `nvngx_latewarp.dll`. HSF never ships it: the play
 
 ## 5. Updates
 
+- Leave a folder `HSF_anr` alone: it holds the player's own copy of Apex Compute's ANR FG. HSF never ships it, and an installer must not put it in HSF's own package.
 - Replace every file from the zip at once. The add-on and `hsf-dlssg-helper64.exe` talk over a shared block with a version number, and a helper from another release refuses to run.
 - Replace `HSF.ini` with the clean one from the zip. HSF sets itself up again on the first launch, and a few DirectX 12 games may ask for one restart.
 - Install only while the game is closed: a running game locks the add-on file.

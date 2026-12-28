@@ -16,7 +16,18 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
-> **Status:** preview (0.13). HSF runs in a wide range of games across DX9, DX11, DX12, Vulkan and OpenGL (experimental), from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+> **Status:** preview (0.14). HSF runs in a wide range of games across DX9, DX11, DX12, Vulkan and OpenGL (experimental), from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
+
+## New in 0.14
+
+- **ANR, a third frame generation engine (EXPERIMENTAL).** Apex Compute's neural frame generation, 2x to 6x, next to DLSS-G and XeMFG. HSF does not ship it: get their ANR FG zip from [their page](https://github.com/apex-compute/ANR/releases) and unpack it into a folder `HSF_anr` next to `HSF.ini`. Do not run its installer. Built on what [Bish-Mikh](https://github.com/Bish-Mikh/HSF) worked out.
+- **Switch engines while you play.** DLSS-G, XeMFG and ANR change at once in the FG ENGINE row, with no restart. The few games that do not allow it say so in the menu.
+- **DirectX 12 games work from the first launch.** A few still ask for one restart.
+- **Reflex 2 (BETA): steadier.** The HUD stays still in more games, turning no longer tilts the picture, and the mouse is measured better. It still needs your own `nvngx_latewarp.dll`.
+- **PROTECT GAME HUD** is now in the main menu, and works with the game's own frame generation off.
+- **Fixes.** No more driver crash or broken geometry in games that run DLSS on async compute. No more freeze on a black screen in games with their own frame generation. No more crash at start-up when HSF looks for DLSS-G (Death Stranding). Frame generation works in games where ReShade runs no effect. Smoother frames in DirectX 12 games where HSF brings its own Streamline.
+
+Full patch notes are on the [0.14 release](https://github.com/Capt-Hunter/HSF/releases/tag/v0.14).
 
 ## New in 0.13
 
@@ -64,7 +75,7 @@ Thanks to nefh, ImDreamt and dashdogy, whose open-source work the unlocks and Xe
 - **The best motion it can find.** When a game runs DLSS, HSF uses the game's own motion vectors and depth. In DirectX 11 games that a [Luma](https://github.com/Filoppi/Luma-Framework) mod adds DLSS to, it reads what Luma hands to DLSS. Every other game gets optical flow from a ReShade effect, which HSF combines with the game's depth and cleans up.
 - **Its own menu.** A tab in ReShade for the multiplier, FPS cap, Reflex, motion source, HUD protection and three overlays.
 - **HSF Monitor.** A pop-out window for a second monitor, full screen if you like: the game's numbers, your PC's load and temperatures, and HSF's controls.
-- **A second engine, EXPERIMENTAL.** XeMFG runs Intel's XeSS frame generation inside DLSS-G, on every route. Intel's files come with the zip; see the [user guide](docs/user-guide.md).
+- **Two more engines, EXPERIMENTAL.** XeMFG runs Intel's XeSS frame generation inside DLSS-G, on every route; Intel's files come with the zip. ANR is Apex Compute's neural frame generation; you bring its files. Switch between them while you play; see the [user guide](docs/user-guide.md).
 - **Reflex 2 Frame Warp, BETA.** In DirectX 12 games HSF turns each picture, generated ones included, to your newest mouse or controller input right before it is shown. Bring your own `nvngx_latewarp.dll`; see the [user guide](docs/user-guide.md).
 
 ## What you need
@@ -165,6 +176,7 @@ Pull requests and bug reports are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md
 ### Contributors
 
 - [RankFTW](https://github.com/RankFTW): the bring-in route keeps a game's own DLSS, and uses its full-size vectors ([#1](https://github.com/Capt-Hunter/HSF/pull/1)); the KEYBINDS section ([#2](https://github.com/Capt-Hunter/HSF/pull/2)); the OVERLAY CORNER key ([#7](https://github.com/Capt-Hunter/HSF/pull/7)).
+- [kanoka519](https://github.com/kanoka519): DirectX 11 games where another tool wraps the graphics device ([#36](https://github.com/Capt-Hunter/HSF/pull/36)).
 - [Theivedd](https://github.com/Theivedd): the fix for the Vulkan crash with RenoDX HDR mods ([#8](https://github.com/Capt-Hunter/HSF/pull/8)), and test fixes for newer NVIDIA drivers ([#10](https://github.com/Capt-Hunter/HSF/pull/10)).
 
 ### Thanks
