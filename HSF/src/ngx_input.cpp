@@ -84,16 +84,23 @@ CreateFn g_real_create = nullptr;
 constexpr UINT CONVERT_FRAMES = 16;
 
 struct Copies {
+  ComPtr<ID3D12Device> device;  // the one the list gave: ReShade's wrapper for a wrapped list, the driver's own for a bare one
   ComPtr<ID3D12Resource> motion, depth;
   UINT64 width = 0;
   UINT height = 0;
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
   std::unique_ptr<depthfit::Pass> convert;  // for depth that is not copied but converted (DepthConverts), with `depth` its result
+  uint64_t used = 0;  // g_serial when last recorded into
 };
 
 SRWLOCK g_lock = SRWLOCK_INIT;  // guards everything from here to the hooks
-Copies g_copies;
+// One set per device object the game's lists give. A game can make some DLSS calls on ReShade's wrapped lists and some on bare ones, and the two do not mix:
+// ReShade 6.8 takes every descriptor heap set on its list for one of its own, so a heap from the bare device ended as no heap at all, and NVIDIA's driver crashed
+// on the descriptor table after it. Two sets and not one, so nothing is made again when the calls take turns.
+Copies g_copies[2];
+constexpr uint64_t COPIES_IDLE = 600;  // frames after which a set nobody records into is let go: the game may have dropped that device
+int g_copies_last = 0;  // the set used last: a third device replaces the other one
 Frame g_frame;
 bool g_have_frame = false;
 uint64_t g_serial = 0;
@@ -186,6 +193,7 @@ bool MakeCopies(ID3D12Device* device, const D3D12_RESOURCE_DESC& motion, const D
     Line("NGX: copies of %llux%u and %llux%u not made: 0x%08lx", motion.Width, motion.Height, depth.Width, depth.Height, hr);
     return false;
   }
+  out.device = device;
   out.depth_format = depth.Format;
   out.width = motion.Width;
   out.height = motion.Height;
@@ -366,26 +374,33 @@ bool Record(ID3D12GraphicsCommandList* list, const Parameter* parameters, Frame&
   const call::DlssCall c = call::Read(parameters, g_created, static_cast<uint32_t>(motion_desc.Width), motion_desc.Height);
   if (!g_main.Take(c.Area(), ++g_calls)) return false;
 
-  if (g_copies.motion == nullptr || g_copies.width != motion_desc.Width || g_copies.height != motion_desc.Height || g_copies.motion_format != motion_desc.Format ||
-      g_copies.depth_format != depth_desc.Format || (g_copies.convert != nullptr) != Converted(depth_desc.Format) || g_copies.depth->GetDesc().Width != depth_desc.Width || g_copies.depth->GetDesc().Height != depth_desc.Height) {
-    ComPtr<ID3D12Device> device;
-    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+  ComPtr<ID3D12Device> device;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+  int set = g_copies[0].device == device ? 0 : g_copies[1].device == device ? 1 : -1;
+  if (set < 0) set = g_copies[0].device == nullptr ? 0 : 1 - g_copies_last;
+  Copies& copies = g_copies[set];
+  if (copies.device != device || copies.width != motion_desc.Width || copies.height != motion_desc.Height || copies.motion_format != motion_desc.Format ||
+      copies.depth_format != depth_desc.Format || (copies.convert != nullptr) != Converted(depth_desc.Format) || copies.depth->GetDesc().Width != depth_desc.Width || copies.depth->GetDesc().Height != depth_desc.Height) {
     Copies made;
     if (!MakeCopies(device.Get(), motion_desc, depth_desc, made)) return false;
-    if (g_copies.motion != nullptr) g_old.push_back({std::move(g_copies), g_serial});
-    g_copies = std::move(made);
+    if (g_copies[1 - set].device != nullptr && copies.device == nullptr) Line("NGX: the game's DLSS calls come from two device objects (ReShade's wrapper and the driver's own?): HSF keeps copies for each");
+    if (copies.motion != nullptr) g_old.push_back({std::move(copies), g_serial});
+    copies = std::move(made);
   }
+  copies.used = g_serial;
+  g_copies_last = set;
+  if (Copies& other = g_copies[1 - set]; other.device != nullptr && g_serial - other.used > COPIES_IDLE) other = {};
   while (!g_old.empty() && g_serial - g_old.front().serial > 16) g_old.erase(g_old.begin());
 
-  CopyOn(list, motion, g_copies.motion.Get());
+  CopyOn(list, motion, copies.motion.Get());
   // The game's depth is in NGX's state, which a compute shader reads. The pass sets HSF's descriptor heap and compute state on the game's list; that is
   // fine before the call, which sets its own (the DLSS guide has the game set its state again after the call).
-  if (g_copies.convert != nullptr) g_copies.convert->Record(list, static_cast<UINT>(g_serial % CONVERT_FRAMES), depth);
-  else CopyOn(list, depth, g_copies.depth.Get());
+  if (copies.convert != nullptr) copies.convert->Record(list, static_cast<UINT>(g_serial % CONVERT_FRAMES), depth);
+  else CopyOn(list, depth, copies.depth.Get());
 
   Frame f;
-  f.motion = g_copies.motion.Get();
-  f.depth = g_copies.depth.Get();
+  f.motion = copies.motion.Get();
+  f.depth = copies.depth.Get();
   f.x = c.x;
   f.y = c.y;
   f.width = c.width;
@@ -758,7 +773,7 @@ void Stop(bool process_exiting) {
   Lock lock;
   g_have_frame = false;
   g_frame = {};
-  g_copies = {};
+  for (Copies& copies : g_copies) copies = {};
   g_old.clear();
 }
 

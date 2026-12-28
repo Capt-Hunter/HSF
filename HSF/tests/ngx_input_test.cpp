@@ -2,6 +2,7 @@
 // Nothing here renders DLSS: the real call is made once with nothing set up, only to see it comes back through the hook. Run: ngx_input_test
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <cmath>
@@ -139,9 +140,96 @@ void ReadFirst(Gpu& gpu, ID3D12Resource* texture, void* out, size_t bytes) {
 }
 
 bool Near(float a, float b) { return std::fabs(a - b) < 1e-5f; }
+// Two sources of DLSS calls whose lists do not come from one device object, taking turns, as in a game where some of the calls come on ReShade's wrapped lists and
+// some on the driver's own (seen with ReShade 6.8: HSF's descriptor heap, made on the one, crashed the driver on the other). WARP stands in for the second device.
+void TestTwoDevices() {
+  ComPtr<IDXGIFactory4> factory;
+  ComPtr<IDXGIAdapter> warp;
+  CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
+  if (factory == nullptr || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))) {
+    Check(false, "two devices: WARP is there");
+    return;
+  }
+  struct Side {
+    Gpu gpu;
+    ComPtr<ID3D12Resource> motion, depth;
+    ComPtr<ID3D12DescriptorHeap> dsv;
+    float value;
+  } sides[2];
+  sides[0].value = 0.25f;
+  sides[1].value = 0.5f;
+  for (int i = 0; i < 2; ++i) {
+    Side& s = sides[i];
+    Gpu& g = s.gpu;
+    Check(SUCCEEDED(D3D12CreateDevice(i == 0 ? nullptr : warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g.device))), "two devices: device");
+    if (g.device == nullptr) return;
+    const D3D12_COMMAND_QUEUE_DESC queue{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    g.device->CreateCommandQueue(&queue, IID_PPV_ARGS(&g.queue));
+    g.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.allocator));
+    g.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.allocator.Get(), nullptr, IID_PPV_ARGS(&g.list));
+    g.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence));
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 2288;
+    desc.Height = 960;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+    g.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&s.motion));
+    desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    D3D12_CLEAR_VALUE clear{};
+    clear.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    clear.DepthStencil.Depth = s.value;
+    g.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear, IID_PPV_ARGS(&s.depth));
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+    g.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&s.dsv));
+    D3D12_DEPTH_STENCIL_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    g.device->CreateDepthStencilView(s.depth.Get(), &view, s.dsv->GetCPUDescriptorHandleForHeapStart());
+    g.list->ClearDepthStencilView(s.dsv->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, s.value, 0, 0, nullptr);
+    BarrierOf(g.list.Get(), s.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g.Run();
+  }
+  ID3D12Resource* first_copy[2] = {};
+  bool same_copy = true;
+  for (int round = 0; round < 6; ++round) {
+    Side& s = sides[round % 2];
+    Block block;
+    block.resources["MotionVectors"] = s.motion.Get();
+    block.resources["Depth"] = s.depth.Get();
+    block.uints["DLSS.Feature.Create.Flags"] = (1 << 1) | (1 << 3);
+    block.uints["DLSS.Render.Subrect.Dimensions.Width"] = 2288;
+    block.uints["DLSS.Render.Subrect.Dimensions.Height"] = 960;
+    hsf::ngx::Frame before, frame;
+    hsf::ngx::Latest(&before);
+    hsf::ngx::Capture(s.gpu.list.Get(), &block);
+    s.gpu.Run();
+    char what[120];
+    snprintf(what, sizeof(what), "two devices, call %d: taken", round);
+    const bool taken = hsf::ngx::Latest(&frame) && frame.serial > before.serial;
+    Check(taken, what);
+    ComPtr<ID3D12Device> made_on;
+    if (taken) frame.depth->GetDevice(IID_PPV_ARGS(&made_on));
+    snprintf(what, sizeof(what), "two devices, call %d: the copy is from the list's own device", round);
+    Check(made_on != nullptr && made_on == s.gpu.device, what);
+    if (made_on != s.gpu.device) return;
+    float depth = 0.f;
+    ReadFirst(s.gpu, frame.depth, &depth, sizeof(depth));
+    snprintf(what, sizeof(what), "two devices, call %d: its depth comes through (%.2f)", round, depth);
+    Check(Near(depth, s.value), what);
+    if (first_copy[round % 2] == nullptr) first_copy[round % 2] = frame.depth;
+    same_copy = same_copy && first_copy[round % 2] == frame.depth;
+  }
+  Check(same_copy, "two devices: each keeps its copies, nothing is made again on a change of turns");
+}
 }  // namespace
 
 int main() {
+  setvbuf(stdout, nullptr, _IONBF, 0);  // the last line is still seen when a call takes the process down
   hsf::ngx::Start(&Print);
 
   // 1. The real DLL of this driver: does the hook accept how its calls start, and does a call come back through it?
@@ -356,6 +444,8 @@ int main() {
   gpu.Run();
   hsf::ngx::Latest(&frame);
   Check(frame.serial == last, "depth in a format that cannot be read is refused");
+
+  TestTwoDevices();
 
   Check(gpu.device->GetDeviceRemovedReason() == S_OK, "the device is fine");
   hsf::ngx::Stop(false);
