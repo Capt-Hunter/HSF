@@ -112,4 +112,9 @@ struct Stats {
 };
 Stats GetStats();
 
+// What to show as `shown_per_real` after asking DLSS-G again. A new frame count makes DLSS-G start over, and for up to half a second it says 1 or 0:
+// the number from before stays until then, so the overlay does not flash NOT GENERATING at each pick.
+constexpr uint64_t NEW_COUNT_SETTLES_MS = 1000;
+constexpr uint32_t ShownPerReal(uint32_t before, uint32_t now, uint64_t ms_since_new_count) { return now <= 1 && ms_since_new_count < NEW_COUNT_SETTLES_MS ? before : now; }
+
 }  // namespace hsf::slbring

@@ -38,6 +38,14 @@ bool FakeFocus() {
 }
 }  // namespace
 
+// The frames shown per real one, around a new multiplier.
+using hsf::slbring::ShownPerReal;
+static_assert(ShownPerReal(2, 6, 100) == 6, "a new count shows as soon as DLSS-G says it");
+static_assert(ShownPerReal(6, 2, 100) == 2, "a lower one too");
+static_assert(ShownPerReal(2, 1, 300) == 2 && ShownPerReal(2, 0, 300) == 2, "while DLSS-G starts over the number stays");
+static_assert(ShownPerReal(6, 1, 1000) == 1, "but not when it stays without frames");
+static_assert(ShownPerReal(6, 1, 0xFFFFFFFF) == 1, "nor when no new count was picked");
+
 int wmain(int argc, wchar_t** argv) {
   if (argc < 3) {
     printf("usage: sl_bring_test <folder> <log file> [nvof]\n");

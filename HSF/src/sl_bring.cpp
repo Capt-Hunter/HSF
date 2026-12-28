@@ -127,7 +127,8 @@ std::atomic<bool> g_fp16{false};
 std::atomic<uint32_t> g_swap_chains{0}, g_failed{0};
 std::atomic<int> g_plugin_loaded{-1}, g_supported{-1}, g_status{-1};
 std::atomic<uint32_t> g_max_frames{0};
-uint64_t g_next_report = 0;
+uint64_t g_next_report = 0, g_next_ask = 0;
+uint64_t g_new_count_at = 0;  // when the frame count last changed while generating, 0 = never
 std::atomic<uint32_t> g_flip_queue_waits{0};
 std::atomic<uint32_t> g_presented{0}, g_fed{0};
 std::atomic<uint64_t> g_presented_total{0}, g_fed_total{0};  // for the menu's DLSS finder, never reset
@@ -872,7 +873,10 @@ void SetOptions(bool on, uint32_t frames, uint32_t width, uint32_t height, uint3
   const bool same = a.set && a.on == on && a.frames == frames && a.width == width && a.height == height && a.input_width == input_width && a.input_height == input_height && a.colour == colour && a.motion == motion && a.dynamic == dynamic;
   if (same && (now - a.sent < 500 || !FrameCountModLoaded(now))) return;
   // A new frame count while generating leaves DLSS-G on but generating nothing, as the helper found: off for one frame first, and the next frame's call turns it on again.
-  if (a.set && a.on && on && a.frames != frames) on = false;
+  if (a.set && a.on && on && a.frames != frames) {
+    on = false;
+    g_new_count_at = now;
+  }
   a = {true, on, now, frames, width, height, input_width, input_height, colour, motion, dynamic};
   sl::DLSSGOptions options{};
   options.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
@@ -1691,13 +1695,15 @@ void NoteDevice(void* device) {
 void Poll() {
   if (g_sl_dlssg_state == nullptr || g_shut.load(std::memory_order_acquire)) return;
   const uint64_t now = GetTickCount64();
-  if (now < g_next_report) return;
-  g_next_report = now + 5000;
+  if (now < g_next_ask) return;
+  g_next_ask = now + 100;  // the overlay, the menu and HSF Monitor show the frames on screen from this: a new multiplier must show at once
   sl::DLSSGState state{};
   const sl::Result result = g_sl_dlssg_state(sl::ViewportHandle(0), state, nullptr);
   g_status = static_cast<int>(state.status);
   g_max_frames = state.numFramesToGenerateMax;
-  g_shown_per_real = state.numFramesActuallyPresented;
+  g_shown_per_real = ShownPerReal(g_shown_per_real.load(), state.numFramesActuallyPresented, now - g_new_count_at);
+  if (now < g_next_report) return;
+  g_next_report = now + 5000;
   CheckPresentOwner();
   Line("DLSS-G: result %d status 0x%x max frames %u showing %u per real frame; real frames +%u, with inputs +%u", static_cast<int>(result), static_cast<uint32_t>(state.status), state.numFramesToGenerateMax,
        state.numFramesActuallyPresented, g_presented.exchange(0), g_fed.exchange(0));
