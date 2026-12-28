@@ -16,31 +16,37 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
-> **Preview, 0.14.** Something wrong? See [troubleshooting](docs/troubleshooting.md).
+> **Status:** preview (0.14). HSF runs in a wide range of games, from old 32-bit titles to path-traced ones, and in PS3 and PS5 emulators. If a game misbehaves, send the log: see [troubleshooting](docs/troubleshooting.md).
 
 ## New in 0.14
 
-- **ANR, a third engine (EXPERIMENTAL).** Apex Compute's neural frame generation, 2x to 6x. You bring its files: see [how to add it](docs/user-guide.md#52-main-rows).
-- **Reflex 2, much better (BETA).** Your weapon and hands stay put when you look around, the HUD holds still in more games, and your mouse is tracked better. You bring `nvngx_latewarp.dll`.
-- **Switch engines while you play.** DLSS-G, XeMFG and ANR, with no restart in most games.
+- **ANR, a third frame generation engine (EXPERIMENTAL).** Apex Compute's neural frame generation, 2x to 6x, next to DLSS-G and XeMFG. HSF does not ship it: get their ANR FG zip from [their page](https://github.com/apex-compute/ANR/releases) and unpack it into a folder `HSF_anr` next to `HSF.ini`. Do not run its installer.
+- **Reflex 2, much better (BETA).** Your weapon and hands stay put when you look around, the HUD holds still in more games, turning no longer tilts the picture, and your mouse is tracked better. It works with all three engines.
+- **Switch engines while you play.** DLSS-G, XeMFG and ANR change at once in the FG ENGINE row. The few games that do not allow it say so in the menu.
 - **DirectX 12 games work from the first launch.** A few still ask for one restart.
+- **PROTECT GAME HUD** is now in the main menu, and works with the game's own frame generation off.
+- **Fixes** for crashes, black screens and broken geometry in several games, and smoother frames where HSF brings its own Streamline.
 
-Fixes and older versions are on the [releases page](https://github.com/Capt-Hunter/HSF/releases).
+Full patch notes, and those of every older version, are on the [releases page](https://github.com/Capt-Hunter/HSF/releases).
 
 ## What you get
 
-- **Frame generation in games without it**, 2x to 6x, in SDR and HDR.
-- **DirectX 9, 11, 12, Vulkan and OpenGL (experimental)**, old 32-bit games and PS3 and PS5 emulators included.
-- **Three engines**: NVIDIA DLSS-G, Intel XeMFG and ANR (EXPERIMENTAL).
-- **Reflex 2 Frame Warp (BETA)** in DirectX 12 games with DLSS.
-- **The best motion it can find**: the game's own DLSS data when there is any, optical flow when there is not.
-- **A menu in ReShade, overlays, and HSF Monitor**, a window for your second screen.
+- **Frame generation in games without it.** 2x up to 6x, on every RTX card.
+- **Every common API.** DirectX 9, 11 and 12, Vulkan and OpenGL (experimental), old 32-bit games included.
+- **Three engines.** NVIDIA's DLSS-G, Intel's XeMFG (its files come with the zip) and Apex Compute's ANR (EXPERIMENTAL, you bring its files).
+- **Reflex 2 Frame Warp (BETA).** In DirectX 12 games with DLSS, HSF turns each picture, generated ones included, to your newest mouse or controller input right before it is shown. Bring your own `nvngx_latewarp.dll`; see the [user guide](docs/user-guide.md#52-main-rows).
+- **MFG unlock built in.** RTX 40, 30 and 20 cards get up to 6x with no other mod. It all happens in memory; nothing on disk is changed.
+- **HDR stays HDR.** HDR10 and scRGB both work, with nothing to set.
+- **The best motion it can find.** When a game runs DLSS, HSF uses the game's own motion vectors and depth. It also reads them from [Luma](https://github.com/Filoppi/Luma-Framework) mods in DirectX 11 games. Every other game gets optical flow, cleaned up with the game's depth.
+- **Its own menu.** A tab in ReShade for the engine, multiplier, FPS cap, Reflex, motion source, HUD protection and overlays.
+- **HSF Monitor.** A window for your second screen: FPS, a frame graph, your PC's load and temperatures, HSF's controls, and session recording.
+- **Works with** [ReLimiter](https://github.com/RankFTW/ReLimiter), REFramework, RenoDX, V-Sync and G-Sync.
 
 ## What you need
 
-- **An NVIDIA RTX card and a current driver.** RTX 50 gets up to 6x. HSF unlocks up to 6x on RTX 40, 30 and 20 by itself.
-- **ReShade 6.8 with full add-on support.**
-- **For games without DLSS, a flow source**: iMMERSE LaunchPad or LumeniteFX Kernel, from its official page.
+- **An NVIDIA RTX card and a current driver.** RTX 50 gets up to 6x. HSF unlocks up to 6x on RTX 40, 30 and 20 by itself, though 5x and 6x can be too heavy for RTX 30 and 20.
+- **ReShade 6.8 with full add-on support.** DirectX 9 needs 6.5 or newer.
+- **For games without DLSS, a flow source**: iMMERSE LaunchPad or LumeniteFX Kernel (with its `include` folder). Download it yourself from its official page.
 - **A single-player game. Never use HSF in games with online anti-cheat.**
 
 ## Install
@@ -54,7 +60,7 @@ Fixes and older versions are on the [releases page](https://github.com/Capt-Hunt
 3. Copy `HSF_streamline`, `reshade-shaders` and `HSF.ini` into `<game>` too, also for 32-bit games. If Windows asks, merge the folders and replace the files.
 4. Start the game, open ReShade, go to the **HSF** tab and turn FRAME GEN on.
 
-Vulkan games and flow sources need a little more: see the [user guide](docs/user-guide.md#4-install).
+Vulkan games need ReShade's Vulkan layer: a `dxgi.dll` copy of ReShade in the same folder keeps HSF out. The [user guide](docs/user-guide.md) covers each game type, flow sources, the menu and the hotkeys.
 
 ## Something wrong?
 
@@ -65,6 +71,24 @@ The WAITING or PROBLEM line in the HSF tab says why. [Troubleshooting](docs/trou
 - **Players:** [User guide](docs/user-guide.md) · [Troubleshooting](docs/troubleshooting.md) · [Settings](docs/settings.md)
 - **Installers and mod managers:** [Installing HSF from a tool](docs/installers.md)
 - **Developers:** [Architecture](docs/architecture.md) · [Source map](docs/source-map.md) · [Building and testing](docs/building-and-testing.md) · [Contributing](CONTRIBUTING.md)
+
+<details>
+<summary><b>How it works</b>: the route HSF picks for each game</summary>
+
+<br>
+
+The menu shows which one is running.
+
+| Game | Route | Where frame generation runs |
+|---|---|---|
+| DX12, ships Streamline 2.x | **In game**: HSF drives the game's own Streamline | inside the game |
+| DX12, no Streamline | **Bring-in**: HSF loads its own Streamline 2.14 | inside the game |
+| DX11 | **Helper**: frames go to `hsf-dlssg-helper64.exe` | a window over the game |
+| DX9, Vulkan, OpenGL | **Bridge** to DX11, then the helper | a window over the game |
+
+Full details are in [docs/architecture.md](docs/architecture.md).
+
+</details>
 
 ## Credits
 
