@@ -9,7 +9,7 @@ Start with the menu's status box. It names the route and gives the reason under 
 | The HSF tab does not appear | ReShade without add-on support, or the wrong bitness of add-on | Install ReShade "with full add-on support". Use `hsf.addon32` for 32-bit games and `hsf.addon64` for 64-bit ones. |
 | "no motion vectors" or FLOW FROM says NONE FOUND | No flow source is loaded or compiled | Install LaunchPad (or LumeniteFX with its `include` folder). Check that it compiles in ReShade's Home tab. |
 | LumeniteFX fails to compile | Only `lumenite_Kernel.fx` was copied | Copy the whole set with `include/lumenite_*.fxh`. |
-| D3D12: "D3D12: HSF HAS SET UP ITS D3D12 ROUTE. RESTART THE GAME ONCE" | First run in a D3D12 game that HSF could not set up while it started (ReLimiter or RenoDX DLSS installed, or the launch before crashed) | Restart the game. |
+| D3D12: "D3D12: HSF HAS SET UP ITS D3D12 ROUTE. RESTART THE GAME ONCE" | First run in a D3D12 game that HSF could not set up while it started (ReLimiter or RenoDX DLSS installed and switched on, or the launch before crashed) | Restart the game. |
 | D3D12: "HSF's D3D12 routes are off in HSF.ini" | `SlBringIn=0` or `InGameDlssg=0` set by hand | Remove the key. HSF picks the route again at the next launch. |
 | "This game's own Streamline has no DLSS-G", or "The game's DLSS-G is not found yet" that never goes away with DLSS on | The game starts Streamline for Reflex only, without DLSS-G (an Unreal game with NVIDIA's Streamline plugin and DLSS-G left out) | ADVANCED > USE HSF'S STREAMLINE on, then restart the game. Turning it off goes back. |
 | "This game's Streamline is too old for HSF (1.x)" | The game ships Streamline 1.x (Returnal) | Not supported in version 1. Use the game's own frame generation. |

@@ -41,7 +41,7 @@ HSF picks a route by itself. Knowing which one you are on helps when something g
 | Vulkan (games and emulators such as RPCS3) | **Vulkan bridge**, then the helper route | The game's DLSS data when a mod runs DLSS, else flow and depth | `hsf-dlssg-helper64.exe`, on a click-through window over the game |
 | OpenGL, 32-bit or 64-bit (EXPERIMENTAL) | **OpenGL bridge**, then the helper route | Flow and depth | `hsf-dlssg-helper64.exe`, on a click-through window over the game |
 
-The first time a DirectX 12 game runs with HSF, HSF sets itself up while the game starts, and frame generation works in that same run. In a few games it needs one restart, and the menu then says **D3D12: HSF HAS SET UP ITS D3D12 ROUTE. RESTART THE GAME ONCE**. This happens with ReLimiter or RenoDX DLSS installed in a game that has no Streamline of its own, and after a first launch that crashed.
+The first time a DirectX 12 game runs with HSF, HSF sets itself up while the game starts, and frame generation works in that same run. In a few games it needs one restart, and the menu then says **D3D12: HSF HAS SET UP ITS D3D12 ROUTE. RESTART THE GAME ONCE**. This happens with ReLimiter or RenoDX DLSS installed and switched on in a game that has no Streamline of its own, and after a first launch that crashed.
 
 Streamline 1.x games (for example Returnal, which shipped in 2023) are not supported. HSF leaves them alone and says so in the menu.
 

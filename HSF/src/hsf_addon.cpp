@@ -6830,18 +6830,13 @@ const char* MfgUnlockerMissing() {
   return missing ? text : nullptr;
 }
 
-// Whether ReShade's own Generic Depth add-on is off ([ADDON] DisabledAddons in ReShade.ini). HSF gets the game's depth through it on every route but the
-// game's own Streamline. Read every 5 seconds, as the Add-ons tab can change it while the game runs.
-bool GenericDepthOffInIni() {
-  static bool off = false;
-  static ULONGLONG next = 0;
-  const ULONGLONG now = GetTickCount64();
-  if (now < next) return off;
-  next = now + 5000;
-  off = false;
+// Whether `match` is true for an entry of ReShade's list of add-ons the player switched off ([ADDON] DisabledAddons in ReShade.ini). An entry is the add-on's
+// name, or name@file.
+template <typename Match>
+bool AnyDisabledAddon(const Match& match) {
   char list[2048] = "";
   size_t size = sizeof(list) - 1;
-  if (!reshade::get_config_value(nullptr, "ADDON", "DisabledAddons", list, &size)) return off;
+  if (!reshade::get_config_value(nullptr, "ADDON", "DisabledAddons", list, &size)) return false;
   size = (std::min)(size, sizeof(list) - 1);
   list[size] = '\0';
   // The names are split by commas in the file and by null characters in this call.
@@ -6851,9 +6846,21 @@ bool GenericDepthOffInIni() {
     size_t a = i, b = end;
     while (a < b && list[a] == ' ') ++a;
     while (b > a && list[b - 1] == ' ') --b;
-    if (b - a == 13 && _strnicmp(list + a, "Generic Depth", 13) == 0) off = true;
+    if (b > a && match(std::string(list + a, b - a))) return true;
     i = end + 1;
   }
+  return false;
+}
+
+// Whether ReShade's own Generic Depth add-on is off. HSF gets the game's depth through it on every route but the game's own Streamline. Read every 5 seconds, as
+// the Add-ons tab can change it while the game runs.
+bool GenericDepthOffInIni() {
+  static bool off = false;
+  static ULONGLONG next = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (now < next) return off;
+  next = now + 5000;
+  off = AnyDisabledAddon([](const std::string& entry) { return _stricmp(entry.c_str(), "Generic Depth") == 0; });
   return off;
 }
 
@@ -10559,8 +10566,21 @@ const wchar_t* ModThatNeedsStreamlineEarly(HMODULE module) {
   wchar_t folder[MAX_PATH] = L"";
   GetModuleFileNameW(module, folder, MAX_PATH);
   if (wchar_t* const slash = wcsrchr(folder, L'\\')) *slash = L'\0';
-  for (const wchar_t* const name : {L"relimiter.addon64", L"relimiter.addon", L"renodx-dlss.addon64"})
-    if (GetModuleHandleW(name) != nullptr || GetFileAttributesW((std::wstring(folder) + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES) return name;
+  for (const wchar_t* const name : {L"relimiter.addon64", L"relimiter.addon", L"renodx-dlss.addon64"}) {
+    if (GetModuleHandleW(name) != nullptr) return name;
+    if (GetFileAttributesW((std::wstring(folder) + L"\\" + name).c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+    // ReShade does not load a file listed as name@file in its list of switched-off add-ons, so that one has nothing to decide.
+    char suffix[64];
+    std::snprintf(suffix, sizeof(suffix), "@%ls", name);
+    const std::string file = suffix;
+    const bool off = AnyDisabledAddon([&file](const std::string& entry) {
+      return entry.size() > file.size() && _stricmp(entry.c_str() + entry.size() - file.size(), file.c_str()) == 0;
+    });
+    if (!off) return name;
+    char line[200];
+    std::snprintf(line, sizeof(line), "route: first launch: %ls is switched off in ReShade, so HSF does not wait for it", name);
+    Log(line);
+  }
   return nullptr;
 }
 
