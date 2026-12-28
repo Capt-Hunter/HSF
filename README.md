@@ -12,7 +12,7 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-
 
 <p align="center">
   <a href="docs/images/hsf-main-0.14.png"><img src="docs/images/hsf-main-0.14.png" width="40%" alt="HSF 0.14 at a glance: hardware, built-in MFG unlock, Reflex 2 beta, three FG engines, install steps, known issues, bug report"></a>
-  <a href="docs/images/hsf-patch-0.14.png"><img src="docs/images/hsf-patch-0.14.png" width="40%" alt="HSF 0.14 patch notes: three engines switched live, ANR, DirectX 12 from the first launch, steadier Reflex 2, and fixes"></a>
+  <a href="docs/images/hsf-patch-0.14.png"><img src="docs/images/hsf-patch-0.14.png" width="40%" alt="HSF 0.14 patch notes: ANR and three engines switched live, much better Reflex 2, DirectX 12 from the first launch, and fixes"></a>
 </p>
 <p align="center"><sub>Click a card to see it full size.</sub></p>
 
@@ -21,9 +21,9 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-
 ## New in 0.14
 
 - **ANR, a third frame generation engine (EXPERIMENTAL).** Apex Compute's neural frame generation, 2x to 6x, next to DLSS-G and XeMFG. HSF does not ship it: get their ANR FG zip from [their page](https://github.com/apex-compute/ANR/releases) and unpack it into a folder `HSF_anr` next to `HSF.ini`. Do not run its installer. Built on what [Bish-Mikh](https://github.com/Bish-Mikh/HSF) worked out.
+- **Reflex 2, much better (BETA).** Your weapon and hands stay put when you look around, the HUD holds still in more games, turning no longer tilts the picture, and your mouse is tracked better. Works with all three engines, in DirectX 12 games with DLSS. It still needs your own `nvngx_latewarp.dll`.
 - **Switch engines while you play.** DLSS-G, XeMFG and ANR change at once in the FG ENGINE row, with no restart. The few games that do not allow it say so in the menu.
 - **DirectX 12 games work from the first launch.** A few still ask for one restart.
-- **Reflex 2 (BETA): steadier.** The HUD stays still in more games, turning no longer tilts the picture, and the mouse is measured better. It still needs your own `nvngx_latewarp.dll`.
 - **PROTECT GAME HUD** is now in the main menu, and works with the game's own frame generation off.
 - **Fixes.** No more driver crash or broken geometry in games that run DLSS on async compute. No more freeze on a black screen in games with their own frame generation. No more crash at start-up when HSF looks for DLSS-G (Death Stranding). Frame generation works in games where ReShade runs no effect. Smoother frames in DirectX 12 games where HSF brings its own Streamline.
 
