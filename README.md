@@ -20,7 +20,7 @@ A ReShade add-on. Up to 6x. DirectX 9, 11, 12, Vulkan and OpenGL. 32-bit and 64-
 
 ## New in 0.14
 
-- **ANR, a third frame generation engine (EXPERIMENTAL).** Apex Compute's neural frame generation, 2x to 6x, next to DLSS-G and XeMFG. HSF does not ship it: get their ANR FG zip from [their page](https://github.com/apex-compute/ANR/releases) and unpack it into a folder `HSF_anr` next to `HSF.ini`. Do not run its installer.
+- **ANR, a third frame generation engine (EXPERIMENTAL).** Apex Compute's neural frame generation, 2x to 6x, next to DLSS-G and XeMFG. HSF does not ship it: get `anr-0.2.0-optiscaler-addon.zip` from [their page](https://github.com/apex-compute/ANR/releases) and unpack it into a folder `HSF_anr` next to `HSF.ini`. Do not take the `standalone` zip: HSF cannot use it. Do not run the installer in the zip.
 - **Reflex 2, much better (BETA).** Your weapon and hands stay put when you look around, the HUD holds still in more games, turning no longer tilts the picture, and your mouse is tracked better. It works with all three engines.
 - **Switch engines while you play.** DLSS-G, XeMFG and ANR change at once in the FG ENGINE row. The few games that do not allow it say so in the menu.
 - **DirectX 12 games work from the first launch.** A few still ask for one restart.

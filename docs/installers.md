@@ -79,10 +79,11 @@ HSF's REFLEX 2 needs NVIDIA's `nvngx_latewarp.dll`. HSF never ships it: the play
 
 ANR is the third choice in the FG ENGINE row, next to DLSS-G and XeMFG. HSF never ships its files: the player brings them, or an installer that chooses to offer ANR fetches them itself.
 
-- **Where to get it**: Apex Compute's [releases page](https://github.com/apex-compute/ANR/releases), the zip named `anr-fg-<version>-full.zip`. HSF 0.14 is tested with `anr-fg-V.B20-full.zip`. Download it from there for each player. The zip has no licence text for ANR itself, so do not repack or rehost it without asking Apex Compute.
+- **Where to get it**: Apex Compute's [releases page](https://github.com/apex-compute/ANR/releases), the zip named `anr-<version>-optiscaler-addon.zip`. HSF 0.14 is tested with `anr-0.2.0-optiscaler-addon.zip`, and with the older `anr-fg-V.B20-full.zip`. HSF does not need OptiScaler: this zip is only the one that holds the file HSF uses. Download it from there for each player. The zip has no licence text for ANR itself, so do not repack or rehost it without asking Apex Compute.
+- **Not the `standalone` zip**: ANR's page recommends `anr-<version>-standalone.zip`, but it has no `nvngx_dlssg.dll`. HSF finds nothing in it and the ANR box stays crossed out.
 - **Where it goes**: a folder `HSF_anr` **next to `HSF.ini`**, for 32-bit games too. Unpack the whole zip into it as it is. HSF searches the folder for ANR's `nvngx_dlssg.dll` and uses it from there.
 - **Never in `HSF_streamline`**: ANR's main file has the same name as NVIDIA's, `nvngx_dlssg.dll`. One would overwrite the other, and HSF needs both.
-- **Do not run ANR's `install.cmd`**, and do not copy its `dxgi.dll` next to the game's exe. They install OptiScaler into the game, which HSF does not need.
+- **Do not run ANR's `install.cmd`**, and do not copy a `dxgi.dll` from any ANR zip next to the game's exe. They are for games with OptiScaler, which HSF does not need.
 - **Keep ANR's folders together**: `nvngx_dlssg.dll` needs the folders beside it (`programs`, `kernels` and the others). HSF passes over a copy that has no `programs` folder next to it.
 - **Which games**: every route HSF has, though ANR has not been played in an OpenGL game yet. In DirectX 11, DirectX 9, Vulkan and OpenGL games it can feel less direct than the other engines.
 - **Which cards**: HSF with ANR has been played on an RTX 50 card only. When ANR does not start, DLSS-G makes the frames and `HSF.log` has a line that says why. ANR also writes its own `nr_fg-*.log` files next to its DLL.
@@ -95,8 +96,8 @@ The result looks like this:
   hsf.addon64
   HSF.ini
   HSF_streamline\      NVIDIA's nvngx_dlssg.dll stays here
-  HSF_anr\             anr-fg-<version>-full.zip, unpacked
-    game\OptiScaler\custom\Apex Neural Rendering FG\dlssg\nvngx_dlssg.dll
+  HSF_anr\             anr-<version>-optiscaler-addon.zip, unpacked
+    Apex Neural Rendering\dlssg\nvngx_dlssg.dll
 ```
 
 ## 5. Updates
