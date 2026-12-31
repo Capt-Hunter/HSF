@@ -155,8 +155,9 @@ void WorkOut(Session* s, const std::vector<std::pair<double, State>>& states, do
 
 bool Parse(const std::vector<uint8_t>& d, Session* out) {
   *out = {};
+  if (d.size() < sizeof(Head)) return false;
   out->head = Take<Head>(d.data(), sizeof(Head));
-  if (!GoodHead(&out->head)) return false;
+  if (!GoodHead(&out->head) || out->head.bytes < sizeof(Head) || out->head.bytes > d.size()) return false;
   std::vector<std::pair<double, State>> states;
   double end = 0.;
   for (size_t at = out->head.bytes; at + sizeof(Record) <= d.size();) {
@@ -272,11 +273,16 @@ bool Writer::Open(const std::wstring& folder, const Head& head) {
   if (file == INVALID_HANDLE_VALUE) return false;
   file_ = file;
   DWORD wrote = 0;
-  return WriteFile(file, &head, sizeof(head), &wrote, nullptr) != 0 && wrote == sizeof(head);
+  if (WriteFile(file, &head, sizeof(head), &wrote, nullptr) == 0 || wrote != sizeof(head)) {
+    Close();
+    DeleteFileW(path_.c_str());
+    return false;
+  }
+  return true;
 }
 
 bool Writer::Write(uint32_t type, uint32_t at_ms, const void* a, uint32_t a_bytes, const void* b, uint32_t b_bytes) {
-  if (file_ == nullptr) return false;
+  if (file_ == nullptr || uint64_t{a_bytes} + b_bytes > MOST_BYTES) return false;
   const Record record{type, a_bytes + b_bytes, at_ms, 0};
   // In one write, so a file that is cut off ends between records or inside the last one.
   std::vector<uint8_t> all(sizeof(record) + a_bytes + b_bytes);
@@ -396,6 +402,7 @@ bool SaveCsv(const Session& s, const std::wstring& path) {
 // ---- For the graphs ----
 
 std::vector<float> FrameLine(const Session& s, double from, double to, int places) {
+  if (places <= 0) return {};
   std::vector<float> line(static_cast<size_t>(places), NONE);
   if (to <= from) return line;
   struct Place {
@@ -428,6 +435,7 @@ std::vector<float> FrameLine(const Session& s, double from, double to, int place
 }
 
 std::vector<float> PcLine(const Session& s, float Pc::*field, double from, double to, int places, float Pc::*of) {
+  if (places <= 0) return {};
   std::vector<float> line(static_cast<size_t>(places), NONE);
   if (to <= from || s.pc.empty()) return line;
   const double per = (to - from) / places;

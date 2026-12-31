@@ -9,8 +9,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -32,13 +35,20 @@ struct Nvml {
   };
   HMODULE dll = nullptr;
   Device card = nullptr;
+  int(__cdecl* shutdown)() = nullptr;
   int(__cdecl* load)(Device, Load*) = nullptr;
   int(__cdecl* temperature)(Device, int, unsigned*) = nullptr;
   int(__cdecl* clock)(Device, int, unsigned*) = nullptr;
   int(__cdecl* power)(Device, unsigned*) = nullptr;
   int(__cdecl* fan)(Device, unsigned*) = nullptr;
   int(__cdecl* memory)(Device, Memory*) = nullptr;
+  bool initialized = false;
   wchar_t name[64] = {};
+
+  ~Nvml() {
+    if (initialized && shutdown != nullptr) shutdown();
+    if (dll != nullptr) FreeLibrary(dll);
+  }
 
   template <typename F>
   bool Find(F* out, const char* what) {
@@ -57,6 +67,8 @@ struct Nvml {
     if (!Find(&init, "nvmlInit_v2") || !Find(&count_of, "nvmlDeviceGetCount_v2") || !Find(&by_index, "nvmlDeviceGetHandleByIndex_v2") ||
         !Find(&memory, "nvmlDeviceGetMemoryInfo") || !Find(&name_of, "nvmlDeviceGetName") || init() != 0)
       return;
+    initialized = true;
+    Find(&shutdown, "nvmlShutdown");
     Find(&load, "nvmlDeviceGetUtilizationRates");
     Find(&temperature, "nvmlDeviceGetTemperature");
     Find(&clock, "nvmlDeviceGetClockInfo");
@@ -163,6 +175,11 @@ struct Counters {
   PDH_HCOUNTER speed = nullptr, base = nullptr, watts = nullptr, vram = nullptr;
   uint32_t pid = 0;
 
+  ~Counters() {
+    if (game_query != nullptr) PdhCloseQuery(game_query);
+    if (query != nullptr) PdhCloseQuery(query);
+  }
+
   static bool Value(PDH_HCOUNTER counter, double* out) {
     PDH_FMT_COUNTERVALUE value{};
     if (counter == nullptr || PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, nullptr, &value) != ERROR_SUCCESS ||
@@ -252,16 +269,16 @@ void ReadAfterburner(Reading* r) {
       DWORD signature, version, size, entries, entry_size;
     } header{};
     MEMORY_BASIC_INFORMATION info{};
-    VirtualQuery(view, &info, sizeof(info));
-    if (info.RegionSize >= sizeof(header)) std::memcpy(&header, view, sizeof(header));
+    if (VirtualQuery(view, &info, sizeof(info)) != 0 && info.RegionSize >= sizeof(header)) std::memcpy(&header, view, sizeof(header));
     constexpr size_t NAME = 260, DATA = NAME * 5;  // five texts, then the number
-    if (header.signature == 0x4D41484D && header.entry_size >= DATA + sizeof(float) && header.entries < 1000) {
+    if (header.signature == 0x4D41484D && header.size >= sizeof(header) && header.size <= info.RegionSize && header.entry_size >= DATA + sizeof(float) &&
+        header.entries < 1000) {
       for (DWORD i = 0; i < header.entries; ++i) {
-        const size_t at = header.size + static_cast<size_t>(i) * header.entry_size;
-        if (at + DATA + sizeof(float) > info.RegionSize) break;
-        const char* const name = reinterpret_cast<const char*>(view + at);
+        const uint64_t at = static_cast<uint64_t>(header.size) + static_cast<uint64_t>(i) * header.entry_size;
+        if (at > info.RegionSize || info.RegionSize - at < DATA + sizeof(float)) break;
+        const char* const name = reinterpret_cast<const char*>(view + static_cast<size_t>(at));
         float value = 0.f;
-        std::memcpy(&value, view + at + DATA, sizeof(value));
+        std::memcpy(&value, view + static_cast<size_t>(at) + DATA, sizeof(value));
         if (!(value > 0.f && value < 100000.f)) continue;  // FLT_MAX while it has no reading
         if (strncmp(name, "CPU temperature", NAME) == 0) r->cpu_temp = value;
         if (strncmp(name, "CPU power", NAME) == 0 && r->cpu_watts == NONE) r->cpu_watts = value;
@@ -280,7 +297,13 @@ std::atomic<uint32_t> g_game{0};
 HANDLE g_stop = nullptr;
 std::thread g_thread;
 
-void Run(HANDLE ready) {
+struct ReadySignal {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+};
+
+void Run(std::shared_ptr<ReadySignal> ready) {
   Nvml card;
   Processor processor;
   Counters counters;
@@ -290,7 +313,7 @@ void Run(HANDLE ready) {
   Reading nothing;
   processor.Read(&nothing);  // loads are the difference of two looks
   bool first = true;
-  while (WaitForSingleObject(g_stop, first ? 250 : READ_EVERY_MS) == WAIT_TIMEOUT) {
+  while (g_stop != nullptr && WaitForSingleObject(g_stop, first ? 250 : READ_EVERY_MS) == WAIT_TIMEOUT) {
     Reading r;
     card.Read(&r);
     processor.Read(&r);
@@ -313,8 +336,19 @@ void Run(HANDLE ready) {
       keep(&g_shared.vram, r.vram_total > 0.f ? r.vram_used / r.vram_total * 100.f : NONE);
       keep(&g_shared.ram, r.ram_total > 0.f ? r.ram_used / r.ram_total * 100.f : NONE);
     }
-    if (first && ready != nullptr) SetEvent(ready);
+    if (first && ready) {
+      {
+        const std::lock_guard lock(ready->mutex);
+        ready->done = true;
+      }
+      ready->cv.notify_all();
+    }
     first = false;
+  }
+  if (ready) {
+    const std::lock_guard lock(ready->mutex);
+    ready->done = true;
+    ready->cv.notify_all();
   }
 }
 
@@ -322,15 +356,24 @@ void Run(HANDLE ready) {
 
 void Start(bool first) {
   g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  const HANDLE ready = first ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+  if (g_stop == nullptr) return;
+  auto ready = first ? std::make_shared<ReadySignal>() : nullptr;
   g_thread = std::thread(Run, ready);
-  if (ready != nullptr) WaitForSingleObject(ready, 5000);
+  if (ready) {
+    std::unique_lock lock(ready->mutex);
+    ready->cv.wait_for(lock, std::chrono::seconds(5), [&] { return ready->done; });
+  }
 }
 
 void Stop() {
-  if (!g_thread.joinable()) return;
-  SetEvent(g_stop);
-  g_thread.join();
+  if (g_thread.joinable()) {
+    if (g_stop != nullptr) SetEvent(g_stop);
+    g_thread.join();
+  }
+  if (g_stop != nullptr) {
+    CloseHandle(g_stop);
+    g_stop = nullptr;
+  }
 }
 
 void SetGame(uint32_t pid) { g_game = pid; }

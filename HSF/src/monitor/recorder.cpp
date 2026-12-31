@@ -77,7 +77,7 @@ void Recorder::Run(uint32_t pid, const ReadPc& read_pc) {
   bool first = true;
   int index = 0;
   uint64_t seen = 0, tick = 0, found = GetTickCount64();
-  const auto at = [&](uint64_t when) { return static_cast<uint32_t>(when > started_ ? when - started_ : 0); };
+  const auto at = [&](uint64_t when) { return static_cast<uint32_t>(std::min<uint64_t>(when > started_ ? when - started_ : 0, UINT32_MAX)); };
   for (bool last = false; !last;) {
     last = stop_;  // one more look after the stop, so its last frames are in
     const uint64_t clock = GetTickCount64();
@@ -103,7 +103,8 @@ void Recorder::Run(uint32_t pid, const ReadPc& read_pc) {
         const uint32_t kept = static_cast<uint32_t>(std::min<uint64_t>(fresh, now.frame_count));
         seen = now.frames_total;
         if (fresh > 0) {
-          ok = file_.Frames(at(now.tick), now.frames + now.frame_count - kept, kept, static_cast<uint32_t>(fresh - kept)) && ok;
+          const uint32_t lost = static_cast<uint32_t>(std::min<uint64_t>(fresh - kept, UINT32_MAX));
+          ok = file_.Frames(at(now.tick), now.frames + now.frame_count - kept, kept, lost) && ok;
           frames_ += kept;
         }
       }
