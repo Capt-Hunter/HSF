@@ -271,6 +271,15 @@ void TestScanner() {
     std::printf("  flood of 20 sizes: %u left out for their size's limit, %u for the frame's, up to %d matrices a frame\n", stats.left_for_size, stats.left_for_total, stats.most);
     Check(stats.left_for_size > 0 && stats.left_for_total == 0 && stats.most == 161, "each flooding size stops at its limit, leaving room");
   }
+  // Oversized write (> MAX_WIDTH) clamps safely to copy_ buffer capacity, and Chooser::Frame tolerates null/zero candidates.
+  {
+    std::vector<char> huge(Scanner::MAX_WIDTH * 2, 0);
+    scan.Write(Scanner::MAX_WIDTH, huge.data(), 0, static_cast<uint32_t>(huge.size()));
+    scan.EndFrame(out, frame);
+    Chooser chooser;
+    const Decision d = chooser.Frame(nullptr, 0, nullptr, 0, frame + 1, false, 1920.f, 1080.f);
+    Check(d.source == Source::none, "oversized write and null candidates handled safely");
+  }
   // Time: a frame's worth of ordinary constant buffers.
   LARGE_INTEGER f, a, b;
   QueryPerformanceFrequency(&f);

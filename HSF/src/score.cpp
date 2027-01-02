@@ -517,6 +517,8 @@ void SetPeriod(uint32_t ms) { g_period_ms = ms; }
 
 void Shutdown() {
   g_s = State{};
+  g_failed_device = false;
+  g_failed_on = nullptr;
   g_problem[0] = '\0';
 }
 

@@ -48,7 +48,10 @@ class Flow {
   // is not there). Leaves the list's compute state set.
   ID3D12Resource* Run(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list, const Frame& frame, LogFn log);
   // The next Run has no last picture to match against.
-  void Forget() { previous_ = -1; }
+  void Forget() {
+    previous_ = -1;
+    reset_hints_ = true;
+  }
   void Shutdown();
   State GetState() const { return state_; }
   // "320x180, grid 1" once running, or why it is not.
@@ -104,6 +107,7 @@ class Flow {
   void* backward_cost_handle_ = nullptr;
   UINT64 count_ = 0;
   int previous_ = -1;  // the slot with the last picture, or -1
+  bool reset_hints_ = true;
   uint32_t made_ = 0, skipped_ = 0;
   ULONGLONG last_report_ms_ = 0;
 };

@@ -117,7 +117,7 @@ bool Remover::CopySource(ID3D11Device* device, ID3D11DeviceContext* context, ID3
   if (!made_) return false;
   D3D11_TEXTURE2D_DESC want{};
   source->GetDesc(&want);
-  if (want.SampleDesc.Count != 1 || want.ArraySize != 1) return false;
+  if (want.SampleDesc.Count != 1 || want.ArraySize != 1 || view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return false;
   want.Usage = D3D11_USAGE_DEFAULT;
   want.BindFlags = D3D11_BIND_SHADER_RESOURCE;
   want.CPUAccessFlags = 0;
@@ -126,7 +126,9 @@ bool Remover::CopySource(ID3D11Device* device, ID3D11DeviceContext* context, ID3
   if (source_ != nullptr) {
     D3D11_TEXTURE2D_DESC have{};
     source_->GetDesc(&have);
-    same = have.Width == want.Width && have.Height == want.Height && have.Format == want.Format && have.MipLevels == want.MipLevels && std::memcmp(&source_view_, &view, sizeof(view)) == 0;
+    same = have.Width == want.Width && have.Height == want.Height && have.Format == want.Format && have.MipLevels == want.MipLevels &&
+           source_view_.Format == view.Format && source_view_.ViewDimension == view.ViewDimension &&
+           source_view_.Texture2D.MostDetailedMip == view.Texture2D.MostDetailedMip && source_view_.Texture2D.MipLevels == view.Texture2D.MipLevels;
   }
   if (!same) {
     source_.Reset();

@@ -35,8 +35,8 @@ static const float C2 = 32.f * (2413.f / 4096.f);
 static const float C3 = 32.f * (2392.f / 4096.f);
 
 float3 PqEncode(float3 color, float scaling) {
-  color *= (scaling / 10000.f);
-  float3 y_m1 = pow(color, M1);
+  color = max(color, 0.f) * (scaling / 10000.f);
+  float3 y_m1 = (color > 0.f) ? pow(color, M1) : 0.f;
   return pow((C1 + C2 * y_m1) / (1.f + C3 * y_m1), M2);
 }
 
@@ -49,7 +49,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (any(id.xy >= Size)) return;
   float3 c = Source.Load(int3(id.xy, 0)).rgb;
   // NaN or infinity from the game would light whole blocks after DLSS-G's filtering.
-  c = (c == c && abs(c) < 65504.f) ? c : 0.f;
+  c = (c == c && abs(c) <= 65504.f) ? c : 0.f;
   float3 o = Pq != 0 ? PqEncode(max(0.f, mul(BT709_TO_BT2020_MAT, c)), 80.f) : SrgbEncode(saturate(c));
   Out[id.xy] = float4(saturate(o), 1.f);
 }

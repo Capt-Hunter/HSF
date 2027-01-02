@@ -94,10 +94,10 @@ bool OpenSlots(int32_t ready, const uint64_t* handles, ComPtr<ID3D12Resource>* s
   if (ready == 0) return false;
   failed = true;
   HRESULT hr = S_OK;
-  for (UINT i = 0; i < RING && SUCCEEDED(hr); ++i) {
+  for (UINT i = 0; i < RING; ++i) {
     const HANDLE handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handles[i]));
-    hr = g_device->OpenSharedHandle(handle, IID_PPV_ARGS(&slots[i]));
-    CloseHandle(handle);
+    if (SUCCEEDED(hr)) hr = g_device->OpenSharedHandle(handle, IID_PPV_ARGS(&slots[i]));
+    if (handle != nullptr) CloseHandle(handle);
   }
   if (FAILED(hr)) {
     Log("opening the %s slots failed (0x%08lx)", name, hr);
@@ -181,13 +181,15 @@ void ReflexThread() {
       const hsf::reflex_report::Summary s = ok ? hsf::reflex_report::Summarize(state, report_frame, newest_index) : hsf::reflex_report::Summary{};
       static uint32_t raw_log = 0, foreign_logs = 0;
       if (ok && (raw_log++ % 10 == 0 || (s.foreign != 0 && foreign_logs++ < 20))) Log("Reflex report: %s", s.raw);
-      g_b->report_total_us = s.total_us;
-      g_b->report_game_us = s.game_us;
-      g_b->report_submit_us = s.submit_us;
-      g_b->report_handoff_us = s.handoff_us;
-      g_b->report_present_us = s.present_us;
-      g_b->report_gpu_us = s.gpu_us;
-      InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_b->report_frames), s.frames);
+      if (s.frames != 0) {
+        g_b->report_total_us = s.total_us;
+        g_b->report_game_us = s.game_us;
+        g_b->report_submit_us = s.submit_us;
+        g_b->report_handoff_us = s.handoff_us;
+        g_b->report_present_us = s.present_us;
+        g_b->report_gpu_us = s.gpu_us;
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_b->report_frames), s.frames);
+      }
     }
     while (!g_stop.load() && g_b->message_read != g_b->message_write) {
       const int32_t read = g_b->message_read;

@@ -419,7 +419,13 @@ bool Flow::Start(ID3D12Device* device, ID3D12CommandQueue* queue, const Frame& f
   }
   // The driver's own library from System32, never one found on the search path (a game folder or a packaged game's own folder could hold another,
   // as with dxgi.dll in the helper). It stays loaded for the life of the process.
-  static const HMODULE module = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  static const HMODULE module = [] {
+    wchar_t path[MAX_PATH] = L"";
+    const UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    if (n == 0 || n + wcslen(L"\\nvofapi64.dll") >= MAX_PATH) return static_cast<HMODULE>(nullptr);
+    wcscat_s(path, L"\\nvofapi64.dll");
+    return LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }();
   if (module == nullptr) {
     Fail("nvofapi64.dll is not there (an NVIDIA RTX card and its driver are needed)");
     return false;
@@ -489,10 +495,23 @@ bool Flow::Start(ID3D12Device* device, ID3D12CommandQueue* queue, const Frame& f
 }
 
 void Flow::Shutdown() {
-  // Nothing goes away while the GPU may still use it.
-  if (flow_fence_ && flow_fence_->GetCompletedValue() < flow_value_ && GetTickCount64() - flow_sent_ms_ > STALL_MS) flow_fence_->Signal(flow_value_);
-  if (queue_ != nullptr && done_ && event_ != nullptr && SUCCEEDED(queue_->Signal(done_.Get(), ++done_value_)) && SUCCEEDED(done_->SetEventOnCompletion(done_value_, event_)))
-    WaitForSingleObject(event_, 2000);
+  // Nothing goes away while the GPU may still use it; wait briefly before unblocking a stalled engine fence.
+  if (flow_fence_) {
+    UINT64 fd = flow_fence_->GetCompletedValue();
+    if (fd != UINT64_MAX && fd < flow_value_) {
+      if (event_ != nullptr) {
+        ResetEvent(event_);
+        if (SUCCEEDED(flow_fence_->SetEventOnCompletion(flow_value_, event_))) WaitForSingleObject(event_, 500);
+        fd = flow_fence_->GetCompletedValue();
+      }
+      if (fd != UINT64_MAX && fd < flow_value_) flow_fence_->Signal(flow_value_);
+    }
+  }
+  if (queue_ != nullptr && done_ && event_ != nullptr && done_->GetCompletedValue() != UINT64_MAX) {
+    ResetEvent(event_);
+    if (SUCCEEDED(queue_->Signal(done_.Get(), ++done_value_)) && SUCCEEDED(done_->SetEventOnCompletion(done_value_, event_)))
+      WaitForSingleObject(event_, 2000);
+  }
   // AIO's order: the engine lets go of each texture, the textures go, then the session.
   if (session_ != nullptr && api_ != nullptr) {
     const auto unregister = [&](void*& handle) {
@@ -536,6 +555,7 @@ void Flow::Shutdown() {
   queue_ = nullptr;
   count_ = 0;
   previous_ = -1;
+  reset_hints_ = true;
   made_ = skipped_ = 0;
   tried_ = false;
   state_ = State::off;
@@ -572,9 +592,10 @@ ID3D12Resource* Flow::Run(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D1
   if (session_ == nullptr) return nullptr;
 
   // The engine's signal for the last frame: the queue is waiting for it on the GPU. One that never comes would stop the queue for good, so it is let go from the CPU.
-  if (flow_fence_->GetCompletedValue() < flow_value_ && GetTickCount64() - flow_sent_ms_ > STALL_MS) {
+  const UINT64 flow_done = flow_fence_->GetCompletedValue();
+  if (flow_done < flow_value_ && GetTickCount64() - flow_sent_ms_ > STALL_MS) {
     flow_fence_->Signal(flow_value_);
-    Fail("the engine's signal never came (stood at %llu of %llu for over %lu ms); the effect's flow is used for the rest of the session", flow_fence_->GetCompletedValue(), flow_value_, STALL_MS);
+    Fail("the engine's signal never came (stood at %llu of %llu for over %lu ms); the effect's flow is used for the rest of the session", flow_done, flow_value_, STALL_MS);
     return nullptr;
   }
   const ULONGLONG now = GetTickCount64();
@@ -596,7 +617,10 @@ ID3D12Resource* Flow::Run(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D1
       return nullptr;
     }
   }
-  if (frame.reset) previous_ = -1;
+  if (frame.reset) {
+    previous_ = -1;
+    reset_hints_ = true;
+  }
 
   // The grey image, on a list of HSF's own that runs now, so the engine can start before the caller's list is even recorded.
   const UINT base = s * DESCRIPTORS_PER_SLOT;
@@ -656,7 +680,8 @@ ID3D12Resource* Flow::Run(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D1
   NV_OF_EXECUTE_INPUT_PARAMS_D3D12 input{};
   input.inputFrame = static_cast<NvOFGPUBufferHandle>(slot.input_handle);
   input.referenceFrame = static_cast<NvOFGPUBufferHandle>(slots_[reference].input_handle);
-  input.disableTemporalHints = NV_OF_FALSE;
+  input.disableTemporalHints = reset_hints_ ? NV_OF_TRUE : NV_OF_FALSE;
+  reset_hints_ = false;
   input.numFencePoints = 1;
   input.fencePoint = &after_prep;
   NV_OF_FENCE_POINT when_done{flow_fence_.Get(), flow_value_ + 1};

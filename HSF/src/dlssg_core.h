@@ -141,6 +141,8 @@ struct Presenter {
   bool hdr = false, pq = false;
   // The game swap chain's colour space. An HDR frame (HDR10: R10G10B10A2 in ST.2084, BT.2020) needs the same on this swap chain, or it shows as SDR.
   DXGI_COLOR_SPACE_TYPE game_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  DXGI_COLOR_SPACE_TYPE applied_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  ULONGLONG next_space_check = 0;
   hdr_out::Pass hdr_pass;
   ComPtr<ID3D12Resource> hdr_frame;
   // DLSS-G's inputs, made at the motion vectors' size once the first ones come. Depth holds the frame's real depth, or a constant 0.5 without one.

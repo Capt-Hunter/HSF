@@ -211,6 +211,10 @@ bool Grid::Init(ID3D12Device* device, DXGI_FORMAT colour_format, const char*& wh
   list_->Close();
   if (FAILED(hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return false;
   event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (event_ == nullptr) {
+    hr = HRESULT_FROM_WIN32(GetLastError());
+    return false;
+  }
 
   what = "the grid's shader";
   if (FAILED(hr = MakeRoot(device, 1, 1, 4, root_))) return false;
@@ -237,9 +241,14 @@ bool Grid::Init(ID3D12Device* device, DXGI_FORMAT colour_format, const char*& wh
 
 bool Grid::Run(ID3D12Resource* colour, UINT width, UINT height, Verdict& verdict) {
   // A run that timed out may still be going, and its list is about to be reset.
-  if (fence_->GetCompletedValue() < value_) {
+  UINT64 completed = fence_->GetCompletedValue();
+  if (completed == UINT64_MAX) return false;
+  if (completed < value_) {
+    ResetEvent(event_);
     fence_->SetEventOnCompletion(value_, event_);
     if (WaitForSingleObject(event_, 100) != WAIT_OBJECT_0) return false;
+    completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX || completed < value_) return false;
   }
   LARGE_INTEGER begin{};
   QueryPerformanceCounter(&begin);
@@ -280,10 +289,15 @@ bool Grid::Run(ID3D12Resource* colour, UINT width, UINT height, Verdict& verdict
   queue_->ExecuteCommandLists(1, lists);
   queue_->Signal(fence_.Get(), ++value_);
 
-  bool answered = fence_->GetCompletedValue() >= value_;
-  if (!answered) {
+  completed = fence_->GetCompletedValue();
+  bool answered = completed != UINT64_MAX && completed >= value_;
+  if (!answered && completed != UINT64_MAX) {
+    ResetEvent(event_);
     fence_->SetEventOnCompletion(value_, event_);
-    answered = WaitForSingleObject(event_, 3) == WAIT_OBJECT_0;
+    if (WaitForSingleObject(event_, 3) == WAIT_OBJECT_0) {
+      completed = fence_->GetCompletedValue();
+      answered = completed != UINT64_MAX && completed >= value_;
+    }
   }
   LARGE_INTEGER end{};
   QueryPerformanceCounter(&end);
@@ -465,6 +479,10 @@ bool Samples::Init(ID3D12Device* device, DXGI_FORMAT motion_format, const char*&
   list_->Close();
   if (FAILED(hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return false;
   event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (event_ == nullptr) {
+    hr = HRESULT_FROM_WIN32(GetLastError());
+    return false;
+  }
 
   what = "the camera grid's shader";
   if (FAILED(hr = MakeRoot(device, 2, 1, 12, root_))) return false;
@@ -488,16 +506,26 @@ bool Samples::Init(ID3D12Device* device, DXGI_FORMAT motion_format, const char*&
 
 bool Samples::Run(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, UINT height, const float*& grid) {
   // A run that timed out may still be going, and its list is about to be reset.
-  if (fence_->GetCompletedValue() < value_) {
+  UINT64 completed = fence_->GetCompletedValue();
+  if (completed == UINT64_MAX) return false;
+  if (completed < value_) {
+    ResetEvent(event_);
     fence_->SetEventOnCompletion(value_, event_);
     if (WaitForSingleObject(event_, 100) != WAIT_OBJECT_0) return false;
+    completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX || completed < value_) return false;
   }
   pending_ = false;
   const UINT whole[4] = {0, 0, width, height};
   Record(motion, depth, whole, whole);
-  if (fence_->GetCompletedValue() < value_) {
+  completed = fence_->GetCompletedValue();
+  if (completed == UINT64_MAX) return false;
+  if (completed < value_) {
+    ResetEvent(event_);
     fence_->SetEventOnCompletion(value_, event_);
     if (WaitForSingleObject(event_, 3) != WAIT_OBJECT_0) return false;
+    completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX || completed < value_) return false;
   }
   grid = mapped_;
   return true;
@@ -509,14 +537,16 @@ bool Samples::Submit(ID3D12Resource* motion, ID3D12Resource* depth, UINT width, 
 }
 
 bool Samples::Submit(ID3D12Resource* motion, ID3D12Resource* depth, const UINT motion_area[4], const UINT depth_area[4]) {
-  if (pending_ || fence_->GetCompletedValue() < value_) return false;
+  const UINT64 completed = fence_->GetCompletedValue();
+  if (pending_ || completed == UINT64_MAX || completed < value_) return false;
   Record(motion, depth, motion_area, depth_area);
   pending_ = true;
   return true;
 }
 
 bool Samples::Take(const float*& grid) {
-  if (!pending_ || fence_->GetCompletedValue() < value_) return false;
+  const UINT64 completed = fence_->GetCompletedValue();
+  if (!pending_ || completed == UINT64_MAX || completed < value_) return false;
   pending_ = false;
   grid = mapped_;
   return true;
@@ -803,7 +833,7 @@ void GameChecks::NoteVectors(ID3D12GraphicsCommandList* list, ID3D12Resource* mo
   if (failed_ || stage_ != Stage::before_taken || vectors_taken_ || list == nullptr || motion == nullptr) return;
   const D3D12_RESOURCE_DESC desc = motion->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1) return;
-  const UINT right = extent[0] + extent[2], bottom = extent[1] + extent[3];
+  const UINT64 right = static_cast<UINT64>(extent[0]) + extent[2], bottom = static_cast<UINT64>(extent[1]) + extent[3];
   if (extent[2] == 0 || extent[3] == 0 || right > desc.Width || bottom > desc.Height) return;
   // Never makes a texture on this thread: the present thread does, and this pair goes without.
   if (motion_ == nullptr || motion_format_ != desc.Format || motion_capacity_width_ < desc.Width || motion_capacity_height_ < desc.Height) {
@@ -819,7 +849,7 @@ void GameChecks::NoteVectors(ID3D12GraphicsCommandList* list, ID3D12Resource* mo
     list->ResourceBarrier(1, &b);
   }
   D3D12_TEXTURE_COPY_LOCATION to{motion_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, source{motion, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-  const D3D12_BOX box{extent[0], extent[1], 0, right, bottom, 1};
+  const D3D12_BOX box{extent[0], extent[1], 0, static_cast<UINT>(right), static_cast<UINT>(bottom), 1};
   list->CopyTextureRegion(&to, 0, 0, 0, &source, &box);
   if (move) {
     const D3D12_RESOURCE_BARRIER b = Transition(motion, D3D12_RESOURCE_STATE_COPY_SOURCE, from);
@@ -848,12 +878,14 @@ void GameChecks::Drain(GridFn on_grid, ScoreFn on_score) {
     UINT moving = 0, better = 0, worse = 0;
     UINT after[SCORE_BINS] = {}, before[SCORE_BINS] = {};
     const UINT cells = grid_width_ * grid_height_;
+    if (cells == 0) continue;
+    const auto bin_of = [](float v) { return std::isfinite(v) ? std::clamp(static_cast<int>(v * SCORE_BINS), 0, SCORE_BINS - 1) : 0; };
     for (UINT c = 0; c < cells; ++c) {
       const float* const cell = cells_mapped_ + c * 4;
-      warp += cell[0];
-      none += cell[1];
-      ++after[(std::min)(static_cast<int>(cell[2] * SCORE_BINS), SCORE_BINS - 1)];
-      ++before[(std::min)(static_cast<int>(cell[3] * SCORE_BINS), SCORE_BINS - 1)];
+      warp += std::isfinite(cell[0]) ? cell[0] : 0.f;
+      none += std::isfinite(cell[1]) ? cell[1] : 0.f;
+      ++after[bin_of(cell[2])];
+      ++before[bin_of(cell[3])];
       if (cell[1] >= SCORE_MOVING_ERROR) {
         ++moving;
         if (cell[0] < cell[1] * (1.f - SCORE_CLEARLY)) ++better;
